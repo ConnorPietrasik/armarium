@@ -7,18 +7,31 @@
 # instead of failing — a survey that aborts on the first missing thing is a survey that tells you nothing
 # about the eleven things after it.
 #
-#   ./survey.sh                      as your normal user
-#   sudo ./survey.sh                 same, plus the ufw and libvirt lines only root can read
-#   ./survey.sh --router https://…   also asks the host whether the model router answers
+#   sudo ./survey.sh                 one command, everything readable
+#   ./survey.sh                      works without root too: it re-runs itself under sudo when it can,
+#                                    and marks the handful of lines it could not read
 #
-# Nothing is created, changed, installed, enabled or restarted. Run it twice and it says the same thing.
+# Nothing is created, changed, installed, enabled or restarted, and it reads the same facts as any user —
+# root only widens what the kernel, libvirt and ufw will disclose. One run, one paste.
 set -uo pipefail
 
 ROUTER=""
-case "${1:-}" in
-  --router) ROUTER="${2:-}" ;;
-  -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
-esac
+for a in "$@"; do case "$a" in
+  --router) ;;                                  # value consumed on the next pass below
+  -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+esac; done
+case "${1:-}" in --router) ROUTER="${2:-}" ;; esac
+
+# Elevate when it can, because the interesting lines — ufw's actual ruleset, DEFAULT_FORWARD_POLICY,
+# libvirt's domain and network state, which process holds a port — are root-read, and a survey that
+# prints "unreadable without root" six times is the same survey run twice. Interactive sudo is only
+# attempted on a TTY: piped through ssh with no terminal, a password prompt is a hang, so there it is
+# `-n` or nothing, and the lines say which happened.
+if [ "$(id -u)" != 0 ] && [ "${ARMARIUM_SURVEY_ROOT:-}" != "1" ] && command -v sudo >/dev/null 2>&1; then
+  if [ -t 0 ]; then sudo -v && exec sudo ARMARIUM_SURVEY_ROOT=1 "$0" "$@"
+  elif sudo -n true 2>/dev/null; then exec sudo -n ARMARIUM_SURVEY_ROOT=1 "$0" "$@"; fi
+  echo "note: continuing unprivileged — ufw rules, the forward policy and libvirt state will be marked unreadable."
+fi
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd || true)"
 ENV_FILE=""
@@ -26,6 +39,9 @@ for c in "$REPO/.env" "/opt/armarium-repo/.env" "$PWD/.env"; do
   [ -n "$c" ] && [ -f "$c" ] && { ENV_FILE="$c"; break; }
 done
 if [ -n "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
+# The router is a setting, not a fact about the box: before the install there is nothing to read it from,
+# and asking for an argument that the answer might contradict is how a survey becomes a test of the survey.
+[ -n "$ROUTER" ] || ROUTER="${ARMARIUM_ROUTER_BASE_URL:-}"
 
 sec() { printf '\n== %s\n' "$1"; }
 kv()  { printf '%-28s %s\n' "$1" "${2:-<none>}"; }
@@ -33,7 +49,7 @@ has() { command -v "$1" >/dev/null 2>&1 && echo "yes ($(command -v "$1"))" || ec
 
 printf '== survey\n'
 kv "run at" "$(date -Is)"
-kv "as user" "$(id -un) (uid $(id -u))$([ "$(id -u)" = 0 ] || echo '  <- sudo reads more: ufw, forward policy, libvirt')"
+kv "as user" "$(id -un) (uid $(id -u))$([ "$(id -u)" = 0 ] || echo '  unprivileged: elevation was not possible, so lines below marked unreadable stayed unreadable')"
 kv "env file" "${ENV_FILE:-none found (expected before the install: settings come from the DB and .env later)}"
 kv "mode" "$([ -f "${REPO:-/nonexistent}/deploy/guest/build.sh" ] && echo 'inside a checkout' || echo 'standalone file (all app-specific lines will say so; that is the pre-install answer)')"
 
@@ -140,7 +156,7 @@ if [ -n "$ROUTER" ]; then
       401|403) echo "HTTP ${RCODE%%|*} in ${RCODE##*|}s — reachable, refusing unauthenticated (fine)";;
       *) echo "HTTP ${RCODE%%|*} in ${RCODE##*|}s";; esac)"
 else
-  kv "router probe" "skipped: pass --router https://host/v1 to test it"
+  kv "router probe" "skipped: no ARMARIUM_ROUTER_BASE_URL anywhere yet (normal before the install)"
 fi
 
 printf '\n== end of survey\n'
