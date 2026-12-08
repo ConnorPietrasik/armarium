@@ -1,13 +1,20 @@
-# Portcullis route for Armarium. Merge into portcullis's compose/traefik/dynamic/ and run the panel's
-# `make update` (gated by its doctor, which snapshots and rolls back). The panel prunes deployed Traefik
-# files that are absent from its repo, so this route must live there — a hand-placed file on the host is
-# deleted by the next update and the site is down for a reason nobody can see.
+# Portcullis route for Armarium. Merge into the panel's Traefik dynamic config — deployed at
+# `/opt/panel/traefik/dynamic/` (the panel repo's `traefik/dynamic/`; the static config loads
+# `/etc/traefik/dynamic` in-container, which is the same directory mounted) — and run the panel's update,
+# which snapshots `/opt/panel` first and rolls back if its doctor goes red.
 #
-# Substitute before merging, both from the app's own .env:
-#   __ARMARIUM_HOST__   the host address Traefik reaches the app on (the app runs as a host process, the
-#                       Servitor shape: no container, so this is the docker host's bridge address, not a
-#                       service name — and NOT the loopback address the app binds when the edge key is unset)
+# Substitute before merging:
+#   __ARMARIUM_HOST__   the address Traefik's container can reach the app on. The app is a host process
+#                       (the Servitor shape: no container), so this is a docker host-gateway address — the
+#                       gateway of the network Traefik runs on — and NOT the loopback address the app binds
+#                       when ARMARIUM_EDGE_KEY is unset, and NOT the guest's virbr0 address. `ARMARIUM_BIND`
+#                       has to name an address on that same network or the route 502s with nothing in the
+#                       app's log, because the connection never arrives.
 #   __ARMARIUM_PORT__   ARMARIUM_PORT
+#
+# One more reason not to guess at the header: the panel's static config sets
+# `global.aliasHeadersStrategy: delete`, so a browser cannot smuggle in `X_Armarium_Edge_Key` and have it
+# read as the injected header. That protection is a property of Traefik's config, not of this file.
 #
 # Two gates, both on this route, and the second one is the whole reason a route may not go in early:
 #   (1) auth-chain@file  — Authelia 2FA forward-auth authenticates the *user*;

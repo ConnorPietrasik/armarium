@@ -1,14 +1,20 @@
-# Authelia rules for armarium.pietrasik.top — merge into portcullis's authelia/configuration.yml as a
-# pair, ABOVE the *.pietrasik.top wildcard (the panel's own order is the rule: specific first, wildcard
-# last). Same shape as panel.pietrasik.top and servitor.pietrasik.top.
+# Authelia rules for armarium.pietrasik.top. Insert in the panel's `authelia/configuration.yml` — the
+# deployed file is `/opt/panel/authelia/configuration.yml`, edited in the panel repo — as a pair, directly
+# after the servitor.pietrasik.top pair and ABOVE the `'*.pietrasik.top'` two_factor rule.
+#
+# Spelling taken from that file rather than from Authelia's docs: `subject` is a list (`['group:admins']`),
+# the quote style is bare, and every app pair is followed by its own `deny`. `default_policy: deny` plus
+# first-match-wins means the wildcard is the only thing that can admit a non-admin, so the pair is load
+# bearing in a way that a single rule would not be.
 #
 # Why a pair, and why the order: with no explicit rules the wildcard `two_factor` admits ANY
 # authenticated user on the domain to whatever is behind the route. Armarium's UI queues scrapes of
 # third-party sites, edits the site allowlist (which opens egress from the scraper VM), reads the queue
 # and quarantines adapters, so "authenticated" is not the bar — `admins` is. The app re-checks the group
 # on every route including the SSE stream: this rule is the policy, the app is the proof of it.
-- domain: "armarium.pietrasik.top"
+- domain: armarium.pietrasik.top
   policy: two_factor
-  subject: "group:admins"
-- domain: "armarium.pietrasik.top"
-  policy: deny
+  subject: ['group:admins']
+- domain: armarium.pietrasik.top
+  policy: deny  # the same catch-all the panel and servitor pairs carry: without it, non-admins fall to
+                # the '*.pietrasik.top' two_factor rule and are admitted after 2FA

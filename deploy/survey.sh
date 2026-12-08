@@ -142,12 +142,13 @@ kv "docker networks" "$(docker network ls --format '{{.Name}}' 2>/dev/null | tr 
 for p in /opt/panel /opt/armarium-repo /opt/servitor-repo /opt/servitor/app; do
   kv "$p" "$([ -d "$p" ] && echo present || echo absent)"
 done
-kv "panel top level" "$(ls -1 /opt/panel 2>/dev/null | tr '\n' ' ')"
-# Where the panel keeps Traefik's dynamic config is a fact about this panel, not a guess from a runbook:
-# a merge aimed at a directory that does not exist is a merge that silently does nothing.
-kv "traefik dirs" "$(find /opt/panel -maxdepth 4 -type d \( -name 'dynamic' -o -name 'traefik' \) 2>/dev/null | tr '\n' ' ')"
-kv "routes already defined" "$(grep -rhoE '^\s{4}[a-z0-9_-]+:' /opt/panel/*traefik*/dynamic/*.yml /opt/panel/*/*traefik*/dynamic/*.yml 2>/dev/null | tr -d ' ' | sort -u | tr '\n' ' ')"
-kv "authelia config" "$(find /opt/panel -maxdepth 4 -name 'configuration.yml' -path '*authelia*' 2>/dev/null | head -1)"
+# Read off this host, not guessed: `/opt/panel/traefik/dynamic` and `/opt/panel/authelia/configuration.yml`.
+# A merge aimed at a directory that does not exist is a merge that silently does nothing.
+kv "traefik dynamic" "$(ls -1 /opt/panel/traefik/dynamic 2>/dev/null | tr '\n' ' ')"
+kv "armarium route present" "$(ls /opt/panel/traefik/dynamic/armarium.yml 2>/dev/null || echo 'not yet')"
+kv "middlewares defined" "$(awk '/^  [a-z0-9_-]+:/{gsub(/[: ]/,\"\");print}' /opt/panel/traefik/dynamic/middlewares.yml 2>/dev/null | tr '\n' ' ')"
+kv "authelia rules" "$(grep -c 'domain:' /opt/panel/authelia/configuration.yml 2>/dev/null) domain: rules; apps seen: $(grep -oE 'domain: [a-z0-9.*-]+' /opt/panel/authelia/configuration.yml 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
+kv "docker network gateways" "$(docker network inspect $(docker network ls -q) --format '{{.Name}} {{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null | tr '\n' '|')  (the gateway of the network Traefik is on is the address __ARMARIUM_HOST__ becomes)"
 kv "armarium units" "$(systemctl list-unit-files 'armarium*' 2>/dev/null | awk 'NR>1 && NF{printf "%s(%s) ", $1, $2}')"
 kv "servitor units" "$(systemctl list-unit-files 'servitor*' 2>/dev/null | awk 'NR>1 && NF{printf "%s(%s) ", $1, $2}')"
 

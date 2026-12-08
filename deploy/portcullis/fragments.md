@@ -21,8 +21,9 @@ token and reading the resulting silence as an app bug.
 
 ## 2. `setup/common.sh` — substitute, then refuse to ship leftovers
 
-Add `__ARMARIUM_EDGE_KEY__` to the existing sed list over the deployed Traefik dynamic config **and** to
-the leftover grep that fails the run when a placeholder survives. Both guards matter: an unsubstituted
+Add `__ARMARIUM_EDGE_KEY__` to the existing sed list that `stack_sync_configs` (setup/common.sh) runs over
+the deployed dynamic config — `/opt/panel/traefik/dynamic/*.yml`, which is where `armarium.yml` and
+`armarium-edge` land — **and** to the leftover grep that fails the run when a placeholder survives. Both guards matter: an unsubstituted
 placeholder 401s everything, and an *empty* substitution sends an empty header which the app also refuses.
 Those two look identical from a browser and are one `grep` apart.
 
@@ -44,6 +45,9 @@ check_armarium_edge_key() {
 somewhere else, change it here and in `deploy/setup.sh` — one of the two is how that drift starts.
 
 ## 4. The panel's doctor — an `armarium` section, absent means skip
+
+The panel already snapshots (`/opt/panel/.update-snapshot-*`) and rolls back on a red doctor, so this
+section is load bearing during an update and not only decorative.
 
 ```sh
 if [ -x /opt/armarium-repo/deploy/doctor.sh ]; then
