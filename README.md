@@ -52,8 +52,8 @@ Status: Local development (code, UI, tests, doctor) is done. Translation agents 
 ```
 make venv        # creates .venv
 make check       # check that no contract is violated
-make test        # 360 tests that don’t require VM, model or network
-make integration # 265 tests that don’t require VM, model or network (mock site, mock router, mock VM)
+make test        # 364 tests that don’t require VM, model or network
+make integration # 267 tests that don’t require VM, model or network (mock site, mock router, mock VM)
 make test-live   # the real thing: needs ARMARIUM_LIVE=1 plus a booted guest, a real router, and for one of them a real novel site
 make lint        # python lint
 make doctor-local  # checks things locally that don’t require server/VM/model access
