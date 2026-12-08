@@ -1,0 +1,457 @@
+"""The UI-facing API: gates first, then the payloads the SPA renders.
+
+The security assertions are exhaustive on purpose — every route is exercised without the
+edge key, because one forgotten route is an unauthenticated live view of the whole system.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from app import jobs, repo
+
+HEADERS = {"x-armarium-edge-key": "edge-key-123", "remote-groups": "admins"}
+
+
+@pytest.fixture
+def seeded(db, store, novel, chapter, router, monkeypatch):
+    """A novel with one final chapter + translation, glossary, synopsis, jobs and events."""
+    from app.pipeline.loop import translate_chapter
+
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
+    from app.llm import LLM, Provider
+
+    provider = Provider.from_settings(
+        {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"}
+    )
+    router.script(reviewer=[{"verdict": "clean", "completeness_ratio": 1.0, "findings": []}])
+    novel_id, chapter_id = chapter
+    db.set_setting(
+        "provider", {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"}
+    )
+    res = translate_chapter(db, store, LLM(provider), novel_id=novel_id, chapter_id=chapter_id)
+    assert res.status == "final", res.as_dict()
+    repo.upsert_glossary(db, novel_id, "西稚", target="Xizhi", source="user", locked=True)
+    jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id)
+    return {
+        "novel_id": novel_id,
+        "chapter_id": chapter_id,
+        "translation_id": int(res.translation_id),
+        "store": store,
+        "db": db,
+    }
+
+
+# --- the gate ---------------------------------------------------------------
+
+ROUTES = [
+    ("get", "/api/novels"),
+    ("get", "/api/novels/1"),
+    ("post", "/api/novels"),
+    ("get", "/api/chapters/1"),
+    ("get", "/api/translations/1"),
+    ("get", "/api/chapters/1/raw"),
+    ("get", "/api/novels/1/notes"),
+    ("get", "/api/queue"),
+    ("post", "/api/chapters/1/retry"),
+    ("post", "/api/novels/1/resume"),
+    ("post", "/api/novels/1/read/3"),
+    ("get", "/api/novels/1/library"),
+    ("get", "/api/novels/1/library/slug"),
+    ("put", "/api/novels/1/library/slug"),
+    ("post", "/api/novels/1/library"),
+    ("post", "/api/novels/1/library/export"),
+    ("put", "/api/novels/1/library/text"),
+    ("post", "/api/novels/1/glossary"),
+    ("post", "/api/novels/1/glossary/rename"),
+    ("get", "/api/settings"),
+    ("put", "/api/settings"),
+    ("post", "/api/settings/preflight"),
+    ("get", "/api/allowlist"),
+    ("post", "/api/allowlist"),
+    ("delete", "/api/allowlist"),
+    ("get", "/api/doctor"),
+    ("get", "/api/events"),
+    ("get", "/api/stream"),
+    ("get", "/"),
+    ("get", "/novel/1"),
+    ("get", "/static/app.js"),
+    ("get", "/api/not-a-real-endpoint"),
+    ("post", "/api/translations/1/current"),
+    ("get", "/api/translations/1/names"),
+]
+
+
+@pytest.mark.parametrize("method,path", ROUTES)
+def test_every_route_needs_the_edge_key(ui_client, method, path):
+    r = ui_client.request(method.upper(), path, headers={"x-armarium-edge-key": "", "remote-groups": ""})
+    assert r.status_code == 403, f"{method.upper()} {path} answered {r.status_code} without a key"
+    assert "edge key" in r.text
+
+
+@pytest.mark.parametrize("method,path", ROUTES)
+def test_the_admins_group_is_required_too(ui_client, method, path):
+    r = ui_client.request(method.upper(), path, headers={"remote-groups": "everyone"})
+    assert r.status_code == 403 and "Remote-Groups" in r.text
+
+
+def test_healthz_is_the_one_open_route_because_it_answers_nothing(ui_client):
+    r = ui_client.get("/healthz", headers={"x-armarium-edge-key": "", "remote-groups": ""})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert "store_free_gb" in r.json()
+
+
+def test_sse_stream_is_guarded_and_streams(seeded, ui_client):
+    with ui_client.stream("GET", "/api/stream?until_s=0.6") as r:
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/event-stream")
+        assert r.headers["x-accel-buffering"] == "no", "Traefik must not buffer this"
+        lines = list(r.iter_lines())
+    assert lines[0].startswith("retry:"), "first frame tells the browser how to reconnect"
+
+
+def test_sse_replays_recent_progress_then_follows(seeded, ui_client):
+    seeded["db"].event("unittest", "hello from the gate")
+    with ui_client.stream("GET", "/api/stream?until_s=1.0") as r:
+        data = [json.loads(line[5:].strip()) for line in r.iter_lines() if line.startswith("data:")]
+    messages = [d["message"] for d in data]
+    assert messages[-1] == "hello from the gate", "a reconnect sees what happened while away"
+    assert all("id" in d and "type" in d for d in data)
+
+
+# --- library ----------------------------------------------------------------
+
+
+def test_novels_list_carries_progress(ui_client, seeded):
+    r = ui_client.get("/api/novels")
+    assert r.status_code == 200
+    row = r.json()[0]
+    assert row["title"] == "例书" and row["state"]
+    assert row["progress"]["total"] == 1 and row["progress"]["final"] == 1
+
+
+def test_novel_detail_carries_glossary_pronouns_and_events(ui_client, seeded):
+    r = ui_client.get(f"/api/novels/{seeded['novel_id']}")
+    body = r.json()
+    assert body["chapters"][0]["number"] == 1
+    assert body["glossary"][0]["target"] == "Xizhi" and body["glossary"][0]["locked"] == 1
+    assert "unittest" not in json.dumps(body["events"])
+    assert body["events"], "the UI reads this list"
+
+
+def test_unknown_ids_are_404_not_500(ui_client, seeded):
+    assert ui_client.get("/api/novels/9999").status_code == 404
+    assert ui_client.get("/api/chapters/9999").status_code == 404
+    assert ui_client.get("/api/translations/9999").status_code == 404
+
+
+def test_chapter_detail_carries_translation_annotations_findings_and_history(ui_client, seeded):
+    r = ui_client.get(f"/api/chapters/{seeded['chapter_id']}")
+    body = r.json()
+    assert body["state"] == "final"
+    assert body["translation"]["id"] == seeded["translation_id"]
+    assert body["translation"]["model"] == "radiance"
+    assert "prompt_version" in body["translation"] and body["translation"]["prompt_version"].startswith("zh/")
+    assert all(a["span_end"] > a["span_start"] for a in body["annotations"]), "offsets resolved"
+    assert body["findings"] == [], "a clean review leaves nothing open"
+    assert [h["id"] for h in body["history"]] == [seeded["translation_id"]]
+
+
+def test_translation_text_is_plain_text(ui_client, seeded):
+    r = ui_client.get(f"/api/translations/{seeded['translation_id']}")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    assert "\n" in r.text and "<p>" not in r.text
+
+
+def test_raw_view_is_text_plain_never_rendered(ui_client, seeded):
+    r = ui_client.get(f"/api/chapters/{seeded['chapter_id']}/raw")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/plain")
+    assert "text/html" not in r.headers["content-type"], "scraped bytes are data, not markup"
+    assert 'id="Content"' in r.text, "the stored HTML is exactly what was fetched"
+
+
+def test_cultural_notes_are_listed_per_novel(db, store, ui_client, seeded):
+    tid = seeded["translation_id"]
+    store_text = store.text_of(repo.get_translation(db, tid)["target_path"])
+    at = store_text.find("\n") + 1
+    repo.add_annotations(
+        db,
+        tid,
+        [
+            {
+                "span_start": at,
+                "span_end": at + 5,
+                "kind": "cultural",
+                "note": "铁公鸡 rendered literally as iron rooster",
+            }
+        ],
+    )
+    r = ui_client.get(f"/api/novels/{seeded['novel_id']}/notes")
+    assert r.status_code == 200
+    notes = r.json()
+    mine = [n for n in notes if "iron rooster" in n["note"]]
+    assert mine and mine[0]["kind"] == "cultural" and mine[0]["chapter"] == 1
+    assert all("translation_id" in n for n in notes), "each note is traceable to a candidate"
+
+
+# --- operations -------------------------------------------------------------
+
+
+def test_queue_and_reading_position_drive_priority(ui_client, seeded):
+    q = ui_client.get("/api/queue").json()
+    assert q["counts"]["ready"] == 1 and len(q["jobs"]) == 1
+    assert q["jobs"][0]["chapter_number"] == 1
+
+    other = ui_client.post(
+        "/api/novels", json={"url": "https://shape-a.example/read/42424/", "dispatch": False}
+    )
+    nid = other.json()["novel_id"]
+    r = ui_client.post(f"/api/novels/{nid}/read/7")
+    assert r.json()["ok"] is True
+    assert db_read_last_read(seeded["db"], nid) == 7
+
+
+def db_read_last_read(db, novel_id):
+    return db.conn.execute("select last_read_number n from novels where id = ?", (novel_id,)).fetchone()["n"]
+
+
+def test_retry_and_resume_requeue_work(ui_client, seeded, db):
+    repo.set_chapter_state(seeded["db"], seeded["chapter_id"], "failed", "router 503")
+    r = ui_client.post(f"/api/chapters/{seeded['chapter_id']}/retry")
+    assert r.json()["ok"] is True
+    assert jobs.counts(seeded["db"])["ready"] == 1, "one job per chapter: retry never piles up"
+
+    jobs.enqueue(seeded["db"], "translate", novel_id=seeded["novel_id"])
+    job = jobs.claim(seeded["db"], "w")
+    jobs.finish(seeded["db"], int(job.id), ok=False, error="boom", park=True)
+    out = ui_client.post(f"/api/novels/{seeded['novel_id']}/resume").json()
+    assert out["requeued"] >= 1 and jobs.counts(seeded["db"])["ready"] >= 1
+
+
+def test_glossary_edit_locks_and_rename_re_renders(ui_client, seeded, db, store):
+    r = ui_client.post(
+        f"/api/novels/{seeded['novel_id']}/glossary",
+        json={"term": "明野", "target": "Ming Ye", "gender": "male", "locked": True},
+    )
+    assert r.status_code == 200
+    row = {g["term"]: g for g in repo.glossary_rows(db, seeded["novel_id"])}["明野"]
+    assert (row["target"], row["source"], row["locked"]) == ("Ming Ye", "user", 1)
+
+    # put the rendered name in the stored translation, then rename it through the API
+    chapter_row = repo.get_chapter(db, seeded["chapter_id"])
+    tid = int(chapter_row["current_translation"])
+    old = store.text_of(repo.get_translation(db, tid)["target_path"])
+    _, path = store.put_text("translations", seeded["novel_id"], "Xizhi looked away. " + old)
+    db.conn.execute("update translations set target_path = ? where id = ?", (path, tid))
+
+    out = ui_client.post(
+        f"/api/novels/{seeded['novel_id']}/glossary/rename", json={"term": "西稚", "target": "Sai"}
+    ).json()
+    assert out["re_rendered"] == [1]
+    new_tid = int(repo.get_chapter(db, seeded["chapter_id"])["current_translation"])
+    text = store.text_of(repo.get_translation(db, new_tid)["target_path"])
+    assert "Sai" in text and "Xizhi" not in text
+    assert new_tid != tid, "the re-render is a new candidate row, not an overwrite"
+
+    bad = ui_client.post(f"/api/novels/{seeded['novel_id']}/glossary", json={})
+    assert bad.status_code == 422
+
+
+def test_settings_never_echo_the_key_and_preflight_reports_the_router(ui_client, seeded, router):
+    s = ui_client.get("/api/settings").json()
+    assert s["provider"]["model"] == "radiance"
+    assert s["provider"]["api_key_env"] == "ARMARIUM_LLM_API_KEY"
+    assert "mock-llm-key" not in json.dumps(s), "the secret never enters the DB or this response"
+
+    r = ui_client.post("/api/settings/preflight")
+    assert r.status_code == 200 and r.json()["ok"] is True and r.json()["latency_ms"] >= 0
+
+    router.faults(models=["other-model"])
+    bad = ui_client.post("/api/settings/preflight")
+    assert bad.status_code == 409 and "not served" in bad.json()["reason"]
+    assert ui_client.get("/api/settings").json()["preflight"]["ok"] is False
+
+
+def test_settings_put_is_recorded_as_an_event(ui_client, seeded, db):
+    ui_client.put("/api/settings", json={"fix_rounds": 2, "politeness_tier": "normal"})
+    assert db.setting("fix_rounds") == 2 and db.setting("politeness_tier") == "normal"
+    assert any(e["type"] == "settings" for e in db.recent_events(10))
+
+
+def test_doctor_reports_locally_without_lying_about_the_server(ui_client, seeded):
+    r = ui_client.get("/api/doctor")
+    assert r.status_code == 200
+    body = r.json()
+    checks = {c["name"]: c for c in body["checks"]}
+    assert checks["app_healthz"]["state"] == "ok"
+    assert checks["db_writable"]["state"] == "ok"
+    assert checks["adapter_registry"]["state"] == "ok"
+    assert checks["model_router"]["state"] in ("ok", "skip")
+    assert checks["edge_key"]["state"] == "skip", "host .env files are not this machine's business"
+    assert body["state"] in ("ok", "warn"), "a laptop run never reports fail for server-only checks"
+
+
+# --- allowlist --------------------------------------------------------------
+
+
+def test_allowlist_crud_is_db_owned_and_logged(ui_client, db):
+    assert (
+        ui_client.post("/api/allowlist", json={"domain": "shape-a.example", "note": "pilot"}).json()["added"]
+        is True
+    )
+    assert [d["domain"] for d in ui_client.get("/api/allowlist").json()] == ["shape-a.example"]
+    assert ui_client.post("/api/allowlist", json={}).status_code == 422
+    assert ui_client.delete("/api/allowlist", params={"domain": "shape-a.example"}).json()["removed"] is True
+    assert ui_client.get("/api/allowlist").json() == []
+
+
+def test_allowlist_pushes_to_the_vm_and_reports_a_guest_failure(ui_client_with_vm, db, vm):
+    r = ui_client_with_vm.post("/api/allowlist", json={"domain": "shape-a.example"})
+    assert r.status_code == 200 and r.json()["pushed"]["applied"] == ["shape-a.example"]
+    assert "shape-a.example" in vm.proxy_conf.read_text()
+
+    vm.faults["drift_allowlist"] = True
+    repo.allowlist_add(db, "dl-one.example")
+    pushed = ui_client_with_vm.post("/api/allowlist", json={"domain": "dl-one.example"}).json()
+    applied = pushed["pushed"]["applied"]
+    # The point is not which domain the guest dropped, it is that the response carries the guest's
+    # answer rather than the list the app sent: the UI reads this to say "the guest enforces 1 of 2".
+    assert len(applied) == 1 and len(repo.allowlist_rows(db)) == 2, "fewer enforced than held, in writing"
+    assert applied == vm.allowlist, "the response is what the guest reported, not what we asked for"
+
+
+def test_adding_a_novel_probes_through_the_vm_and_queues_bulk(ui_client_with_vm, db, site):
+    # The adapter is named because the mock site is served on loopback and `shape_a` declares the host
+    # it was generated for: this is the documented exception ("a URL whose host is not the production
+    # one needs the name carried across the wire"), not a licence for the app to guess. A URL on a host
+    # nothing claims takes the other path — see `test_a_url_no_adapter_claims_starts_a_draft`.
+    r = ui_client_with_vm.post(
+        "/api/novels", json={"url": site.url("/read/27965/2.html"), "adapter_id": "shape_a"}
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["probe"]["title"] == "例书" and body["probe"]["chapters"]
+    novel = repo.get_novel(db, body["novel_id"])
+    assert novel["title"] == "例书" and novel["state"] == "queued"
+    q = jobs.queue(db, 5)
+    # `payload`, decoded: `jobs.queue()` hands the operations view objects, not JSON strings.
+    assert [j["type"] for j in q] == ["scrape"] and q[0]["payload"]["mode"] == "bulk"
+
+
+def test_a_failed_probe_is_reported_not_swallowed(ui_client_with_vm, db, site):
+    r = ui_client_with_vm.post("/api/novels", json={"url": "https://shape-a.example/read/99999/"})
+    assert r.status_code == 502 and "probe_error" in r.json()
+    assert repo.get_novel(db, r.json()["novel_id"])["state"] == "queued"
+
+
+# --- the SPA shell ----------------------------------------------------------
+
+
+def test_the_app_serves_the_shell_for_any_client_route(ui_client):
+    for path in ("/", "/novel/3", "/read/12", "/ops"):
+        r = ui_client.get(path)
+        assert r.status_code == 200 and "Armarium" in r.text
+        assert 'src="/static/app.js"' in r.text, "one shell: the hash route is the client's business"
+
+
+def test_static_assets_are_served(ui_client):
+    for path in ("/static/app.js", "/static/style.css"):
+        r = ui_client.get(path)
+        assert r.status_code == 200 and len(r.text) > 400, path
+
+
+def test_unknown_api_paths_answer_json_not_the_shell(ui_client):
+    r = ui_client.get("/api/not-a-real-endpoint")
+    assert r.status_code == 404 and r.json()["error"] == "no such endpoint"
+
+
+def test_the_candidate_view_carries_what_the_reader_shows(ui_client, seeded):
+    body = ui_client.get(f"/api/chapters/{seeded['chapter_id']}").json()
+    t = body["translation"]
+    assert t["status"] == "final" and t["target_path"].endswith(".md")
+    assert t["tokens_in"] > 0 and t["tokens_out"] > 0, "each candidate records what it cost"
+    assert json.loads(t["reviewer_verdict_json"])["verdict"] == "clean"
+    assert body["history"] and body["history"][-1]["id"] == seeded["translation_id"]
+
+
+def test_moving_the_current_pointer_never_touches_history(ui_client, seeded, db, store):
+    """Corrections are a pointer move. Both candidates stay on disk and readable, so a
+    bad fix round is steppable-back-from."""
+    tid = seeded["translation_id"]
+    cur = db.conn.execute("select * from translations where id = ?", (tid,)).fetchone()
+    _, path = store.put_text("translations", seeded["novel_id"], "a corrected reading\n\nsecond paragraph")
+    tid2 = db.conn.execute(
+        "insert into translations(chapter_id, revision_id, created_at, model, status, target_path, "
+        "fix_rounds_used) values(?,?,?,?,?,?,?)",
+        (cur["chapter_id"], cur["revision_id"], repo.now(), "other-model", "final", path, 0),
+    ).lastrowid
+
+    assert ui_client.post(f"/api/translations/{tid2}/current").json()["previous"] == tid
+    assert int(repo.get_chapter(db, seeded["chapter_id"])["current_translation"]) == tid2
+    assert ui_client.get(f"/api/translations/{tid2}").text.startswith("a corrected reading")
+    assert ui_client.get(f"/api/translations/{tid}").status_code == 200, "the old candidate survives"
+    assert any("is now current" in e["message"] for e in db.recent_events(20, seeded["novel_id"]))
+
+
+def test_the_spa_only_calls_endpoints_that_exist(ui_client):
+    """The stub suite cannot run JavaScript, but it can read it: every path the SPA
+    fetches has to be a route this app actually serves, or a screen silently breaks."""
+    import re
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parents[2] / "static" / "app.js").read_text(encoding="utf-8")
+    used = {
+        re.sub(r"\$\{[^}]*\}", "1", p) for p in re.findall(r"""[`"'](/(?:api|healthz|static)/[^`"'?]*)""", js)
+    }
+    assert len(used) >= 10, f"the extraction found almost nothing: {sorted(used)}"
+
+    templates = [r.path for r in ui_client.app.routes if hasattr(r, "path")]
+    patterns = {
+        t: re.compile(
+            "^"
+            + "".join(
+                "/[^/]+" if seg.startswith("{") else "/" + re.escape(seg) for seg in t.strip("/").split("/")
+            )
+            + "$"
+        )
+        for t in templates
+    }
+    dead = [u for u in sorted(used) if not any(rx.fullmatch(u) for rx in patterns.values())]
+    assert not dead, f"the SPA calls paths that do not exist: {dead}"
+
+
+def test_adding_a_novel_can_name_the_adapter(db, ui_client_with_vm, site):
+    """The guest will not guess which adapter owns a URL, so the API has to carry the name.
+    A fixture site on a lab address is not `www.shape-a.example`: without this, an operator
+    cannot scrape anything the guest can actually reach but whose DNS does not match."""
+    from app import jobs
+
+    r = ui_client_with_vm.post("/api/novels", json={"url": site.url("/read/27965/"), "adapter_id": "shape_a"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["novel_id"] and body["probe"]["title"] == "例书"
+    row = db.conn.execute("select adapter_id from novels where id = ?", (body["novel_id"],)).fetchone()
+    assert row["adapter_id"] == "shape_a", "stored: later dispatches name it instead of guessing"
+    assert jobs.queue(db, 5), "the scrape job is queued"
+
+
+def test_role_models_round_trip_through_settings(ui_client, seeded):
+    """Operations sets which model answers each role; the provider row carries it and the
+    GET shows it, so "what is translating my chapters" has an answer on screen."""
+    r = ui_client.put(
+        "/api/settings",
+        json={
+            "provider": {
+                "base_url": "https://tp2.example/v1",
+                "model": "Qwen3.8-27B",
+                "api_key_env": "ARMARIUM_LLM_API_KEY",
+                "roles": {"translator": {"model": "Qwen4-35B"}, "reviewer": {"model": "Qwen3.8-27B"}},
+            }
+        },
+    )
+    assert r.status_code == 200, r.text
+    roles = ui_client.get("/api/settings").json()["provider"]["roles"]
+    assert roles["translator"]["model"] == "Qwen4-35B"
+    assert roles["reviewer"]["model"] == "Qwen3.8-27B"

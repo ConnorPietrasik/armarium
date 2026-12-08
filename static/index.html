@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Armarium</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="#/">Armarium</a>
+  <nav class="nav">
+    <a href="#/">Library</a>
+    <a href="#/ops">Operations</a>
+  </nav>
+  <div class="spacer"></div>
+  <span id="live" class="dot" title="progress stream">●</span>
+  <span id="health" class="muted small"></span>
+</header>
+
+<main id="view"><p class="muted">loading…</p></main>
+
+<footer class="bar foot">
+  <div id="ticker" class="ticker muted small">waiting for events…</div>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

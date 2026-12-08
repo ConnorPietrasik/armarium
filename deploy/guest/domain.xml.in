@@ -1,0 +1,75 @@
+<!-- The scraper VM. Generated from this file by deploy/guest/build.sh (substitutions
+     shown as @CAPS@) so the domain that runs is the one the build just described.
+
+     Two deliberate choices worth keeping:
+
+     * No bootloader in the image: the kernel and initrd are shipped next to the qcow2 and
+       named here. A guest that needs a bootloader needs a disk write at build time that
+       can fail quietly, and a VM that comes up with a GRUB prompt over a serial console
+       nobody is watching is not a repairable failure.
+
+     * One NIC, on the bridge the app dispatches across. In production that bridge carries
+       no default route to the internet (deploy/portcullis/RUNBOOK.md step 3); the guest's
+       own nftables is the second lock, and the two fail independently.
+
+     on_release: destroy — a domain that pauses when the host suspends would sit holding a
+     half-finished scrape and a filled politeness window. -->
+<domain type='kvm'>
+  <name>armarium-guest</name>
+  <memory unit='MiB'>@RAM_MB@</memory>
+  <vcpu placement='static'>@VCPUS@</vcpu>
+  <os>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <!-- no bootloader in the image: the build ships the kernel and initrd beside the
+         qcow2 and names them here, so "the VM boots" has one cause instead of three -->
+    <kernel>@VMLINUZ@</kernel>
+    <initrd>@INITRAMFS@</initrd>
+    <cmdline>root=UUID=@ROOT_UUID@ rw console=ttyS0 net.ifnames=1 systemd.default_unit=multi-user.target quiet</cmdline>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+  </features>
+  <cpu mode='host-passthrough' check='partial'/>
+  <clock offset='utc'>
+    <timer name='kvmclock'/>
+  </clock>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled='no'/>
+    <suspend-to-disk enabled='no'/>
+  </pm>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2' cache='writeback' io='io_uring' discard='unmap'/>
+      <source file='@IMAGE@'/>
+      <target dev='vda' bus='virtio'/>
+      <address type='pci' domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+    </disk>
+    <!-- type='network', not a raw bridge: libvirt owns the addressing and the local test
+         works against its default NAT network with nothing extra created. The production
+         topology in deploy/portcullis/RUNBOOK.md step 3 replaces this with the private
+         edge bridge, which has no route to the internet. -->
+    <interface type='network'>
+      <mac address='@VM_MAC@'/>
+      <source network='@NETWORK@'/>
+      <model type='virtio'/>
+      <address type='pci' domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+    </interface>
+    <serial type='file'>
+      <source path='/var/log/libvirt/qemu/armarium-guest.serial.log'/>
+      <target type='isa-serial' port='0'/>
+    </serial>
+    <console type='pty'>
+      <target type='serial' port='0'/>
+    </console>
+    <input type='keyboard' bus='virtio'/>
+    <video>
+      <model type='none'/>
+    </video>
+    <memballoon model='virtio'/>
+  </devices>
+</domain>

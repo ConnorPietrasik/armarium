@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "armarium"
+version = "0.1.0"
+description = "Self-hosted novel scraping and translation site (scraping quarantined in a VM)"
+requires-python = ">=3.14"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+    "pyflakes>=3.2",
+]
+# Traditional -> Simplified normalisation (languages/zh t2s transform).
+# No adapter in v1 needs it; declaring t2s without this installed is a hard error.
+zh-normalize = ["OpenCC>=1.1"]
+
+[tool.setuptools.packages.find]
+include = ["app", "app.*", "adapters", "adapters.*"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+addopts = "-q"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: hits a real model endpoint (needs ARMARIUM_LIVE=1 + a reachable router)",
+    "guest: needs the running scraper VM (skipped on a dev box)",
+]

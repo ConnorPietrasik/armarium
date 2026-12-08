@@ -1,0 +1,145 @@
+/* Armarium. No framework, no build step: one stylesheet, one script.
+   The reader is the thing that matters, so it gets the typographic care. */
+
+:root {
+  --bg: #14161a;
+  --panel: #1b1e24;
+  --panel-2: #22262e;
+  --line: #2d323c;
+  --ink: #dfe3ea;
+  --muted: #8b94a3;
+  --accent: #e8b44c;
+  --ok: #6cc07a;
+  --warn: #e8b44c;
+  --fail: #e06c6c;
+  --skip: #6b7480;
+  --reading: #e6e1d6;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.55 system-ui, "Segoe UI", Roboto, sans-serif;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.bar {
+  display: flex; align-items: center; gap: 18px;
+  padding: 10px 20px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.foot { border-top: 1px solid var(--line); border-bottom: 0; }
+.brand { color: var(--accent); font-weight: 650; letter-spacing: .04em; text-decoration: none; font-size: 17px; }
+.nav { display: flex; gap: 14px; }
+.nav a { color: var(--muted); text-decoration: none; }
+.nav a:hover, .nav a.on { color: var(--ink); }
+.spacer { flex: 1; }
+.muted { color: var(--muted); }
+.small { font-size: 12.5px; }
+.dot { color: var(--skip); }
+.dot.on { color: var(--ok); }
+.dot.err { color: var(--fail); }
+.ticker { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; width: 100%; }
+
+main { flex: 1; padding: 20px; max-width: 1200px; width: 100%; margin: 0 auto; }
+
+h1 { font-size: 21px; margin: 0 0 4px; }
+h2 { font-size: 15px; margin: 22px 0 8px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .07em; }
+a { color: var(--accent); }
+
+.card, .panel {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px;
+}
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
+.novel { display: flex; gap: 12px; text-decoration: none; color: inherit; }
+.novel:hover { border-color: var(--accent); }
+.tile {
+  flex: 0 0 46px; height: 62px; border-radius: 5px; background: var(--panel-2);
+  display: grid; place-items: center; color: var(--muted); font-size: 19px;
+}
+.novel h3 { margin: 0 0 2px; font-size: 16px; }
+.novel .who { color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+.bar-track { height: 5px; background: var(--panel-2); border-radius: 3px; overflow: hidden; display: flex; }
+.bar-track i { display: block; height: 100%; }
+.fill-final { background: var(--ok); }
+.fill-stalled { background: var(--warn); }
+.fill-rejected { background: var(--fail); }
+.fill-queued { background: var(--skip); }
+
+.chip {
+  display: inline-block; padding: 1px 7px; border-radius: 20px; font-size: 11.5px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
+}
+.chip.final, .chip.ok, .chip.ready { color: var(--ok); border-color: #2c4a33; }
+.chip.stalled, .chip.running, .chip.probing { color: var(--warn); border-color: #4a4029; }
+.chip.rejected, .chip.blocked, .chip.failed, .chip.parked { color: var(--fail); border-color: #4a2c2c; }
+.chip.extracted, .chip.translating, .chip.scraping { color: #79a7d0; border-color: #2b3a4a; }
+
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+tr:hover td { background: var(--panel-2); }
+
+input, select, textarea, button {
+  font: inherit; color: inherit; background: var(--panel-2);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px;
+}
+input:focus, select:focus, textarea:focus { outline: 1px solid var(--accent); }
+button { cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button.mini { padding: 2px 8px; font-size: 12.5px; }
+form.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+form.row input { flex: 1 1 220px; }
+
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 16px 0 12px; }
+.tabs button { background: transparent; border-color: transparent; color: var(--muted); }
+.tabs button.on { background: var(--panel); border-color: var(--line); color: var(--ink); }
+
+.chapters { columns: 2 260px; column-gap: 22px; }
+.chapters a {
+  display: flex; justify-content: space-between; gap: 8px; padding: 3px 0;
+  color: var(--ink); text-decoration: none; font-size: 13.5px; break-inside: avoid;
+}
+.chapters a:hover span.t { color: var(--accent); }
+.chapters a span.t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+/* --- reader --- */
+.reader { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 24px; align-items: start; }
+@media (max-width: 980px) { .reader { grid-template-columns: 1fr; } }
+.prose {
+  background: #191b1f; border: 1px solid var(--line); border-radius: 10px;
+  padding: 30px clamp(18px, 4vw, 54px) 44px;
+}
+.prose p {
+  color: var(--reading); font-family: Georgia, "Iowan Old Style", serif;
+  font-size: 17.5px; line-height: 1.78; margin: 0 0 1.05em; text-indent: 1.4em;
+}
+.prose p.note { text-indent: 0; border-left: 2px solid var(--line); padding-left: 12px; color: var(--muted); font-size: 15px; }
+.prose p.hit { background: #2a2718; box-shadow: -6px 0 0 var(--accent); }
+/* A name the library pinned. The dot underlines it without pretending it is a hyperlink: the
+   reader is reading, and the annotation is in the title attribute. */
+.prose .name { border-bottom: 1px dotted var(--accent); cursor: help; }
+.prose .name.lit { font-style: italic; }
+.prose h2 { color: var(--ink); text-transform: none; letter-spacing: 0; font-size: 20px; margin: 0 0 18px; }
+aside .panel { margin-bottom: 12px; }
+aside ol { margin: 0; padding-left: 18px; }
+aside li { margin: 0 0 8px; font-size: 13.5px; }
+aside li .kind { color: var(--accent); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; }
+pre.raw {
+  background: #12141700; border: 1px solid var(--line); border-radius: 8px; padding: 12px;
+  max-height: 60vh; overflow: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word;
+}
+.evt { font-size: 13px; padding: 3px 0; border-bottom: 1px solid var(--line); }
+.evt b { color: var(--accent); font-weight: 600; }
+.state-ok { color: var(--ok); } .state-warn { color: var(--warn); }
+.state-fail { color: var(--fail); } .state-skip { color: var(--skip); }
+.err { color: var(--fail); }
+.kv { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px; font-size: 13.5px; }
+.kv div:nth-child(odd) { color: var(--muted); }

@@ -1,0 +1,351 @@
+"""Doctor — the GREEN list from DESIGN, as code.
+
+Tri-state per check: ok / warn / fail, plus skip with a reason (a check that needs the
+server on a laptop says so instead of lying). `--local` runs the subset that is
+meaningful on a dev box; the server run is what `make doctor` / the panel action uses.
+
+Read-only by design: the doctor never repairs, it tells you what is not true.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from app import adapters_runtime, repo, scrape_contract
+from app.db import DB
+from app.env import Config
+from app.llm import LLM, Provider
+from app.store import Store
+from app.vm_client import VMClient, VMError
+
+OK, WARN, FAIL, SKIP = "ok", "warn", "fail", "skip"
+
+# Host paths come from configuration (ARMARIUM_PANEL_ENV / _REPO_ENV / _TRAEFIK_DYNAMIC);
+# these names are only the argument defaults so the checks stay readable.
+
+
+@dataclass
+class Check:
+    name: str
+    state: str
+    detail: str = ""
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class Report:
+    checks: list[Check] = field(default_factory=list)
+
+    def add(self, name: str, state: str, detail: str = "") -> None:
+        self.checks.append(Check(name, state, detail))
+
+    def add_check(self, check: Check) -> None:
+        self.checks.append(check)
+
+    @property
+    def state(self) -> str:
+        states = {c.state for c in self.checks}
+        if FAIL in states:
+            return FAIL
+        if WARN in states:
+            return WARN
+        return OK
+
+    def as_dict(self) -> dict:
+        return {"state": self.state, "checks": [c.as_dict() for c in self.checks]}
+
+
+def _read_env(path: str) -> dict[str, str]:
+    from app.env import parse_env_file
+
+    return parse_env_file(path)
+
+
+def check_healthz(db: DB) -> Check:
+    row = db.conn.execute("select 1 n").fetchone()
+    return Check("app_healthz", OK if row and row["n"] == 1 else FAIL, "db answers select 1")
+
+
+def check_db_writable(db: DB) -> Check:
+    try:
+        db.conn.execute("create table if not exists _doctor_probe (x integer)")
+        db.conn.execute("insert into _doctor_probe(x) values (1)")
+        db.conn.execute("drop table _doctor_probe")
+    except sqlite3.Error as e:
+        return Check("db_writable", FAIL, str(e))
+    return Check("db_writable", OK, db.path)
+
+
+def check_store(store: Store, *, server: bool, prefix: str = "/models") -> Check:
+    try:
+        probe = store.root / ".doctor-probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as e:
+        return Check("blob_store", FAIL, f"{store.root}: {e}")
+    free = store.free_space_gb()
+    on_models = store.on_models_fs(prefix)
+    if not on_models:
+        return Check(
+            "blob_store",
+            FAIL if server else WARN,
+            f"{store.root} resolves to {store.root.resolve()} — not on /models "
+            f"({free} GB free); the root filesystem must not hold this",
+        )
+    return Check("blob_store", OK, f"{store.root.resolve()}, {free} GB free")
+
+
+def _role_split(res, provider: Provider) -> str:
+    """` (translator=Qwen4-35B, reviewer=Qwen3.8-27B)` when the roles are split across
+    models: a check that names one model while the prompts run on two is a check that
+    misleads about what translated the chapter."""
+    roles = {r: m for r, m in (res.roles or {}).items() if m and m != provider.model}
+    if not roles:
+        return ""
+    return " (" + ", ".join(f"{r}={m}" for r, m in sorted(roles.items())) + ")"
+
+
+def check_provider(llm: LLM | None, provider: Provider) -> Check:
+    if llm is None:
+        return Check("model_router", SKIP, "no provider configured in settings")
+    res = llm.preflight()
+    if not res.ok:
+        return Check("model_router", FAIL, f"{provider.base_url} model {provider.model}: {res.reason}")
+    return Check(
+        "model_router",
+        OK,
+        f"{provider.base_url} serves {provider.model}{_role_split(res, provider)}, "
+        f"probe {res.latency_ms} ms, {len(res.models)} model(s)",
+    )
+
+
+def check_edge_key(cfg: Config) -> Check:
+    if not cfg.edge_key:
+        return Check("edge_key", WARN, "unset: dev mode, loopback bind only")
+    a, b = _read_env(cfg.panel_env), _read_env(cfg.repo_env)
+    if not a or not b:
+        return Check("edge_key", SKIP, f"{cfg.panel_env} / {cfg.repo_env} not readable here")
+    pa, pb = a.get("ARMARIUM_EDGE_KEY", ""), b.get("ARMARIUM_EDGE_KEY", "")
+    if not pa or not pb:
+        return Check("edge_key", FAIL, "one of the two .env files has no ARMARIUM_EDGE_KEY")
+    if pa != pb:
+        return Check("edge_key", FAIL, "ARMARIUM_EDGE_KEY differs between the two .env files")
+    if pa != cfg.edge_key:
+        return Check("edge_key", FAIL, "process env ARMARIUM_EDGE_KEY differs from the .env files")
+    return Check("edge_key", OK, "agrees in both .env files and the process env")
+
+
+def check_traefik(cfg: Config) -> Check:
+    """The UI port is the only thing Traefik may route, and no router rule may claim the
+    internal submit namespace/port (the invariant portcullis' doctor also enforces)."""
+    path = f"{cfg.traefik_dynamic}/armarium.yml"
+    p = Path(path)
+    if not p.exists():
+        return Check("traefik_routes", SKIP, f"{path} not present (dev box)")
+    text = p.read_text(encoding="utf-8")
+    if str(cfg.submit_port) in text:
+        return Check(
+            "traefik_routes",
+            FAIL,
+            f"submit port {cfg.submit_port} appears in a router/service: the internal "
+            "namespace must stay unrouted",
+        )
+    if f":{cfg.port}" not in text:
+        return Check("traefik_routes", FAIL, f"service does not point at :{cfg.port}")
+    return Check("traefik_routes", OK, f"only :{cfg.port} is routed")
+
+
+def check_vm(vm: VMClient | None) -> Check:
+    if vm is None:
+        return Check("vm", SKIP, "ARMARIUM_VM_IP not configured")
+    try:
+        info = vm.healthz()
+    except VMError as e:
+        return Check("vm", FAIL, e.reason)
+    if not info.get("ok"):
+        return Check("vm", FAIL, f"healthz: {info}")
+    return Check("vm", OK, f"{vm.base} up, {info.get('domains', '?')} allowlisted domain(s)")
+
+
+def check_vm_firewall(vm: VMClient | None) -> tuple[Check, Check]:
+    """The guest reports its own nftables state: the proxy must be the only path to a
+    public address, and RFC1918/edge (except the app) blackholed."""
+    if vm is None:
+        return (Check("vm_firewall", SKIP, "no VM"), Check("vm_firewall_egress", SKIP, "no VM"))
+    try:
+        info = vm.healthz()
+    except VMError as e:
+        return (Check("vm_firewall", FAIL, e.reason), Check("vm_firewall_egress", FAIL, e.reason))
+    fw = info.get("firewall") or {}
+    if not fw:
+        return (
+            Check("vm_firewall", WARN, "guest did not report nftables state"),
+            Check("vm_firewall_egress", WARN, "guest did not report egress rules"),
+        )
+    active = Check("vm_firewall", OK if fw.get("active") else FAIL, str(fw.get("summary", "")))
+    egress = fw.get("egress") or {}
+    deny_ok = bool(egress.get("deny_private")) and bool(egress.get("deny_direct_80_443"))
+    detail = f"router exception {egress.get('router_exception', 'none')}, app {egress.get('app_exception', 'none')}"
+    return (active, Check("vm_firewall_egress", OK if deny_ok else FAIL, detail))
+
+
+def check_allowlist(cfg: Config, db: DB, vm: VMClient | None) -> Check:
+    rows = [str(r["domain"]) for r in repo.allowlist_rows(db)]
+    if vm is None:
+        return Check("allowlist_sync", SKIP, f"DB holds {len(rows)} domain(s); no VM to compare")
+    try:
+        info = vm.healthz()
+    except VMError as e:
+        return Check("allowlist_sync", FAIL, e.reason)
+    want = scrape_contract.allowlist_sha256(rows)
+    got = info.get("allowlist_sha256", "")
+    if not got:
+        return Check("allowlist_sync", WARN, "guest reported no allowlist hash")
+    if got != want:
+        return Check("allowlist_sync", WARN, f"drift: DB {len(rows)} domain(s) != applied in guest")
+    return Check("allowlist_sync", OK, f"{len(rows)} domain(s) applied in the guest")
+
+
+def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
+    """Can a translation agent, running in the guest, actually reach the model router?
+
+    `model_router` answers "can *this* process reach the router", and for a long time that was
+    green while the guest had no route to it at all — because the agents are designed to run in
+    the scraper VM and the firewall only ever allowed the proxy out. Two different questions,
+    and conflating them is how a system reaches the point where every translate job would fail
+    in a box that reports itself healthy.
+    """
+    if vm is None:
+        return Check("vm_agent_router", SKIP, "no VM")
+    if not provider.base_url:
+        return Check("vm_agent_router", SKIP, "no provider configured in settings")
+    try:
+        info = vm.healthz()
+    except VMError as e:
+        return Check("vm_agent_router", SKIP, f"guest unreachable ({e.reason})")
+    where = urlsplit(provider.base_url)
+    host = where.hostname or ""
+    port = str(where.port or (443 if where.scheme == "https" else 80))
+    pushed = info.get("router") or {}
+    installed = str(((info.get("firewall") or {}).get("egress") or {}).get("router_exception") or "none")
+    if not pushed.get("pushed"):
+        return Check(
+            "vm_agent_router",
+            WARN,
+            f"no router exception pushed: the guest cannot reach {host}:{port}. Harmless while "
+            "translation runs in the app container; the day the agents run in the guest, every "
+            "translate job fails there",
+        )
+    if str(pushed.get("host")) != host or str(pushed.get("port")) != port:
+        return Check(
+            "vm_agent_router",
+            WARN,
+            f"guest was told {pushed.get('host')}:{pushed.get('port')}, settings say {host}:{port}"
+            " — the provider moved and the guest is still confined to the old one",
+        )
+    if installed in {"none", "invalid", ""}:
+        return Check(
+            "vm_agent_router",
+            WARN,
+            f"pushed {host}:{port} but the firewall reports {installed!r}: armarium-nft.path is"
+            " not reinstalling the rules",
+        )
+    return Check("vm_agent_router", OK, f"{host}:{port} reachable from the agent uid ({installed})")
+
+
+def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
+    """What the table says is active, against what this process can actually load.
+
+    An adapter is three things that have to agree - an object in the store, a row saying it is active,
+    and a module that imports - and the interesting failures are the ones where only two of the three
+    agree: a row pointing at an object that was never written, or source that a newer registry refuses
+    to execute. Both would otherwise surface as a scrape job parked with "no adapter for this site".
+    """
+    if store is None:
+        return Check("adapter_registry", WARN, "no object store: no adapter can be installed")
+    try:
+        rows = adapters_runtime.active_rows(db)
+        out = adapters_runtime.materialize(db, store, cfg.adapter_dir)
+    except Exception as e:  # a broken registry must be loud here, not at scrape time
+        return Check("adapter_registry", FAIL, f"{type(e).__name__}: {e}")
+    active = {str(r["site_id"]) for r in rows if str(r["state"]) == "active"}
+    if not active:
+        return Check(
+            "adapter_registry",
+            OK,
+            "no adapters installed yet: one is built the first time a novel from a new site is added",
+        )
+    if out["refused"]:
+        worst = "; ".join(f"{sid}: {p[0]}" for sid, p in sorted(out["refused"].items()))
+        return Check("adapter_registry", FAIL, f"refused by the registry - {worst}")
+    missing = sorted(active - set(out["loaded"]))
+    if missing:
+        return Check("adapter_registry", FAIL, f"active but not loaded: {', '.join(missing)}")
+    loaded = ", ".join(f"{sid}@{adapters_runtime.REGISTRY[sid].adapter_version}" for sid in out["loaded"])
+    return Check("adapter_registry", OK, f"{len(out['loaded'])} installed: {loaded}")
+
+
+def run(
+    cfg: Config,
+    *,
+    local: bool = True,
+    vm: VMClient | None = None,
+    db: DB | None = None,
+    store: Store | None = None,
+) -> Report:
+    rep = Report()
+    if db is None:
+        db = DB.open(cfg.db_path) if cfg.db_path else DB.open(":memory:")
+    if store is None:
+        store = Store.open(cfg.store_root) if cfg.store_root else Store.open("/tmp/armarium-store")
+
+    rep.add_check(check_healthz(db))
+    rep.add_check(check_db_writable(db))
+    rep.add_check(check_store(store, server=not local, prefix=cfg.store_prefix))
+    provider = Provider.from_settings(db.setting("provider") or {})
+    llm = LLM(provider) if provider.base_url and provider.model else None
+    rep.add_check(check_provider(llm, provider))
+    if local:
+        rep.add_check(Check("edge_key", SKIP, "local run: host .env files not consulted"))
+    else:
+        rep.add_check(check_edge_key(cfg))
+        rep.add_check(check_traefik(cfg))
+    if vm is None and cfg.vm_ip:
+        vm = VMClient(cfg.vm_ip, cfg.vm_port, cfg.submit_token)
+    rep.add_check(check_vm(vm))
+    for c in check_vm_firewall(vm):
+        rep.add_check(c)
+    rep.add_check(check_allowlist(cfg, db, vm))
+    rep.add_check(check_agent_router(provider, vm))
+    rep.add_check(check_adapter_registry(cfg, db, store))
+    return rep
+
+
+def main() -> int:
+    from app.env import apply_env_file
+
+    apply_env_file()
+    ap = argparse.ArgumentParser(prog="armarium-doctor")
+    ap.add_argument("--local", action="store_true", help="dev-box subset (no host/libvirt checks)")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+    cfg = Config.from_env()
+    rep = run(cfg, local=args.local)
+    if args.json:
+        print(json.dumps(rep.as_dict(), indent=1))
+    else:
+        for c in rep.checks:
+            print(f"{c.state.upper():4} {c.name:20} {c.detail}")
+        print(f"--- {rep.state.upper()}")
+    return {"ok": 0, "warn": 1, "fail": 2}[rep.state]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

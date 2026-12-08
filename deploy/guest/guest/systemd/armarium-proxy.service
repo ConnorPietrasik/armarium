@@ -1,0 +1,33 @@
+[Unit]
+Description=Armarium guest egress proxy (the only way out of the VM)
+Documentation=file:///opt/armarium/deploy/guest/README.md
+After=network-online.target armarium-nft.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=armarium-proxy
+Group=armarium-proxy
+ExecStart=/usr/bin/python /usr/local/bin/armarium-proxy.py /var/lib/armarium/proxy-allowlist.json
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=no
+CapabilityBoundingSet=
+# the allowlist is written by the agent and read here; nothing else is writable, and
+# there is no write path at all
+ReadOnlyPaths=/var/lib/armarium/proxy-allowlist.json
+# no ExecReload on purpose: the proxy re-reads the file when it changes, and `systemctl
+# try-reload-or-restart` therefore restarts it -- a two-second blip, and a reload that
+# provably does something rather than one that claims to
+Environment=ARMARIUM_GUEST_PROXY_CONF=/var/lib/armarium/proxy-allowlist.json
+
+[Install]
+WantedBy=multi-user.target

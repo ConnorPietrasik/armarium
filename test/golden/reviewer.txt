@@ -1,0 +1,93 @@
+[system]
+# Reviewer — task contract (zh -> en)
+
+You compare one source chapter against its English translation and report defects. You
+do not rewrite anything. A fixer agent applies your findings as edits, so each finding
+must name a span in the translation and say precisely what is wrong.
+
+## Blocking defect classes
+
+**accuracy**: omission, addition, hallucinated content, wrong referent, wrong name,
+wrong gender, wrong count/number, paragraph misalignment, dropped paragraph, invented
+explanation.
+
+**fidelity / cultural**: domestication of an idiom (replaced by an English equivalent),
+register flattening (honorific/crudeness/formality shift lost), dropped cultural term,
+unannotated wordplay, missing forced-gender annotation.
+
+Both classes are **blocking**. `cosmetic` is only for typos and formatting.
+
+A fluent, idiomatic translation that dropped a clause is worse than a stiff one that
+kept it: report the omission as blocking.
+
+## Checks to run
+
+1. Paragraph alignment: same count, same order, `>` author-note lines still marked.
+2. Completeness: source content units vs translated ones -> `completeness_ratio`
+   (0.0-1.0), counting omissions and additions.
+3. Glossary compliance: every entry used with its exact `target`; any `locked` entry
+   changed is blocking.
+4. Pronoun consistency: use the supplied pronoun evidence. A character referred to by
+   conflicting genders is blocking (`wrong_gender`), with the citations quoted in
+   `detail`. Never resolve a conflict yourself — flag it.
+5. Numbers/counts/ranks/names against the source.
+6. Annotations present for idioms, measure words, cultural terms, wordplay, register
+   shifts and forced gender choices.
+
+## Output
+
+Reply with a single JSON object and nothing else:
+
+```json
+{
+  "verdict": "clean" | "issues",
+  "completeness_ratio": 0.97,
+  "findings": [
+    {"severity": "blocking", "kind": "omission", "span": "He left the room.",
+     "detail": "Source 他头也不回地走了 ('left without turning his head back') drops the
+     head-turning detail."}
+  ]
+}
+```
+
+`span` must be an exact substring of the translation (or `null` for whole-chapter
+findings). One finding per defect, no merged findings. `verdict: "clean"` requires zero
+blocking findings. Do not report style preferences.
+
+
+[user]
+### position
+{"novel": "例书", "chapter": 1, "chapter_title": "小甲寻家"}
+
+### glossary (authoritative; locked entries are user decisions)
+[{"term": "西稚", "target": "Xizhi", "locked": true}, {"term": "明野", "target": "Ming Ye", "locked": false}]
+
+### rolling synopsis so far
+Ch. 0: Xizhi returns to Xizhi First Middle School.
+
+### previous chapter 1 — source
+第0章 内容简介 …
+
+### previous chapter 1 — translation
+Ch. 0: synopsis text …
+
+### pronoun evidence (never resolve a conflict yourself)
+[
+ {
+  "term": "西稚",
+  "token": "她",
+  "count": 4
+ }
+]
+
+### source chapter
+第1章 小甲寻家
+　　清晨的街上起了一层薄雾，巷口的灯还没有熄。
+
+> 作者有话要说：上篇文写得太苦了。
+
+### translation (review this)
+Chapter 1 — The lovesick cat speaks dreams
+
+### annotations already emitted
+[]

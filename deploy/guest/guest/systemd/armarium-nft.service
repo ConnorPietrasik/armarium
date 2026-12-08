@@ -1,0 +1,17 @@
+[Unit]
+Description=Armarium guest egress confinement (nftables)
+Documentation=file:///opt/armarium/deploy/guest/README.md
+Wants=network-pre.target
+Before=network-pre.target
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/armarium-nftables.sh
+# on stop, take the table with us: a stopped confinement unit must not leave a half
+# policy behind that the next boot's doctor misreads as "confined"
+ExecStop=/usr/sbin/nft delete table inet armarium
+
+[Install]
+WantedBy=multi-user.target

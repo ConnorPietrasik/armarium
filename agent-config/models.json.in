@@ -1,0 +1,16 @@
+{
+  "_note": "Rendered by the guest runner into each run's --agent-dir from the job's provider settings (base URL, the model for that role, the thinking level) and the API key in /etc/armarium/guest.env. Written per run, never committed with a value in it: which model a role uses is a setting an operator changes in the UI, and an image that baked it in would be an image that cannot be reconfigured.",
+  "providers": {
+    "armarium": {
+      "baseUrl": "@ARMARIUM_ROUTER_BASE_URL@",
+      "api": "openai-completions",
+      "apiKey": "$ARMARIUM_LLM_API_KEY",
+      "models": [{
+        "id": "@ARMARIUM_PI_MODEL@",
+        "reasoning": true,
+        "contextWindow": @ARMARIUM_PI_CONTEXT@,
+        "maxTokens": @ARMARIUM_PI_MAX_TOKENS@
+      }]
+    }
+  }
+}

@@ -1,0 +1,32 @@
+[Unit]
+Description=Reinstall the guest's egress rules from a pushed router exception
+Documentation=file:///opt/armarium/deploy/guest/README.md
+# Not `WantedBy` anything, and no `Wants=`: this unit exists to be triggered by
+# armarium-nft.path. `armarium-nft.service` installs the ruleset at boot; this one reinstalls it
+# when the answer to "which addresses may this box reach" changes underneath it, which is the
+# normal case — the app pushes the model router after it starts.
+After=armarium-nft.service
+# Raised from the default five starts per ten seconds. A push can legitimately produce a couple of
+# directory events, and a unit that hits a start limit goes to *failed* and stops taking triggers —
+# which is how one guest ended the boot refusing every router push after a burst of no-op reloads.
+StartLimitIntervalSec=60s
+StartLimitBurst=100
+
+[Service]
+# Type=oneshot with NO RemainAfterExit, and that omission is the entire reason this unit exists
+# separately. `armarium-nft.service` is RemainAfterExit=yes — correctly, because it *is* the
+# boot-time state — and systemd treats a trigger aimed at an already-active unit as a no-op. The
+# first version pointed the path unit at that service: the guest accepted the router push, wrote
+# the file, reported the file faithfully, reloaded nothing, and the firewall went on saying
+# `router exception none` for the rest of the boot while every offline test stayed green. A
+# trigger has to land on something that can start again.
+#
+# Deliberately the same shape and trust level as the boot unit rather than a hardened copy of it:
+# the only thing either can do that matters is load nftables, and a unit that cannot is a unit
+# that reports "installing nothing". Two sandboxes to keep in sync would buy nothing.
+Type=oneshot
+# The script skips work when the decision in the file is the decision already installed, and it
+# needs to know that it was woken by a push rather than by boot to make that call: the boot-time
+# install must never skip, whatever a stale /run claims.
+Environment=ARMARIUM_NFT_REASON=push
+ExecStart=/usr/local/sbin/armarium-nftables.sh

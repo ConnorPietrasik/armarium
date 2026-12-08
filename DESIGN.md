@@ -1,0 +1,520 @@
+# Armarium DESIGN.md
+
+v0.6 — 2026-12-07
+
+> `specs.md` is the owner's hand-written brief and it wins any contradiction. This file is
+> derived elaboration: where the two disagree, `specs.md` is right and this file is the bug.
+
+## What it is
+
+Self-hosted novel scraping and translation site. Give it a novel URL and it scrapes the novel slowly on purpose to avoid being blocked.
+
+It then translates the novel chapter-by-chapter, reviews the translation and tries to maintain glossary consistency (names, places, concepts, pronouns, terms). Then you read it there.
+
+The app doesn’t require any authentication - it’s fronted with authelia.
+
+## Shape
+
+The key decision here is to separate it into a scraper VM and the app container doing everything else. The agents run in the VM (specs.md: "The agent should probably be Pi agent inside a VM") - the app dispatches work to it and ingests what comes back, and keeps only the model calls it makes about the model itself (preflight and the doctor's router probe). This sentence used to read "including LLM calls", which contradicted everything below it; the implementation was built to the wrong half, which is why `agent-config/` does not exist and the guest has no router exception.
+
+The reason is that scraped web pages are untrusted input for the scraper agent and it’s also the only part of the system which will need to access the internet.
+
+```
+
+browser
+  |
+traefik :443 (auth-chain + armarium-edge)
+  |
+armarium-app
+  |  :8790 UI          :8791 submit endpoint (unrouted)
+  |        edge network
+  +--------+
+  |        |
+  v        v dispatch jobs
+panel-api LLM router    armarium-scraper VM
+172.17.0.1:8010/v1      <VM_IP>:8790
+ (host bind, edge segment)
+                       ^|
+ submit raw chapters   | (through FORWARD/masquerade)
+                       v
+                   internet
+(ufw route allow from <VM_IP>/32)
+
+(panel-do -> /opt/armarium-repo/deploy/*.sh, root-owned deploy key)
+
+```
+
+This is the same way of integrating as Servitor is. The only new host firewall rule will be the egress rule for the VM NIC.
+
+The app will dispatch scrape jobs to a port on the VM ingress interface - a plain HTTP port on the edge bridge network.
+
+No Traefik route and no subdomain for it (like the private fleet LLM instances aren’t proxied by Traefik and are addressed by panel-api by container name/IP:port). The agent posts the results back to the app. These requests pass the VM firewall only from the edge subnet and then are verified on the app side with a key too - reachability from edge segment is not a gate.
+
+Note that “submit to app” endpoint will be a second listener on a port in the app container which the Traefik service URL never points at - that’s how the invariant that no router may claim the internal namespace is upheld (panel-api /machine path only exists on the router-less host bind and portcullis doctor fails on any Traefik rule which would claim it)
+
+The three keys:
+
+* ARMARIUM_EDGE_KEY for the browser-facing UI endpoints. Traefik-injected into the armarium-edge middleware header X-Armarium-Edge-Key and re-verified in the app on every route including SSE streams.
+* ARMARIUM_SUBMIT_TOKEN authenticates both machine directions: the VM verifies it on its dispatch endpoint (app → VM), the app verifies it on its submit endpoint (VM → app), constant-time compare, and it grants neither model nor panel access.
+* OMNISSIAH_API_KEY (== LLM_API_KEY value) authenticates LLM calls from both the app container and the scraper VM, via the llm.pietrasik.top fallback router.
+
+## Trust boundaries
+
+These are the invariants:
+
+* All text that enters the system (scraped pages and UI input) is data and never code. Scraping strips HTML tags and the UI will render only the extracted text. The “view raw” screen is the only XSS vector and should escape/text/plain.
+* The app doesn’t authenticate the user (authelia does) but every request should carry the edge key (injected by armarium-edge middleware in Traefik and re-verified by app on every route, including SSE). Additionally, like panel-api, the app will re-verify that the request header Remote-Groups contains admins (as a second, independent check on every route). No authentication does not mean no credentials - any container in the same segment can address the app port. Running the app in dev mode without an edge key requires binding to loopback.
+* The scraper VM has a one-way submit API and can not read/write the novel DB or store.
+* The scraper agent can not see the panel token and doesn’t need it ever.
+* The scraper VM can reach the model API on the router at all times (https://llm.pietrasik.top/v1). It can not address anything else on the LAN (blackholed in its guest firewall - SSRF/LAN-pivot defence). The app does not need any internet egress either (the only host-local upstream is the LLM router), deny it there as well.
+* The guest firewall drops all direct outbound traffic to 80/443 entirely. So there is only one way to reach a public IP from the VM - through the guest proxy, which enforces an allowlist of novel site domains (and a blanket deny of private ranges) too. This allowlist will be stored in a table in the app’s SQLite database and editable in the UI. Changes will be pushed to the guest by the app over the existing dispatch channel (already authenticated by ARMARIUM_SUBMIT_TOKEN) and the guest will rewrite its proxy’s config and reload it (not restart the VM, not re-sync anything). The seed set in the guest image will apply on first boot and then the DB will be the authority. Doctor will compare the allowlist applied in the guest to the DB row and WARN on drift. What the UI will never be able to touch is the mechanism by which the proxy is the only path to reach any public address - that is implemented by nftables rules dropping direct outbound 80/443 in the guest image and its units. So the UI can only widen the set of destinations - but it will never be able to remove the choke point. Every allowlist change will also be an events row plus a journald line in the guest.
+* The scraper agent is free to try to reach whatever it likes from the code it writes. Only the proxy and the guest firewall can confine it. This is an honest limit: if an allowlisted site is hostile, we still connect to it to scrape. What this blunts is an agent pivoting to exfil to an attacker, or using attacker C2.
+* One app process, nothing privileged. There’s no path from the app to panel-do (those actions are panel->host)
+* All cleanup actions go through one release path
+* Job claiming in the DB - crash during a chapter can’t corrupt a novel, replay is safe
+* No caps - the same rule as Servitor’s DESIGN.md: the only real boundaries are the VM, the slot uid, the egress allowlist and the keys. Anything that looks like a limit - translation concurrency, number of fix rounds, run window - is a setting you can edit, not a ceiling the app enforces against you. The counters (tokens in/out) exist to be read. Not to enforce anything. The only exception is site-politeness pacing, and it exists to protect the IP of your home server from getting flagged and blocked by sites you want to scrape, not as a cap on you.
+
+## Components
+
+* app/ - FastAPI (uv) app, SQLite index, filesystem store, workers (scrape submit/receive, translator, fixer, reviewer, poll), annotation store, pronoun evidence builder and web UI server
+* ui/ - React + Vite SPA, served statically by the app on the same port (like servitor)
+* adapters/ - Site adapters, one file each
+* agent-config/ - Pi config for scraper VM (prompts, skills, system rules)
+* languages/ - translation settings per language
+    * languages//translator.md
+    * languages//reviewer.md
+    * Any decent CN->EN model will understand the language better than a coding agent can describe it. The only thing to include in there is the TASK contract for the translator/reviewer - the output shape, annotation rules, no-domestication etc, glossary and evidence handling, reviewer finding kinds.
+    * Chapter-number and title parsing (including Chinese numerals - 第123章, 第一千二百三十四章 -> int) is done by code. As is the CN pronoun-evidence analyzer which feeds the reviewer’s gender-conflict check.
+* deploy/guest/ - build.sh, image.qcow2, sync.sh, doctor.sh, update.sh, nftables.conf (clone of servitor’s)
+* deploy/portcullis/ - INSTALL.md, RUNBOOK.md, traefik-dynamic/armarium.yml, panel-do/armarium_actions.go
+* test/ - tests for everything else
+
+Armarium will carry its own deploy/guest/ fork. It is deliberately not coupled to Servitor’s repo (no submodules or shared code). Accept the downside: any fixes I make to Servitor’s image build machinery won’t propagate. I expect the fork to diverge (Armarium won’t need per-session slot browsers, chat UI or VNC - it needs a proxy, per-site browser profiles and a batch driver).
+
+The guest build script will output its result (root disk + kernel and initrd - GBs) to /models/armarium/images/ (an argument to the script). This is different from Servitor whose images live inside the repo checkout at deploy/guest/images.
+
+## Data model
+
+SQLite:
+
+```sql
+create table novels (id, url, title, author, synopsis, state, progress, created_at, last_poll, error, source_lang, target_lang, politeness_tier, fix_rounds, tokens_in, tokens_out);
+create table chapters (id, novel_id, number, title, state, failure_reason, current_translation);
+create table chapter_revisions (id, chapter_id, created_at, raw_html_path, extracted_text_path, content_hash, fetch_metadata_json, adapter_version);
+create table translations (id, chapter_id, revision_id, model, prompt_version, glossary_version, target_path, completeness_ratio, reviewer_verdict_json);
+create table annotations (id, translation_id, span_start, span_end, kind, note);
+create table glossary (id, novel_id, term, aliases_json, target, gender, role, notes, source, locked, glossary_version, updated_at);
+create table review_findings (id, translation_id, iteration, severity, kind, span_start, span_end, detail, resolved);
+create table synopses (id, novel_id, chapter_id, summary); -- rolling, one row per processed chapter
+create table jobs (id, type, novel_id, chapter_id, payload_json, priority, claimed_by, claimed_at);
+create table sessions (id, kind, novel_id, adapter_id, pi_session_id, state, created_at, finished_at, exit_code);
+create table events (id, novel_id, chapter_id, type, message, created_at);
+create table pronoun_evidence (id, novel_id, glossary_id, chapter_id, token, context_excerpt);
+```
+
+The provider settings (base URL, model name, key reference, optional window, concurrency) are a set of settings rows in the app, edited through the UI Settings view (never env).
+
+On-disk blob store in /models/armarium/store:
+
+* raw/.html.gz, txt/.md, art/cover.*
+
+Revisions and translations are immutable. “Current” is a column on the chapter row. This is how “fix a name everywhere later” will be cheap.
+
+### Storage
+
+The root filesystem of my server is nearly full so nothing large can go on it. All the big things go under /models/armarium:
+
+* /models/armarium/images/ - guest build output (qcow2 root disk + kernel/initrd - GBs)
+* /models/armarium/disks/armarium-state.raw - guest state disk (raw + mkfs.ext4 -L armarium-state without needing loop devices, exactly like Servitor’s guest)
+* /models/armarium/store/ - the app’s SQLite DB and blob store (bind-mounted into the app container)
+
+Text is small (a few thousand chapters will be a few hundred megabytes) but cover art and browser profiles are fat.
+
+There’s no backup infrastructure on my server and I trust my drives, so no backup tooling in v1. Keep in mind that raw HTML text is re-derivable at politeness cost (a full 2000 chapter recrawl is a day of requests) but the translations are irreplaceable (many LLM hours). The current layout (one SQLite file and one directory tree) is easy to copy if I decide to back it up later.
+
+## Sizing
+
+Servitor guest default sizing: 24 vCPU, a 64 GB memory ceiling with 16 GB initial memory, and a separate 200 G state disk.
+
+Armarium guest sizing recommendation: 8 vCPU, 8 GB initial memory with a 32 GB ceiling (as Servitor’s domain template’s <memory> and <currentMemory> elements with hotplug via balloon device), 40 GB root qcow2 image and a 100 GB state disk at /models/armarium/disks/armarium-state.raw.
+
+Reasoning: there’s no inference in this guest (models are on the fleet). The memory will be used by headless-per-site chromium instances (about 1 GB each when there’s a live profile) and a Node Pi session per site. The CPU is going to be I/O bound waiting on HTTP responses and parsing HTML - a scraping guest should be at near-zero CPU between chapters. 100 GB is many years worth of browser profiles, fixtures and cached raw novel text (2000 chapter novel gzipped is probably 100-200 MB). Servitor’s ceiling is already 64 GB so I should be careful with the ceiling for both guests when summed against my actual host RAM (they won’t both balloon at once).
+
+## Pipeline
+
+Novel states: queued -> probing -> scraping -> translating -> up-to-date -> paused -> blocked(needs human)
+
+Chapter states: discovered -> fetched -> extracted -> queued -> translating -> reviewing -> fixer -> final, rejected(anomaly), stalled(fixer iterations exhausted), failed(retryable)
+
+The DB is the job queue: workers poll the jobs table and claim a row atomically. This is crash-safe.
+
+Throughput target: Armarium must keep ahead of the reader’s consumption rate. Being blocked by a site is worse than being slow.
+
+A 3k word chapter = 8-10 minutes of reading => 6 chapters/hour of translation throughput is enough. Scraping at 30-90 seconds per chapter serially will yield 40-120 chapters/hour per site. So translation will never be the bottleneck but scraping is. Never spend politeness budget, just let translation fall behind scraping a bit.
+
+Politeness defaults per domain: serial, exactly one in-flight request at a time, one cookie jar per site, one fixed UA and headers fingerprint per site.
+
+* safe is the default tier: 60-180 seconds between requests per domain + jitter, and the first ~20 chapters of any never-before-used domain are fetched with twice the interval; exponential backoff on 403/429/timeouts to 6 hours and then 24 hours (after which the novel is blocked); resuming is a human button.
+* normal: 30-90 seconds between requests per domain
+* aggressive: 10-25 seconds between requests per domain
+
+This is per-domain - different domains on the allowlist are independent and crawling 5 of them simultaneously costs nobody any reputation.
+
+This is all important because the VM’s egress IP is the same IP as the home server, the residential one that has all the other self-hosted services too.
+
+A 2000 chapter novel would take 17-35 hours to scrape and about 4-8 “translation windows” to translate at 2-3 chapters in parallel on a single model seat at a few minutes per chapter.
+
+Scrape queue ordering must be in reading order: always lowest unfinished chapter number first per novel. A novel you are reading right now will get priority.
+
+## Site adapter contract
+
+“An extension for that particular site.” Small python modules.
+
+* site_id
+* matches(url)
+* probe(first_chapter_url) -> NovelMeta + chapter links in order
+* chapter(url) -> Chapter(title, number, html|browser_flag)
+* bulk(novel) -> bytes? - the whole novel as a file when the site offers it
+* Politeness settings (intervals, retries)
+* needs_browser flag - JS/bot wall, then the VM will drive a chromium (with uBlock Origin) with a profile which is per-SITE not per-slot
+* extractor tests against generated pages (`test/mocks/synthetic_site.py`), no site and no capture needed
+
+There will be three types of fetch: “plain python http”, “use the scraper VM to fetch this URL with the browser profile” and “download a bulk file of the whole novel”
+
+### Where an adapter comes from
+
+An adapter is not a file in this repository, and never was a good candidate for one: it is a claim about somebody else's server that goes stale on their schedule, and the pages it must be tested against are somebody's novel. So an adapter is data — an immutable object in the store, a row in the `adapters` table saying which version is active and where it came from (`source`, `pi_session_id`, `model`), a file materialised into `ARMARIUM_ADAPTER_DIR` on every start, and a copy the worker pushes to the guest by digest. `python -m app.adapters_runtime install|list|quarantine` is the operator's door, and it goes through the same checks as everything else, because an operator path with no checks is how the checks stop meaning anything.
+
+The door is the agent pipeline, and it has two agents in it: gather the evidence (the pasted URL, the directory it sits in, same-path links — fetched by the guest, under a politeness tier, once per novel) -> draft the module -> automated checks -> **review by a second agent** -> activate, with a bounded revise loop and a park when the rounds run out. The drafter has no fetch tool: it writes selectors against pages the pipeline brought back, which is the only version of this where step three means anything. The reviewer is not ceremony. "The adapter ran" says nothing about whether it parsed: a scraper that quietly keeps page furniture in the body, or treats a chapter title as the first paragraph, produces *plausible text* and every downstream stage will translate it happily. The reviewer is shown the draft and the evidence (probe output, extracted chapters against the pages, the invariants) and answers for the mis-parses that look like prose — the failure shapes this project has already paid for: a page that *is* a chapter, a URL number one greater than the chapter number, a page stepper inside the element holding the text, an off-site download host.
+
+Automated checks, all required before an adapter becomes active: the contract is satisfied; `adapters/registry.check_source` passes **in the guest as well as in the app** (a fixed import allowlist, no `open`/`eval`/`getattr`/`__globals__`; the app grading code it generated is the app marking its own homework, and the guest is the box with something to lose); probe finds the novel the operator named; extraction round-trips through `app.text.split` with monotonic chapter numbers; the page path and the bulk path, if the site has one, agree byte for byte; output sizes are within bounds; the politeness tier is declared rather than defaulted.
+
+The adapter is imported and executed only inside the scraper VM as the agent uid — never in the app's process, and it has no path to the database, the store or the panel. When its chapters start producing anomalies the adapter is quarantined (`state='quarantined'`), which drops it from a running process and from the guest, and the UI shows the provenance (session id, model, timestamp) beside a button to go back to the last good version.
+
+**Built:** both halves. The run-time half is store, table, materialise, guest push and digest report, quarantine, doctor check, CLI, and the two generated shapes plus reference adapters that prove the contract (`adapters/examples/`). The pipeline half is `app/adapter_loop.py` (evidence through the guest, the drafter's and reviewer's job directories, the merged both-sided check, activation that ends in a probe of the operator's own URL) and `app/adapter_result.py` (what an answer means: review, redraft, activate or park), offline-proven end to end in `test/integration/test_adapter_pipeline.py`. **Not proven:** an adapter that a model wrote and the pipeline installed. The live run happened and stopped one step short of that: the guest fetched the pages, the router exception went in, a real `pi` session read 203 560 tokens of pages and reference adapters and settled with a thinking block as its last message — 20 741 output tokens, no file — so the run was refused and the novel parked. That is the bounds working, not the drafting working — and the drafting's own cause turned out to be a number nobody chose: pi defaults a model to a 128 000 window and 16 384 output tokens, reasoning shares that limit on this API, and both runs were cut off mid-thought. The router advertises 500 000 and 250 000, so the run now asks for the model's own window (`agent-config/models.json.in`, filled from the dispatch) and thinking stays exactly as it is. The brief also tells the drafter to write the module before reading every page. The reviewer has still never seen a plausible-but-wrong selector, because nothing has gotten that far.
+
+Adapters are versioned and read-only (the id is stored in the chapter revision)
+
+A generated adapter is auto-flagged as bad when its chapters start producing anomalies. The UI will show the diff, provenance (Pi session id, model version, timestamp) and a button to pin to last-good.
+
+## Shape B: the shape that disagreed with the first
+
+The pilot site was one shape of site; a contract needs a second opinion. This second shape disagrees with the pilot on every axis that the pilot site was built around, which is why we added it:
+
+* No chapter list, no whole novel file. The unit that the shape gives you is a *page*. Its CMS cuts up the book to a fixed length. So the author’s own chapter markers (第001章 etc) are content *within* these pages – sometimes several chapters in a page, sometimes a chapter split across a page boundary, a page may even end mid-sentence.
+A chapter here is the same as one page (the adapter warns you about this in its probes). `bulk_links()` returns nothing because there’s nothing to link.
+* This makes politeness a design question rather than a setting: 292 pages is 292 requests behind `site_request_gap_s` (one ask per hour per host, recorded app-side in the `site_contacts` table) and the politeness tier, which paces the number of pages within one visit. The pilot’s whole book was one request; this is two hundred and ninety-two and the table is what keeps it honest, not hope.
+* The identity fields are written out in prose. There are no og: meta tags and no status: the title is in `<h1 class="article-title">`, the author name after 作者： in the novel blurb paragraph, and the book is finished when there is a 【完结】 stamp in the novel blurb. `NovelMeta.complete` – our rule that finished novels are scraped once and never polled again – now hangs off a sentence.
+* The navigation is inside the article element, so the selector that finds the novel text finds the site’s navigation. We strip the navigation from the HTML before extracting the text – it can’t be done in text because a text watermark can’t tell `<div class="pagination2">` from a sentence that happens to start with 目录, and if we fail we silently paste navigation links into the middle of a chapter.
+
+### What this site shape changed in the plan
+
+A site without a bulk file can only be had one page at a time and our app dispatched *all* the missing chapters to the guest in one scrape job. The guest would then walk them in one job, paced by the politeness tier: 292 pages is a ten hour scrape job on a disposable box that will forget everything if it dies halfway through. We learned three things.
+
+* `scrape_batch` (25) is the max number of pages that one visit can get. This is sent as `limit` in the scrape dispatch to guests and obeyed by `scrape_contract.run_scrape`, our real guest agent and our mock guest. This limits the number of requests but NOT the number of chapters stored – the bulk path ignores this number deliberately because downloading a whole novel file is one request and then chopping its chapters up will lose the end of the novel then re-download it every time you visit the site ever again.
+* `app/ingest.py` compares the site’s list of chapters to the novel’s existing chapters and enqueues an ordinary scrape job with the missing chapters. An ordinary scrape job means that the politeness tier gate applies and you won’t visit this site again for an hour. So a novel comes to us in twelve hours of visible time in our job queue, not one hour of hidden ten hour scrape job. If we don’t get any new chapters, we don’t enqueue a job – an hour loop is still a loop – and we have a person looking at this.
+* A scrape submit that we reject now leaves an event row. The guest agent only logs the http status. A 422 with no explanation anywhere in the system is how we first misread an empty response of the bulk download file.
+
+Still open: `scrape_batch` is one number for all sites but a site’s tolerance for pages per visit is a property of the site and should live in the adapter, next to the politeness tier. Until we move it there, a grey site that has pages will get the same 25 that one would be happier with four.
+
+It was also, until we measured it, a number that had never been compared with its neighbours: 2 pages of this shape took 272 seconds through the real guest agent, at politeness tier `safe` (the first 20 pages have double delay). 25 pages would be ~70 min of a synchronous call, far exceeding our timeout for this call. We would then record a failed scrape even though the guest is still fetching and an hour later dispatch a second visit on top of a first visit that’s still fetching.
+
+So we also limit the guest’s visit in seconds (`scrape_visit_budget_s`, 420s), the guest obeys this limit itself by asking its politeness tier pacer how long the next page would take, and the submit and `app/ingest.py` event mention it (`meta.visit_stopped`). The `VMClient` wait time is visit budget plus 2 minutes. That the guest stops itself first is the invariant.
+
+## Translation provider settings
+
+Armarium will never ever touch GPU allocation. It doesn’t have any privileged way to do it, and seats are assigned/started in the panel.
+
+Translation will happen on a manually configured model instance, chosen by you in Armarium Settings view at any time (no redeploy) and optionally overridden per novel.
+
+The setting is an OpenAI-compatible “chat-completions” endpoint: base URL (https://llm.pietrasik.top/v1 for example), model name (measured on that router: it serves “default” and “Qwen3.8-Flash-Next” - “radiance” is the router’s own name, not a model id), API key reference ($ARMARIUM_LLM_API_KEY which is just a copy of OMNISSIAH_API_KEY), optional timeout and extra HTTP headers, concurrency (default 3, edit it however high you like), and a run window (say 22:00 to 08:00) - the latter is just a convenience for overnight runs.
+
+There are no capability caps anywhere in the translation path. No per-role output limit: a request asks for the model’s own context window minus its prompt (naming a number is required, because a request that omits it gets the server’s tiny default). Previous chapters go into the prompt whole, and reasoning stays on (`thinking: auto`) - only if the model spends the entire budget thinking instead of answering is the call re-asked without thinking, and the chapter records that it happened. Measured on this router with a real chapter: thinking on used 40 000/40 000 output tokens and returned nothing, `thinking_budget` was ignored outright, and without thinking the same chapter took 16 s.
+
+Since the setting is only a URL and a model name, you can point it at a seat on the fleet today and at something else tomorrow, just edit the settings.
+
+Before running a translation batch on that endpoint, the app checks GET /v1/models against the base URL and asserts the correct translator model is loaded and measures latency for one translation. If it fails, the jobs stay QUEUED and the reason is visible in the app. No silently falling back to a different endpoint.
+
+## Convergence loop
+
+There is no publish/pending-publish state for a human because you are the only user.
+
+The convergence loop is:
+
+1. Translate chapter
+2. Run reviewer agent - it returns findings, each one: severity (blocking/cosmetic), span in the text and kind
+3. Send translation to fixer which takes those findings and outputs translation with them fixed. This happens as an edit operation (not as a whole translation attempt again) to make the loop converge (not thrash).
+4. Re-run reviewer
+5. Repeat until reviewer reports no blocking findings or you used up the configured number of fix rounds (fix_rounds setting, default 4 - raise it as far as you want)
+6. Reviewer still had findings when the number of fix rounds ran out - this is the chapter’s stalled status. It keeps its best translation AND stores the reviewer’s residual findings verbatim (surfaced in the UI, never silently dropped).
+
+Measured 2026-12-06, one 128-paragraph chapter: asked for the whole chapter in one answer, the loop spent 141k input / 126k output tokens over four fix rounds and parked the chapter as stalled. Asked for ~1500-word segments of the same chapter (whole chapter still in the prompt as context), a 27B model answered in two calls for 24k input / 68k output. The translate ask is therefore segmented (`translate_chunk_words`, 0 restores one call); the reviewer and fixer stay whole-chapter because they answer with findings and edits, not prose.
+
+Cost estimate (CN->EN): a typical chapter of 3000 English words will be about 4-6k source tokens and 6k output tokens. The translator+reviewer+fixer loop will run 3-5 calls typically (up to 9 when fix_rounds is left at its default of 4). So expect 25-40k input and 30k output tokens per chapter. tokens_in and tokens_out are counters on the novel row to keep an eye on spending, no budget is enforced and no throttling happens on their basis.
+
+## Glossary semantics
+
+Extract a glossary automatically as first few chapters are translated. Edit it in the UI. Mark entries as locked - agents never rewrite those. The glossary version is stored on the translation.
+
+If the reader hates this name: rename it, re-render the target text for the final chapters immediately (cheap), re-queue the affected other chapters through reviewer/fixer (or mark them stalled with a reason if it can’t converge), never re-scrape.
+
+### CN->EN hard problem
+
+Chinese pronouns (他/她/它) are ambiguous in context. Sometimes they are not even specified in web novels. So the English text is forced to make this decision (but the Chinese text does not).
+
+Design for this by:
+
+1. storing pronoun evidence from each raw chapter in the DB. There will be a per-novel “pronoun evidence index”: number of occurrences of 他/她/它 around each character name/alias.
+2. each glossary entry for a character will have “gender” field with “unknown” state and “evidence” state (which chapter did the character appear with which pronoun and with what contextual word)
+3. a “conflict” is when the same character is referred to by different pronouns - this gets flagged for the reviewer (with citations), never resolved silently.
+
+Gender and honorific register choices which get made will be locked glossary entries, thus carried into every chapter which comes after.
+
+Chinese chapters have a lot of watermarking and advertising injected into body text too.
+
+This may include: strings with novel site names (say “笔趣阁” or “www.***.com”), chapter number styles (第123章, 123., 第一千二百三十四章), markers where the text was truncated for paywalling etc.
+
+Traditional Chinese vs Simplified Chinese: the raw text will be preserved as-is, the extracted text will be normalised (a preprocessing step which is recorded in chapter revision metadata).
+
+## Anomaly detection
+
+Detect when the site glitches, skips chapters, publishes out of order or is suddenly a different novel.
+
+Duplicate content hashes, chapter numbers which are not monotonically increasing, word counts wildly off (paywalling truncates), “missing text” markers, novel title or author changing, character name sets diverging and finally ask the cheap model about continuity for suspicious chapters.
+
+When something looks off we park the chapter and flag the novel.
+
+## Accuracy over readability — contract
+
+Semantic fidelity beats fluency. Idioms, proverbs, cultivation/register terms, measure words and culturally loaded terms are rendered literally (and carried with an annotation) and not replaced with English equivalents. Honorific register changes are preserved and annotated. No smoothing, no “naturalising” rewrites, no added explanation.
+
+There is a new translator output: annotations. For any idiom, measure word, cultural term or wordplay - the translator emits a span with a note explaining the literal meaning, why it’s an idiom, cultural context, origin, wordplay etc. The reader will display those as footnotes or tooltips and the novel page will have a “cultural notes” list.
+
+Reviewer defect classes:
+
+* accuracy: omission, addition, hallucinated content, wrong referent, wrong name, wrong gender, wrong count/number
+* fidelity/cultural: domestication of an idiom, register flattening, dropped cultural term, unannotated wordplay
+
+Both kinds are blocking findings.
+
+## UI
+
+* Library: novel grid with cover, progress (number of chapters up-to-date by stage), new-chapter badge
+* Novel page: list of chapters with state and failure reason, pause/resume/retry buttons, glossary editor, diff view of raw and translation
+* Chapter page: reviewer findings + fixer iteration history; stalled chapters show residual findings verbatim
+* Reader: phone-first; paged text, font size/width, dark mode, keyboard nav; stores reading position; annotations shown as footnotes/tooltips; novel-level “cultural notes” panel
+* Add novel: user pastes URL and clicks “start scraping”. UI will show a probe: first 5 chapters discovered then a dry-run translation of the first few paragraphs. Only then start a real run.
+* Queue: list of all jobs
+* Status (doctor page): app, VM, firewall state, model router connectivity
+* Settings: pinned translation target (base URL, model, parallelism, run window) with preflight verdict and last probe latency visible; politeness tier per novel
+* Adapters: list, provenance (Pi session id, model version, timestamp), diff view, pin-to-last-good button
+* Per-novel token counter (input/output tokens)
+
+Static React SPA served by the app (same port). Progress will go over SSE (requires flushInterval and no response timeout in the route file)
+
+## Portcullis integration
+
+Checklist (do VM definition and start before the rest - portcullis doctor reads route file->domain and make update gates and rolls back automatically):
+
+1. Define scraper VM and start it
+2. Add service to compose/docker-compose.yml (labels panel.manage=Armarium, panel.category=Reading), searxng-like structure (healthcheck, user nonroot) and bind mount of /models/armarium/store (note that the container will run as non-root uid just like searxng block and /models/armarium/store won’t be owned or writable by that uid by default since root creates the subdirectory of /models)
+    * App container and VM are on edge segment, so no additional host route or firewall line needed for their traffic
+3. compose/traefik/dynamic/armarium.yml:
+```yaml
+http:
+  routers:
+    armarium:
+      rule: "Host(`armarium.pietrasik.top`)"
+      entrypoints:
+        - websecure
+      service: armarium
+      middlewares:
+        - auth-chain@file
+        - armarium-edge@file
+  services:
+    armarium:
+      loadBalancer:
+        servers:
+          - url: http://armarium:8790
+        responseForwarding:
+          flushInterval: 100ms
+        passHostHeader: true
+        # SSE streams must not get a proxy response timeout.
+        # (Don’t add any unknown loadBalancer key: they get silently ignored in Traefik v3.)
+```
+No Traefik route for the scraper VM as it only communicates with the app container
+
+4. compose/traefik/dynamic/middlewares.yml: armarium-edge middleware, injects X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__ (and into .env.example)
+5. setup/01-secrets.sh: generate the new secret. setup/common.sh: sed for __ARMARIUM_EDGE_KEY__ (and the grep for leftovers)
+6. setup/common.sh: check_armarium_edge_key() like the one for servitor
+7. Authelia rules (two, above the *.pietrasik.top wildcard rule):
+```yaml
+- domain: armarium.pietrasik.top
+  policy: two_factor
+  subject: ['group:admins']
+- domain: armarium.pietrasik.top
+  policy: deny
+```
+8. 
+```
+sudo ufw route allow from <ARMARIUM_VM_IP>/32 comment 'armarium VM egress'
+```
+9. panel-do: new actions armarium-status, armarium-vm-restart, armarium-sync, armarium-doctor. Add them as a block in ACTIONS section of panel-do/main.go (+ registry entries); mirror servitorRepoPath/servitorDeployKey consts (/opt/armarium-repo, /root/.arm/deploy_key), checkManagedScript() before every exec. Healthz probe = one documented exception.
+10. setup/07-doctor.sh: new section (tri-state) + cross-check ARMARIUM_EDGE_KEY in both .env files
+11. tools/panel-hosts.sh - automatic
+12. armarium-vm-boot.service (after docker)
+13. setup/08-update.sh - add ARMARIUM_UPDATE=0 at the bottom like SERVITOR_UPDATE
+
+The armarium repo: mirror servitor’s deploy/portcullis/{INSTALL.md,RUNBOOK.md,traefik-dynamic,panel-do/armarium_actions.go}
+
+* README.md and AGENTS.md diagram lines
+* HARDENING.md checklist item
+
+## Secrets and env vars
+
+| var | where | what it does |
+|-----|-------|--------------|
+| ARMARIUM_EDGE_KEY | .env and /opt/armarium-repo/.env | credential for the app (Traefik armarium-edge middleware) |
+| ARMARIUM_VM_IP, ARMARIUM_PORT | /opt/armarium-repo/.env | address/port for the VM’s ingress/dispatch API (the app’s outbound target) |
+| ARMARIUM_SUBMIT_PORT | portcullis .env | the app’s internal submit listener port (the port the Traefik service URL must never point at) |
+| ARMARIUM_BIND, ARMARIUM_EDGE_SUBNET, ARMARIUM_OPS_SUBNET | /opt/armarium-repo/.env | guest firewall configuration |
+| OMNISSIAH_API_KEY (== LLM_API_KEY value, same in both) | app container env and VM env | credential for the fleet’s LLM router for both planes - the VM’s Pi sessions and the app’s translation calls |
+| ARMARIUM_SUBMIT_TOKEN | app container and VM env (both halves verify it) | credential for the machine API in both directions (doesn’t have access to model or panel API) |
+| ARMARIUM_DB, ARMARIUM_STORE | .env | paths to SQLite DB and on-disk file store |
+
+The guest proxy’s allowlist of domains is a table in the app’s SQLite database, editable in the UI (with the domain name, a note and the time it was added).
+
+The scraper agent is free to try to reach whatever it likes from the code it writes. Only the proxy and the guest firewall can confine it. The mechanism - that the guest proxy is the only way to reach a public IP from the VM - will be part of the guest image and its units and thus unmodifiable from the UI.
+
+Every change to the allowlist from the app will also get recorded as an event log row and as a journald log line in the guest.
+
+The scraper VM model config follows Servitor’s guest convention (agent-config/models.json): OpenAI-compatible base URLs of the form https://<host>/v1 against the fleet hostnames. Servitor’s sync mirrors the host’s /etc/hosts pins into the guest - that’s what resolves https://llm.pietrasik.top/v1 to the server IP from inside the VM (proven by Servitor’s live-prompt doctor check).
+
+## Doctor — GREEN
+
+The following checks pass:
+
+* App responds to healthz
+* SQLite DB is writable
+* Blob store disk mounted - and both it and the guest state disk resolve to the /models filesystem (not to the root fs)
+* Model router present; Traefik service URL for armarium router only points at the UI port (:8790); no router rule claims the internal submit port/namespace
+* ARMARIUM_EDGE_KEY agrees in both .env files
+* VM running
+* VM firewall running (guest nftables)
+* VM firewall EGRESS denies RFC1918 / edge subnet except the app / link-local (and has exactly the allowed router exception)
+* VM egress rule present
+* Allowlist of novel site domains applied in the guest matches the DB row
+* Run one scraper session for an installed adapter, against the generated shapes and then against one real page through the guest
+* Call the model router end-to-end
+
+## Day 2
+
+| need | do |
+|------|----|
+| status | panel → armarium-status |
+| planned reboot of VM | panel → armarium-vm-restart |
+| config sync | panel → armarium-sync |
+| doctor | panel → armarium-doctor |
+| add a novel | paste URL into the UI |
+| retry a failed chapter | button on chapter page |
+| rename term everywhere | glossary edit, hit “rename term” button |
+| rotate keys | edit both .env files, make update, then armarium-sync |
+| update VM guest image | sudo make update (in /opt/armarium-repo; needs sudo because target runs as root). Servitor pattern: float versions, rebuild when guest userland outgrows its freshness floor, doctor-gated swap with automatic rollback. Optional hook as best-effort tail of portcullis’ make update (skip with ARMARIUM_UPDATE=0) |
+
+## Tests
+
+* Adapter tests run against **generated** pages (`test/mocks/synthetic_site.py`) with the two reference adapters in `adapters/examples/shape_a.py` and `shape_b.py`. No site, no capture, and nothing site-specific committed — which is also why the suite gives the same bytes on every machine.
+    * Shape A: index page, one chapter page, the download landing page, the whole-novel TXT (GB18030, CRLF). Shape B: the page-that-is-a-chapter and its table of contents, with no list and no file.
+* An adapter cannot be activated unless it satisfies the contract and passes `adapters/registry.check_source` — in the app and in the guest.
+* Translator prompts tested against golden files
+* Replay harness runs the whole pipeline on a fixture novel with a stub model
+* Run guest conformance tests over the VM’s firewall
+* New adapter can’t merge without a fixture
+* `make test-live` is separate, needs `ARMARIUM_LIVE=1`, and is never in CI: `test/live/test_real_model.py` sends one chapter through the real router, `test/live/test_agent_loop_live.py` closes the whole loop through a booted guest and ends with the librarian filing its names, and `test/live/test_site_live.py` asks one real paginated site for one bounded visit and then proves the hour ledger refuses the next ask
+
+## Decisions
+
+| decision | outcome |
+|----------|---------|
+| Who can access it? | Admins only (subject: ['group:admins'] + deny catch-all in Authelia; app re-checks Remote-Groups) |
+| Hostname? | armarium.pietrasik.top |
+| Reuse servitor VM vs own VM for scraping vs agents in a container | Own KVM VM for scraping |
+| Does scraper VM have a model key? | Yes |
+| What language are we scraping? What language do we translate to? Is Radiance good enough or should we use an API? | Chinese->English with extensible languages and language-specific translator prompt sets. Radiance for now. |
+| Do we explain the language in the prompt? | No, the prompt is only the task spec. We assume the translation model is an expert in the source language |
+| How do you author new site adapters? Only you or agents draft and you approve? | Agent-authored, automatically. |
+| Retain raw HTML forever or discard after N days? | Forever |
+| Cloning servitor’s per-session chromium vs headless pool for scraping | Per-site browser profiles |
+| Should scraping be allowed on any site, or only an allowlist? | Allowlist of novel sites |
+| Do you want to export novels as ePub/zip in the first version? | No |
+| How slow do we scrape sites (politeness defaults)? | The safest defaults (safe tier, 60-180s + jitter, double interval for first ~20 chapters of a new domain) |
+| How do you want to configure GPU allocation for the seat which does the translation? | Out of scope (handled in panel). Armarium never touches this |
+| What limits do you want on scraping/translation speed? | None - everything that looks like a limit is a setting you can change. The only pacing is the politeness setting per site (to not get the server IP blocked) |
+| How do we configure the LLM translation API? | A configurable OpenAI-compatible base URL and model name - changeable without redeploy (Settings view) |
+| Do we publish a translation right away and review it later? Or review before publishing? | You are a single user. The convergence loop will handle translation accuracy automatically. |
+| What kind of scale do you expect? How many novels? How many chapters in a novel? Updates per day? | Be faster than the reader’s reading speed. |
+| Where does the armarium repo live? (Servitor: /opt/servitor-repo + /root/.srv/deploy_key) Where’s its deploy key? (/root/.arm/deploy_key?) | Repo /opt/armarium-repo, deploy key /root/.arm/deploy_key, all large files under /models/armarium (see Storage) |
+| Is the guest’s domain allowlist a reviewed file in the repo (synced one-way, same way Servitor’s config gets synced) or should it be edited in the UI? | It is stored in a table in the app’s SQLite DB and editable in the UI. |
+| What’s the backup policy for /models/armarium/store? (portcullis make update snapshot only saves configs. There is currently nothing on the server backing up any data.) | No backup tooling in v1 (accepted risk; see Storage) |
+| Do we fork the Servitor guest image build machinery into armarium or reuse it? | Armarium will carry its own deploy/guest/ fork. It is deliberately not coupled to Servitor’s repo (no submodules or shared code). Accept the downside: any fixes I make to Servitor’s image build machinery won’t propagate. I expect the fork to diverge (Armarium won’t need per-session slot browsers, chat UI or VNC - it needs a proxy, per-site browser profiles and a batch driver). |
+| Servitor guest default sizing: 24 vCPU, a 64 GB memory ceiling with 16 GB initial memory, and a separate 200 G state disk - what to pick for Armarium? (should need way less than that, so pick deliberately rather than inheriting Servitor’s sizing) | 8 vCPU, 8 GB initial / 32 GB ceiling, 40 GB root, 100 GB state disk (see Sizing) |
+| Which site to pilot on? | A mobile-readable novel site of shape A — see “Shape A: the shape the pilot taught” below. |
+
+## Shape A: the shape the pilot taught
+
+### The URL number is not the chapter number
+
+In this shape of site the URL number is exactly chapter number plus one. So order chapters by parsing the title (第N章 ...) with our language number parser. Not by URL. (This is the kind of thing we can expect in sites without a chapter list.)
+
+### There is a whole-novel TXT
+
+In this kind of site the book page links to a landing page which has links to the actual novel text file on multiple hosts. There’s a per-novel pass token in the URL so we download the URL by scraping the landing page (do not make it!). And we probably need a Referer header as well.
+
+So there should be a new politeness tier in the adapter contract: bulk(novel) -> bytes? (get the whole novel as one file if the site gives us one)
+
+Our politeness policy should then be “bulk first”: Download the whole novel in ONE request rather than 61 requests to download each chapter. For ongoing novels: download the whole novel once per day. Then split it up into chapters with our chapter number parser. Then we compare this result to the entry list in the index page (we check number of chapters and the titles).
+
+Note: if there’s a mismatch between the bulk result and the index list this is the sort of anomaly that our anomaly section says we should park a chapter on.
+
+We will have to still download each chapter if no whole novel is available (so the bulk tier is a fallback). Also: we will want to periodically spot check a random chapter page against the corresponding chapter from the bulk file because the bulk file may be truncated/edited/watermarked differently than the webpages.
+
+### What this site shape’s adapter actually needs
+
+The bulk tier requires a single request to download the whole novel from beginning to end. GET the landing page, parse the link to the download host out of it, GET this with a browser user agent and a Referer header with the landing page URL. No cookie, no login, no javascript.
+
+The bulk/per-chapter page cross-check in the previous section works for this shape of site.
+
+The bulk novel file also has other data than the body text: there’s a header block at the beginning of the file (“《书名》 / 作者： / 文案”) with the title, author and the novel blurb (which belongs in the synopses table row and title and author can be the values in the novel row), and it ends with a series of author notes after the novel is finished. These should be stored as records when we split the file into chapters and not just thrown away.
+
+Chapter page structure: the chapter text is in `<span id="Content" class="f20">`, one paragraph per `<p>`, indented with ideographic spaces U+3000; the first `<p>` is a repeat of the `<h1>` chapter title (we strip this). There are no watermarking strings in the chapter body of this shape. So the cleaning rules in the contract are easy here but they’re still part of the contract for an adapter as we know other sites in this family aren’t so neat.
+
+The 作者有话要说 (“author has words to say”) blocks at the end of chapters are content that sometimes includes the author’s asides and even factual explanations. Decision: we’ll store these and translate them as part of the chapter but make it known as being distinct from the chapter body (we’ll make the reader draw a distinction between this content and the fiction). We won’t strip it out because this is what the annotations are all about.
+
+So for this shape the transforms are: GB18030 to UTF-8, CRLF to LF, strip U+3000, strip duplicated title `<p>`. (As before, we store the downloaded file exactly as it comes in and add transforms in the metadata for each revision.)
+
+These are the four page kinds our generated shape in test/mocks/synthetic_site.py reproduces. A scrape of this shape touches both text host and download host, both of which have to be on the domain allowlist.
+
+(We’ll still not fetch other assets – the image host for covers will be visited only when scraping library art)
+
+### Allowlist
+
+One “site” actually involves multiple domains: mobile text site, the two download sites above and the image host for covers which is spelled differently from the text site. So we need to be able to set domains in our allowlist screen and this site will need all these.
+
+Note that there is a further mirror site mentioned on the page – we can assume mirror sites will change often and the UI should accommodate that (cf. the design of the domain allowlist in the Trust boundaries section).
+
+(We’ll still not fetch other assets – the image host for covers will be visited only when scraping library art)
+
+### Client fingerprint wrinkle
+
+Pages of this shape load a guard javascript which checks for a marker in the User-Agent string, and branches if it finds it. The URL structure shows these pages coming from a stock CMS which is further evidence that this is a shape that repeats in sites run by different people. So this shape of site is probably used for multiple other sites as well and the adapter should cover them all – we need to have a list of hosts in the adapter rather than just a site_id.
+
+(We’re still sticking to the rule of using one user agent string per site; if this site needs the user agent of the app that’s just a setting for this site’s adapter)
+
+## Not in v1
+
+* User-written marginalia/highlights and multi-user accounts. The translator's structured cultural annotations from the accuracy contract (the annotation spans) are in scope.
+* Auto-login to any site’s account (beyond a stored cookie profile if the site needs a logged-in reader).
+* TTS / audio.
+* Anything on Portcullis other than the four panel-do actions.
+* Sharing / distribution.
+* Other languages’ prompt sets (the mechanism is in scope; v1 ships languages/zh and the EN target descriptor, adding another language is adding a directory)

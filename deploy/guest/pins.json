@@ -1,0 +1,33 @@
+{
+  "image_version": "0.2.5",
+  "arch_bootstrap": {
+    "url": "https://archive.archlinux.org/iso/2026.11.01/archlinux-bootstrap-2026.11.01-x86_64.tar.zst",
+    "sha256": "655bc99849b80859173fa39338a6c910185e952173f6a1a61526cfa34ab8339c",
+    "note": "Arch bootstrap userland 2026.11.01: the STARTING point, not the result. build.sh fully upgrades it (pacman -Syu \u2014 a partial -Sy upgrade is unsupported on Arch and breaks in ways that only show at boot) and re-resolves the package set, so the kernel and python float with the repo. What is actually installed is recorded in images/manifest.json."
+  },
+  "packages": [
+    "ca-certificates",
+    "curl",
+    "fd",
+    "iproute2",
+    "linux",
+    "mkinitcpio",
+    "nftables",
+    "nodejs",
+    "npm",
+    "openssh",
+    "python",
+    "python-httpx",
+    "rsync"
+  ],
+  "pi": {
+    "package": "@earendil-works/pi-coding-agent",
+    "version": "1.8.0",
+    "note": "Installed with `npm install -g` at build time, into /usr/lib/node_modules with /usr/bin/pi as the bin. The translation agents are real pi runs, and they run HERE rather than in the app container: the text being translated is hostile scraped input, and a tool-using agent eating it belongs in the box that already eats hostile web pages and has confined egress. pi's default tool list includes bash, so every role gets an explicit --tools allowlist from agent-config/roles.json; that is the whole safety story for giving an agent tools at all. build.sh refuses to ship an image where `pi --version` fails, because an image that boots healthy and cannot run an agent is the failure mode a build gate exists for."
+  },
+  "disk_gb": 12,
+  "ram_mb": 8192,
+  "vcpus": 4,
+  "sizing_note": "These are the SERVER numbers; the server has 16 GB free or more. A dev laptop builds the same image smaller with ARMARIUM_GUEST_RAM_MB / _VCPUS / _DISK_GB, and the manifest records which profile was built so the answer to 'what did I actually test' is written down rather than remembered. 8 GB is not one agent's need \u2014 a pi session is roughly 0.5-1.0 GB of working set, most of it page cache for node's 168 MB of small files \u2014 it is the room for concurrency, which is the lever that matters once translation is a per-chapter agent run. The cap that decides how many runs fit is MemoryMax=3G on armarium-agent.service, not this number: a runaway agent should die in its own cgroup and hand the worker a failed job, not take the guest with it.",
+  "note": "Node and pi are here because the agents are; nothing else about this image changed its job. Still no browser, no playwright, no general network tools beyond curl/iproute2, and every package serves either fetching novel pages through the guest's own proxy or running a confined translation agent that can reach the model router and nothing else. python-httpx comes from the repos rather than a venv so `pacman -Qq` plus `npm ls -g` in the manifest is the complete dependency record. `fd` is not cosmetic: pi's `find` tool shells out to it and, with no network in this box to download a copy, answers 'fd is not available and could not be downloaded' \u2014 measured on a live drafting run, where the failed search left the model concluding that modules it could not find did not exist. `ls` and `read` do not need it."
+}

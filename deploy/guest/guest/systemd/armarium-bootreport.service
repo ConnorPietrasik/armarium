@@ -1,0 +1,15 @@
+[Unit]
+Description=Armarium guest boot report (state to the serial console, once)
+Documentation=file:///opt/armarium/deploy/guest/README.md
+After=network-online.target armarium-nft.service armarium-proxy.service armarium-agent.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardOutput=journal+tty:/dev/console
+StandardError=journal+tty:/dev/console
+ExecStart=/usr/local/sbin/armarium-bootreport.sh
+
+[Install]
+WantedBy=multi-user.target

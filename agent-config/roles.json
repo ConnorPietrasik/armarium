@@ -1,0 +1,172 @@
+{
+  "note": "One entry per translation role. `tools` is passed to pi as a plain-name --tools list, which REPLACES pi's default selection (read, bash, edit, write) rather than subtracting from it \u2014 so a new tool in a future pi release is not available to any role until it is named here. `never_allow` is a gate, not a comment. Every role that produces a file needs `write`: the translator was shipped read-only once and spent eleven turns concluding it could not create draft.md, which is the correct conclusion from that tool list and a useless run. That is not the confinement. The confinement is: no shell, one disposable per-job directory on tmpfs, the runner accepting only the filenames in `writes`, and the real library not existing inside the VM at all \u2014 a librarian's proposal is validated and applied by the app, which is the only writer. The two adapter_* roles build a site adapter rather than translate a chapter: they are shown pages the guest already fetched and no network tool, and what they return is code and findings that the app then executes itself (app/scrape_contract.accept_adapter). Nothing here grants egress.",
+  "flags": [
+    "--no-session",
+    "--no-extensions",
+    "--no-skills",
+    "--no-context-files",
+    "--system-prompt"
+  ],
+  "never_allow": [
+    "bash"
+  ],
+  "roles": {
+    "translator": {
+      "brief": "roles/translator.md",
+      "model_role": "translator",
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "write"
+      ],
+      "sees": [
+        "brief.md",
+        "chapter.md",
+        "prev-1.md",
+        "prev-2.md",
+        "index.md",
+        "style.md",
+        "library/"
+      ],
+      "writes": [
+        "draft.md"
+      ]
+    },
+    "reviewer": {
+      "brief": "roles/reviewer.md",
+      "model_role": "reviewer",
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "write"
+      ],
+      "sees": [
+        "brief.md",
+        "chapter.md",
+        "prev-1.md",
+        "prev-2.md",
+        "index.md",
+        "style.md",
+        "draft.md",
+        "library/"
+      ],
+      "writes": [
+        "findings.md"
+      ]
+    },
+    "fixer": {
+      "brief": "roles/fixer.md",
+      "model_role": "fixer",
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "edit",
+        "write"
+      ],
+      "sees": [
+        "brief.md",
+        "chapter.md",
+        "index.md",
+        "style.md",
+        "draft.md",
+        "findings.md",
+        "library/"
+      ],
+      "writes": [
+        "draft.md"
+      ]
+    },
+    "librarian": {
+      "brief": "roles/librarian.md",
+      "model_role": "librarian",
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "write"
+      ],
+      "sees": [
+        "brief.md",
+        "chapter.md",
+        "index.md",
+        "style.md",
+        "draft.md",
+        "findings.md",
+        "library/"
+      ],
+      "writes": [
+        "out/library/"
+      ],
+      "app_side_whitelist": [
+        "cast/*.md",
+        "synopsis/0000.md",
+        "style.md",
+        "open-questions.md"
+      ],
+      "once_per_chapter": true
+    },
+    "adapter_drafter": {
+      "brief": "roles/adapter_drafter.md",
+      "model_role": "adapter_drafter",
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "write"
+      ],
+      "sees": [
+        "brief.md",
+        "job.json",
+        "contract/",
+        "examples/",
+        "pages/",
+        "previous/",
+        "findings.md"
+      ],
+      "writes": [
+        "out/adapter.py",
+        "out/report.md"
+      ],
+      "note": "No `--thinking` here, on purpose: this role is asked to look carefully at pages, and a smaller thinker answers fast and wrong. Two live runs wrote nothing and the cause was the output limit, not the thinking \u2014 pi defaults a model to 16 384 output tokens, reasoning shares that number on this endpoint, so the answer was cut off inside its own reasoning (18 570 and 20 741 tokens, last message a thinking block, zero tool calls). The run now asks for the model's advertised window instead; if a run still settles with no files, look at what the router advertises and at the size of the prompt, not at the model's thinking."
+    },
+    "adapter_reviewer": {
+      "brief": "roles/adapter_reviewer.md",
+      "model_role": "adapter_reviewer",
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "write"
+      ],
+      "sees": [
+        "brief.md",
+        "job.json",
+        "pages/",
+        "adapter.py",
+        "report.md",
+        "checks.json",
+        "samples/"
+      ],
+      "writes": [
+        "findings.md"
+      ]
+    }
+  },
+  "confinement": [
+    "no bash: pi's default selection includes it, and a shell is the only tool that turns a hostile chapter into a command",
+    "one directory per job on tmpfs: everything the agent can touch is thrown away after the run",
+    "the runner reads back only the filenames named in `writes`",
+    "the library is not mounted here: the librarian's proposal is a patch the app validates, and the app is the only writer of the real files"
+  ],
+  "flags_note": "`--system-prompt` is a placeholder for the role brief, not a flag to pass as-is: the runner expands it to `--system-prompt <brief>`. Without it the agent's leading system prompt is pi's own \u2014 `You are a coding assistant running inside pi\u2026`, with a tool list \u2014 and the brief arrives as the user message. `--no-context-files` already removes AGENTS.md; replacing the prompt is what makes a translator not be told it is a coding assistant. `--append-system-prompt` is the alternative that keeps pi's guidance and adds the brief to it; pick per role if a role ever wants pi's tool etiquette more than its own.",
+  "contract": "`writes` is enforced by app/translate_contract.py \u2014 a file a role wrote that is not listed here is ignored, and a listed file that did not arrive fails the run. test/check_contract.py compares this list with the contract's, because two definitions of a wire format is how one of them stops being true."
+}

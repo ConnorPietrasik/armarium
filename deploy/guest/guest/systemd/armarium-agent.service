@@ -1,0 +1,49 @@
+[Unit]
+Description=Armarium scraper VM agent (dispatch listener + submit)
+Documentation=file:///opt/armarium/deploy/guest/README.md
+After=network-online.target armarium-nft.service armarium-proxy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=armarium
+Group=armarium
+WorkingDirectory=/opt/armarium
+EnvironmentFile=/etc/armarium/guest.env
+Environment=PYTHONPATH=/opt/armarium
+ExecStart=/usr/bin/python -m app.guest.agent
+Restart=always
+RestartSec=5
+# a scrape can run for an hour at the politeness tier's pace; do not cut it off and make
+# the app re-dispatch work that is already half paid for
+TimeoutStopSec=90
+KillSignal=SIGTERM
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+# ... with one named exception. Strict means the whole filesystem is read-only to this
+# process, which is the right posture for a machine whose only job is to fetch two domains.
+# It also meant every allowlist push failed with `Read-only file system` while the health
+# endpoint cheerfully reported the new list — the agent writes the proxy's config, its
+# politeness state and its journal, all under /var/lib/armarium. Name the exception, or the
+# confinement is a bug dressed as a feature.
+ReadWritePaths=/var/lib/armarium
+# The cap that decides how many agent runs fit in this box is here, not in pins.json. A pi
+# session is node, and node under a bad prompt can decide to read the whole library into one
+# tool result; better that it dies in its own cgroup and the worker gets a failed job to
+# re-queue than that it finds the guest's OOM killer and takes the scraper down with it. Swap
+# off, so the limit is a limit and not an invitation to page the host for ten minutes.
+MemoryMax=3G
+MemorySwapMax=0
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+CapabilityBoundingSet=
+# the token is in the env file (0600, owned by root) and the state dir is the only write
+# path: the agent has no credentials for anything but the app's submit listener
+ReadOnlyPaths=/etc/armarium/guest.env
+
+[Install]
+WantedBy=multi-user.target

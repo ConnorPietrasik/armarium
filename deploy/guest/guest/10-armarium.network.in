@@ -1,0 +1,10 @@
+# The guest's static address. There is no DHCP server on an isolated bridge, and a VM
+# that "usually" finds an address is worse than one that refuses to start: every dispatch
+# from the app would time out with no reason. Substituted by build.sh from .env.
+[Match]
+Name=en* eth*
+
+[Network]
+Address=@GUEST_ADDR@
+Gateway=@GUEST_GW@
+DNS=@GUEST_DNS@

@@ -1,0 +1,27 @@
+# Lint policy (make lint). Line length is generous: prompt text and CN fixtures
+# are long strings, and wrapping them is worse than a long line.
+line-length = 110
+target-version = "py314"
+
+[lint]
+select = [
+    "E",    # pycodestyle
+    "F",    # pyflakes
+    "W",    # whitespace
+    "I",    # imports
+    "UP",   # pyupgrade
+    "B",    # bugbear (real bug shapes: mutable defaults, loop capture, raise from)
+    "C4",   # comprehensions
+    "SIM",  # simplify
+    "RUF100",
+    "PLW0603",  # global statement
+    "RET504",
+]
+ignore = [
+    "E501",   # line length (see above)
+    "B008",   # function call in default arg (FastAPI Depends)
+    "SIM108",  # ternary over if/else (clarity wins for state machines)
+]
+
+[lint.isort]
+known-first-party = ["adapters", "app"]

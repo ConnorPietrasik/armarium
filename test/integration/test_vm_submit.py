@@ -1,0 +1,393 @@
+"""App <-> scraper-VM contract over real HTTP: dispatch out, raw chapters back.
+
+The VM in these tests is the mock guest (it really runs the adapter and really posts back),
+and the app half is a real uvicorn listener on a loopback port. What is asserted here is
+the shape of the trust boundary: machine token both ways, allowlist owned by the app's DB,
+and a submitted payload that becomes chapters + queued work or a loud rejection.
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from app import jobs, repo
+from app.doctor import check_agent_router, check_allowlist, check_vm, check_vm_firewall
+from app.env import Config
+from app.llm import Provider
+from app.vm_client import VMClient, VMError
+from app.worker import Worker
+
+BOOK_URL_TPL = "/read/27965/2.html"
+
+
+@pytest.fixture
+def vm_client(vm) -> VMClient:
+    return VMClient("127.0.0.1", vm.port, "vm-token")
+
+
+# --- dispatch ---------------------------------------------------------------
+
+
+def test_probe_round_trip(vm_client, site):
+    out = vm_client.probe(site.url("/read/27965/2.html"))
+    assert out["title"] == "例书" and out["author"] == "示例作者"
+    assert len(out["chapters"]) == 62
+    assert out["bulk_links"], "the VM discovered the download links"
+    assert out["site_id"] == "shape_a"
+
+
+def test_wrong_token_is_a_401_the_app_reports_verbatim(vm, site):
+    bad = VMClient("127.0.0.1", vm.port, "not-the-token")
+    with pytest.raises(VMError) as exc:
+        bad.probe(site.url("/read/27965/2.html"))
+    assert exc.value.status == 401 and "ARMARIUM_SUBMIT_TOKEN" in exc.value.reason
+
+
+def test_unreachable_vm_is_a_clear_error_not_a_hang(site):
+    dead = VMClient("127.0.0.1", 1, "token", timeout=2.0)
+    with pytest.raises(VMError) as exc:
+        dead.healthz()
+    assert "not answering" in exc.value.reason
+
+
+# --- submit -----------------------------------------------------------------
+
+
+def test_scrape_submission_lands_as_chapters_and_queued_work(db, store, vm, vm_client, submit_server, site):
+    novel_id = repo.create_novel(db, site.url("/read/27965/"), title="例书")
+    out = vm_client.dispatch_scrape(
+        novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url
+    )
+    assert out["submitted"] is True and out["chapters"] == 61, "bulk: 61 chapters in one dispatch"
+
+    chapters = repo.chapters_in_order(db, novel_id)
+    assert len(chapters) == 61
+    assert [c["number"] for c in chapters[:5]] == [1, 2, 3, 4, 5]
+    assert all(c["current_revision"] for c in chapters)
+    assert all(c["state"] == "extracted" for c in chapters)
+    assert jobs.counts(db)["ready"] == 61, "translation work is queued, in reading order"
+    assert [j["chapter_id"] for j in jobs.queue(db, 3)] == [c["id"] for c in chapters[:3]]
+
+    # the raw bytes and the extracted text are both stored, next to each other
+    rev = repo.get_revision(db, int(chapters[0]["current_revision"]))
+    assert rev["raw_html_path"] and rev["extracted_text_path"]
+    assert "第1章" not in store.text_of(rev["extracted_text_path"])  # title dup stripped
+    assert len(store.read_bytes(rev["raw_html_path"], gzipped=True)) > 10_000
+    novel = repo.get_novel(db, novel_id)
+    assert novel["state"] == "translating", "the scrape is done, the pipeline is in flight"
+    assert novel["progress"] == "61 chapters stored, 0 done, 61 queued"
+    assert novel["last_poll"]
+
+
+def test_bulk_blob_is_kept_for_re_splitting(db, store, vm, vm_client, submit_server, site):
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    vm_client.dispatch_scrape(
+        novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url
+    )
+    row = db.conn.execute("select * from novels where id = ?", (novel_id,)).fetchone()
+    assert row["bulk_path"], "the TXT itself stays on disk so a bad split can be redone"
+    assert len(store.read_bytes(row["bulk_path"], gzipped=True)) > 100_000
+
+
+def test_chapter_mode_submits_only_what_was_asked(db, store, vm, vm_client, submit_server, site):
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    out = vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapter",
+        chapters=[1, 2],
+        submit_to=submit_server.base_url,
+    )
+    assert out["chapters"] == 2
+    assert [c["number"] for c in repo.chapters_in_order(db, novel_id)] == [1, 2]
+
+
+def test_rescrape_is_idempotent_and_adds_a_revision(db, store, vm, vm_client, submit_server, site):
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapter",
+        chapters=[1],
+        submit_to=submit_server.base_url,
+    )
+    first = repo.chapters_in_order(db, novel_id)
+    before = db.conn.execute("select count(*) n from chapter_revisions").fetchone()["n"]
+    vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapter",
+        chapters=[1],
+        submit_to=submit_server.base_url,
+    )
+    after = db.conn.execute("select count(*) n from chapter_revisions").fetchone()["n"]
+    assert after == before, "identical bytes -> identical revision, no duplicates"
+    assert len(repo.chapters_in_order(db, novel_id)) == len(first) == 1
+
+
+def test_a_partial_visit_queues_the_rest_of_the_book(db, store, vm, vm_client, submit_server, site):
+    """One visit is not a book.
+
+    A site with no whole-novel download can only be walked a page at a time, and `scrape_batch` - the
+    cap that keeps a visit from becoming a ten-hour job on a disposable box - therefore leaves
+    chapters missing by design. The first submit tells the app the site's own list, so the rest becomes
+    an ordinary scrape job, ordinary on purpose: the pace gate is what puts it an hour away, so nothing
+    new had to be invented to make a book arrive over hours instead of in one hang.
+    """
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    out = vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapter",
+        chapters=[1, 2],
+        limit=2,
+        submit_to=submit_server.base_url,
+    )
+    assert out["chapters"] == 2
+    scrapes = [j for j in jobs.queue(db, 300) if j["type"] == "scrape"]
+    assert len(scrapes) == 1, "the rest of the book is queued rather than silently absent"
+    payload = scrapes[0]["payload"]
+    assert payload["mode"] == "chapters" and payload["chapters"] == list(range(3, 62)), payload
+    assert payload["adapter"] == "shape_a", "and it names its adapter, like every other dispatch"
+    assert any("still missing" in e["message"] for e in db.recent_events(20, novel_id))
+
+    # A visit that fetched nothing new must not start a loop with an hour between iterations.
+    db.write("delete from jobs where type = 'scrape'")
+    vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapter",
+        chapters=[1],
+        limit=1,
+        submit_to=submit_server.base_url,
+    )
+    assert not [j for j in jobs.queue(db, 300) if j["type"] == "scrape"], (
+        "no progress means no next visit: a person decides whether the site is holding back"
+    )
+    assert any("this visit added none" in e["message"] for e in db.recent_events(20, novel_id))
+
+
+def test_the_worker_tells_the_guest_how_long_a_visit_may_take(db, store, vm, vm_client, submit_server, site):
+    """`scrape_visit_budget_s` reaches the guest on every dispatch.
+
+    The bound is only a bound if the box doing the fetching knows it. The app waits two minutes longer
+    than the number it sends, so "the guest stops first" is a property of the pair and not a hope.
+    """
+    db.set_setting("scrape_visit_budget_s", 420)
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    worker = Worker(
+        db,
+        store,
+        vm=vm_client,
+        submit_url=submit_server.base_url,
+        name="pace-test",
+        types=("scrape",),
+        log=lambda m: db.event("worker", m),
+    )
+    jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": site.url(BOOK_URL_TPL), "mode": "chapters"})
+    worker.tick(max_jobs=1)
+    sent = vm.dispatches[-1]
+    assert sent["budget_s"] == 420, "the visit travels with its own deadline"
+    assert sent["limit"] == db.setting("scrape_batch"), "and with its page cap"
+
+
+def test_a_scrape_job_that_names_its_pages_gets_those_pages(db, store, vm, vm_client, submit_server, site):
+    """A job's chapter list is an instruction, and the worker used to throw it away.
+
+    The follow-up row `ingest` queues says "pages 4 to 291", and the guest honours a list exactly. But
+    the list travelled in the job payload and `handle_scrape` dispatched without it, so the guest got
+    no list and started at the top - which for a bounded visit means the budget is spent on pages this
+    novel already has, every hour, forever. A 292-page book crawls in place and the queue looks
+    healthy the whole time. Every offline dispatch before this test went through `VMClient` with an
+    explicit list instead of through this handler, which is how it survived.
+    """
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    jobs.enqueue(
+        db,
+        "scrape",
+        novel_id=novel_id,
+        payload={"url": site.url(BOOK_URL_TPL), "mode": "chapters", "chapters": [5, 6]},
+    )
+    worker = Worker(
+        db,
+        store,
+        vm=vm_client,
+        submit_url=submit_server.base_url,
+        name="chapter-list",
+        types=("scrape",),
+        log=lambda m: db.event("worker", m),
+    )
+    out = worker.tick(max_jobs=1)
+    assert vm.dispatches[-1]["chapters"] == [5, 6], "the list reaches the guest"
+    assert vm.dispatches[-1]["mode"] == "chapters", "and so does the mode the job asked for"
+    assert out and "chapters" in out[0][1], f"the queue must describe the run it ran: {out}"
+    stored = [c["number"] for c in repo.chapters_in_order(db, novel_id)]
+    assert stored == [5, 6], f"a crawl with no position restarts at page 1 every visit: {stored}"
+
+
+def test_site_change_parks_the_chapter_instead_of_guessing(db, store, vm, vm_client, submit_server, site):
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    site.faults["truncated_bulk"] = True  # paywall-cut TXT: 60% of the novel + an error marker
+    vm_client.dispatch_scrape(
+        novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url
+    )
+    states = {c["state"] for c in repo.chapters_in_order(db, novel_id)}
+    assert "rejected" in states, "a paywall-cut TXT is parked, not translated"
+    assert "anomaly" in (repo.get_novel(db, novel_id)["error"] or "")
+    types = [r["type"] for r in db.recent_events(50, novel_id)]
+    assert "anomaly" in types, "the park is in the log the UI reads"
+
+
+# --- the submit listener's own gate ----------------------------------------
+
+
+def test_submit_requires_the_machine_token(db, store, submit_server):
+    assert httpx.get(f"{submit_server.base_url}/machine/healthz").status_code == 401
+    ok = httpx.get(f"{submit_server.base_url}/machine/healthz", headers={"authorization": "Bearer vm-token"})
+    assert ok.status_code == 200 and ok.json()["ok"] is True
+
+
+def test_submit_rejects_garbage_with_422_and_leaves_the_db_alone(submit_server):
+    r = httpx.post(
+        f"{submit_server.base_url}/machine/scrape",
+        json={"novel_id": 1},
+        headers={"authorization": "Bearer vm-token"},
+    )
+    assert r.status_code == 422
+    assert r.headers.get("content-type", "").startswith("application/json")
+    assert "Traceback" not in r.text and 'File "' not in r.text, "no stack traces over the wire"
+
+
+def test_vm_side_crash_surfaces_as_a_500_the_worker_parks(db, vm, vm_client, submit_server, site):
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    vm.faults["fail_scrape"] = "crash"
+    with pytest.raises(VMError) as exc:
+        vm_client.dispatch_scrape(
+            novel_id=novel_id, url=site.url(BOOK_URL_TPL), submit_to=submit_server.base_url
+        )
+    assert exc.value.status == 500
+    assert any("crash" in str(j) for j in vm.journal)
+
+
+def test_blocked_scrape_is_reported_as_blocked_not_retried_forever(db, vm, vm_client, submit_server, site):
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    vm.faults["fail_scrape"] = "blocked"
+    with pytest.raises(VMError) as exc:
+        vm_client.dispatch_scrape(
+            novel_id=novel_id, url=site.url(BOOK_URL_TPL), submit_to=submit_server.base_url
+        )
+    assert exc.value.status == 409, "the guest says the site refused, the app records it as blocked"
+    assert repo.get_novel(db, novel_id)  # novel row still there, state set by the worker
+
+
+# --- allowlist --------------------------------------------------------------
+
+
+def test_allowlist_is_owned_by_the_db_and_pushed_to_the_guest(db, vm_client, vm):
+    repo.allowlist_add(db, "shape-a.example")
+    repo.allowlist_add(db, "dl-one.example")
+    out = vm_client.push_allowlist(["shape-a.example", "dl-one.example"], note="test push")
+    assert out["applied"] == ["dl-one.example", "shape-a.example"]
+    assert out["sha256"] == vm.allowlist_sha256
+    assert "127.0.0.1" in vm.proxy_conf.read_text(), "the proxy config names the allowlist"
+    assert any("test push" in j["message"] for j in vm.journal)
+
+
+def test_doctor_sees_allowlist_drift_as_a_warning(db, vm, vm_client):
+    repo.allowlist_add(db, "shape-a.example")
+    vm_client.push_allowlist(["shape-a.example"])
+    cfg = Config(db_path=db.path, submit_token="vm-token", vm_ip="127.0.0.1", vm_port=vm.port)
+    assert check_allowlist(cfg, db, vm_client).state == "ok"
+
+    vm.faults["drift_allowlist"] = True
+    repo.allowlist_add(db, "dl-one.example")
+    vm_client.push_allowlist(["shape-a.example", "dl-one.example"])
+    drift = check_allowlist(cfg, db, vm_client)
+    assert drift.state == "warn" and "drift" in drift.detail
+
+
+def test_doctor_reads_the_guest_firewall_report(vm, vm_client):
+    active, egress = check_vm_firewall(vm_client)
+    assert active.state == "ok" and egress.state == "ok"
+    assert check_vm(vm_client).state == "ok"
+
+
+def test_doctor_reports_a_dead_vm(db):
+    dead = VMClient("127.0.0.1", 1, "token", timeout=2.0)
+    assert check_vm(dead).state == "fail"
+
+
+def test_the_worker_pushes_the_allowlist_the_guest_is_missing(db, store, vm, vm_client, tmp_path):
+    """A novel whose site is not on the guest's list fails with `not on the site
+    allowlist`, which reads like the guest being broken. The app owns the list and the
+    worker is what gets it onto the machine that enforces it."""
+    from app.worker import Worker
+
+    repo.allowlist_add(db, "www.shape-a.example")
+    repo.allowlist_add(db, "dl-one.example")
+    assert "dl-one.example" not in vm.allowlist, "the guest has not been given this"
+
+    worker = Worker(db, store, vm=vm_client)
+    assert worker.sync_allowlist() is not None, "the digests differ, so it pushes"
+    assert sorted(vm.allowlist) == ["dl-one.example", "www.shape-a.example"]
+    assert worker.sync_allowlist() is None, "the second pass agrees and says nothing"
+    pushed = db.conn.execute(
+        "select message from events where type = 'allowlist' and message like 'pushed%'"
+    ).fetchall()
+    assert len(pushed) == 1, "the push is an event an operator can see; the no-op is not"
+    assert "2 domain(s)" in (pushed[0]["message"] or "")
+
+
+def test_an_unreachable_guest_does_not_stop_the_worker(db, store, tmp_path):
+    """The guest being down is the doctor's news, not a reason for the worker to stop
+    translating chapters that are already stored."""
+    from app.worker import Worker
+
+    repo.allowlist_add(db, "www.shape-a.example")
+    dead = VMClient("127.0.0.1", 1, "vm-token", timeout=1.0)
+    worker = Worker(db, store, vm=dead)
+    assert worker.sync_allowlist() is None
+    row = db.conn.execute(
+        "select message from events where type = 'allowlist' order by id desc limit 1"
+    ).fetchone()
+    assert row and "sync skipped" in row["message"]
+
+
+def test_every_dispatch_names_the_adapter_the_novel_was_recorded_with(db, store, vm, vm_client):
+    """`no adapter matches` from the guest, after a probe that worked, is the worst kind of
+    failure: the API named the adapter and the worker did not."""
+    from app.worker import Worker
+
+    novel_id = repo.create_novel(db, "http://127.0.0.1:9/read/27965/", adapter_id="shape_a")
+    jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": "http://127.0.0.1:9/read/27965/"})
+    job = jobs.claim(db, "test", ("scrape",))
+    assert job is not None
+    worker = Worker(db, store, vm=vm_client)
+    worker.dispatch(job, mode="bulk")
+    sent = vm.dispatches[-1]
+    assert sent["adapter"] == "shape_a", sent
+
+
+def test_the_doctor_asks_whether_the_guest_can_reach_the_router(db, vm, vm_client):
+    """`model_router` being green only ever proved the app could reach the router. The agents run
+    in the guest, so the question that decides whether translation works at all is asked here."""
+    provider = Provider(base_url="https://router.example/v1", model="m")
+    none = check_agent_router(provider, vm_client)
+    assert none.state == "warn" and "no router exception pushed" in none.detail
+
+    vm_client.push_router("router.example", ["203.0.113.7"], 443)
+    good = check_agent_router(provider, vm_client)
+    assert good.state == "ok" and "router.example:443" in good.detail, good.detail
+
+    # the provider moved in the UI, and the guest is still confined to the old address
+    moved = check_agent_router(Provider(base_url="https://other.example/v1", model="m"), vm_client)
+    assert moved.state == "warn" and "still confined" in moved.detail
+
+    # pushed, but nothing reinstalled the rules: the file is intent, the ruleset is fact
+    vm.router_exception["port"] = 9999
+    stale = check_agent_router(Provider(base_url="https://router.example:9999/v1", model="m"), vm_client)
+    assert stale.state == "ok", "the guest was told that port and the firewall agrees"
+    vm.router_exception = None
+    assert check_agent_router(provider, vm_client).state == "warn"
+    assert check_agent_router(provider, None).state == "skip"
