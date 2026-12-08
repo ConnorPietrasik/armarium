@@ -41,7 +41,7 @@ def test_schema_matches_the_design_and_defaults_are_seeded(db):
     # VM, and a site is asked once an hour. Both are here because a default that drifted would change
     # the behaviour of every install silently.
     assert provider["runtime"] == "pi" and provider["roles"]["synopsis"]["runtime"] == "chat"
-    assert db.setting("site_request_gap_s") == 3600
+    assert db.setting("site_request_gap_s") == 240
     # Pages per visit: a book with no whole-novel download (292 pages) is a queue of bounded
     # visits, not one ten-hour job on a box meant to be disposable.
     assert db.setting("scrape_batch") == 25
@@ -337,13 +337,38 @@ def test_the_site_ledger_counts_asks_and_says_what_is_due(db):
     assert repo.site_host("   ") == ""
 
     assert repo.site_wait_s(db, "shape-b.example", 3600, ts=1000.0) == 0, "never asked is due now"
-    repo.note_site_contact(db, "https://shape-b.example/gl/a.html", ts=1000.0)
-    assert repo.site_wait_s(db, "http://shape-b.example/gl/b.html", 3600, ts=1060.0) == 3540
+    repo.note_site_contact(db, "https://shape-b.example/gl/a.html", gap_s=3600, ts=1000.0)
+    wait = repo.site_wait_s(db, "http://shape-b.example/gl/b.html", 3600, ts=1060.0)
+    # Not an exact number on purpose: the wait is the bound plus noise, so the arithmetic test is a
+    # range test, and the range is the noise (`SITE_PACE_JITTER`) rather than a hand-copied constant.
+    assert 3600 * 0.75 - 60 <= wait <= 3600 * 1.25 - 60, wait
     assert repo.site_wait_s(db, "mirror.example", 3600, ts=1060.0) == 0, "another host is its own site"
     assert repo.site_wait_s(db, "shape-b.example", 0, ts=1060.0) == 0, "0 means no pacing"
 
-    repo.note_site_contact(db, "shape-b.example", ts=4600.0)
+    repo.note_site_contact(db, "shape-b.example", gap_s=3600, ts=4600.0)
     report = repo.site_pace_report(db, gap_s=3600)
     assert report[0]["host"] == "shape-b.example", report
     assert report[0]["fetches"] == 2 and report[0]["due"], report
     assert repo.site_last_contact(db, "shape-b.example") == 4600.0
+
+
+def test_the_pace_noise_is_drawn_once_and_the_wait_therefore_closes(db):
+    """Two properties of the same number, both of which break in ways an operator would call a bug.
+
+    The spread is what keeps a crawl from arriving like clockwork; the *stability* is what lets a paced
+    job ever run. Drawn on every read, the operations table would shift under the operator and a job
+    whose `not_before` had passed could be pushed back to waiting by a fresh draw — a queue that reports
+    itself paced and never drains.
+    """
+    waits = []
+    for i in range(40):
+        host = f"site{i}.example"
+        repo.note_site_contact(db, f"https://{host}/a.html", gap_s=240, ts=1000.0)
+        waits.append(repo.site_wait_s(db, host, 240, ts=1000.0))
+    assert min(waits) >= 240 * 0.75 - 1 and max(waits) <= 240 * 1.25 + 1, (min(waits), max(waits))
+    assert len({round(w) for w in waits}) > 10, f"every draw was the same number: {sorted(set(waits))[:3]}"
+
+    first = repo.site_wait_s(db, "site0.example", 240, ts=1000.0)
+    assert repo.site_wait_s(db, "site0.example", 240, ts=1000.0) == first, "the wait moved between reads"
+    assert repo.site_wait_s(db, "site0.example", 240, ts=1000.0 + first + 1) == 0, "and it does close"
+    assert repo.site_wait_s(db, "site0.example", 240, ts=1000.0) == first

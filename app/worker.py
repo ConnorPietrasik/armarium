@@ -478,7 +478,8 @@ class Worker:
             # the operator decides whether the daily check is working at all.
             return paced
         self.db.write("update novels set last_poll = ? where id = ?", (repo.now(), job.novel_id))
-        repo.note_site_contact(self.db, str(novel["url"]), job_id=job.id)
+        repo.note_site_contact(self.db, str(novel["url"]), job_id=job.id,
+            gap_s=self.pace_gap())
         try:
             probe = self.vm.probe(novel["url"])
         except VMError as e:
@@ -502,6 +503,10 @@ class Worker:
         repo.set_novel_state(self.db, int(job.novel_id), "scraping", progress=f"poll: {len(new)} new")
         return self.dispatch(job, mode="chapter", note="poll", chapters=new)
 
+    def pace_gap(self) -> int:
+        """The bound in force right now, in seconds. 0 means the operator turned pacing off."""
+        return int(self.db.setting("site_request_gap_s") or 0)
+
     def pace(self, job: Job, url: str) -> dict | None:
         """One ask per site per `site_request_gap_s`, answered from a ledger this app owns.
 
@@ -516,7 +521,7 @@ class Worker:
         and the bound is a setting (`site_request_gap_s`) because the polite number for a site is a
         fact about the site, not about this program.
         """
-        gap_s = int(self.db.setting("site_request_gap_s") or 0)
+        gap_s = self.pace_gap()
         host = repo.site_host(url)
         if gap_s <= 0 or not host:
             return None
@@ -547,7 +552,7 @@ class Worker:
         mode = str(job.payload.get("mode") or mode)
         # Written before the request: a scrape that dies halfway still woke the site, and a ledger that
         # counts only successes lets a broken integration retry at the rate of its failures.
-        repo.note_site_contact(self.db, str(url), job_id=job.id)
+        repo.note_site_contact(self.db, str(url), job_id=job.id, gap_s=self.pace_gap())
         try:
             out = self.vm.dispatch_scrape(
                 novel_id=int(job.novel_id),

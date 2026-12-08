@@ -277,10 +277,17 @@ def test_a_restart_resumes_where_it_stopped(db, store, worker, site, router):
 PACE = 3600
 
 
+def release_pace(db, gap: int) -> None:
+    """Time-travel past the bound. Both columns move, because the next-allowed instant is *stored*:
+    the jitter is drawn once, when the contact is noted, so a test that only rewinds `last_at` would
+    still be waiting and would then be blamed on the pacing rather than on the rewind."""
+    db.write("update site_contacts set last_at = last_at - ?, next_at = next_at - ?", (gap + 1, gap + 1))
+
+
 def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_read(
     db, store, worker, site, vm
 ):
-    """One request per site per hour, from a ledger the app owns and the operator can see.
+    """One request per site per bound (240 s shipped), from a ledger the app owns and the operator can see.
 
     The bound is the owner's; the ledger is what makes it a fact instead of an intention. It lives in
     SQLite and not in the box because the box is disposable by design - its only writable path is
@@ -293,7 +300,10 @@ def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_re
 
     first = worker.tick(max_jobs=1)
     assert first and "bulk" in first[0][1], first
-    assert int(repo.site_pace_report(db, gap_s=PACE)[0]["fetches"]) == 1
+    ledger = repo.site_pace_report(db, gap_s=PACE)[0]
+    assert int(ledger["fetches"]) == 1
+    assert ledger["host"] == host, "the ledger is keyed by site, and the operator reads it by that key"
+    assert ledger["next_at"] is not None, "the next-allowed instant is stored, not recomputed on read"
 
     # The bulk scrape queued a translate job per chapter; clear them so the next tick reaches the
     # scrape this test is actually about - a second ask of the same host, minutes later.
@@ -315,7 +325,7 @@ def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_re
 
     # An hour passes. Nobody edits a row and nothing is re-queued by hand: the clock is the only thing
     # that moved, which is the whole point of `not_before` rather than a park.
-    db.write("update site_contacts set last_at = last_at - ? where host = ?", (PACE + 1, host))
+    release_pace(db, PACE)
     # The row carries its own "ask me again then" stamp, so the same hour comes off that clock too:
     # one hour, seen twice - when the site was last asked, and when this job decided to ask again.
     db.write("update jobs set not_before = not_before - ? where not_before is not null", (PACE + 1,))
@@ -341,12 +351,9 @@ def test_a_poll_that_never_happened_is_not_a_poll(db, store, worker, site, vm):
     assert out and "site pace" in out[0][1], out
     assert not repo.get_novel(db, novel_id)["last_poll"], "a probe that never left is not a poll"
     probes = len(vm.probes)
-    db.write(
-        "update site_contacts set last_at = last_at - ? where host = ?",
-        (PACE + 1, repo.site_host(site.url(BOOK))),
-    )
+    release_pace(db, PACE)
     db.write("update jobs set not_before = not_before - ? where not_before is not null", (PACE + 1,))
     again = polls.tick(max_jobs=1)
     assert again, again
-    assert len(vm.probes) == probes + 1, "and once the hour is up the poll goes out"
+    assert len(vm.probes) == probes + 1, "and once the bound is up the poll goes out"
     assert repo.get_novel(db, novel_id)["last_poll"]

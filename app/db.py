@@ -155,6 +155,7 @@ create index if not exists jobs_claim on jobs (state, priority, type);
 create table if not exists site_contacts (
   host text primary key,                         -- netloc of the site, lower case
   last_at real not null,                         -- when the guest was last told to fetch it
+  next_at real,                                  -- when it may be asked again (the bound + jitter)
   fetches integer not null default 1,
   last_job_id integer
 );
@@ -284,6 +285,7 @@ create table if not exists meta (key text primary key, value text);
 
 # Columns added after the first release of the schema, backfilled by DB.migrate().
 ADDABLE_COLUMNS: list[tuple[str, str, str]] = [
+    ("site_contacts", "next_at", "real"),
     ("novels", "status", "text"),
     ("novels", "complete", "integer not null default 0"),
     ("novels", "bulk_path", "text"),
@@ -384,11 +386,14 @@ DEFAULT_SETTINGS: dict[str, object] = {
     },
     "fix_rounds": 4,
     "politeness_tier": "safe",
-    # One request per site per this many seconds, tracked in `site_contacts`. An hour because that is
-    # the bound the operator set, and because a bulk download is one request for the whole novel and
-    # a re-poll is one: what this paces is *asking a site something*, not pages. Zero is no pacing,
-    # which is a thing a test suite of a mock site needs to be able to say out loud.
-    "site_request_gap_s": 3600,
+    # One request per site per this many seconds, tracked in `site_contacts`, plus up to ±25% jitter
+    # (see `repo.SITE_PACE_JITTER`): the operator set four minutes, and asked for it to be noisy rather
+    # than metronomic. What this paces is *asking a site something*, not pages — a bulk download is one
+    # ask for the whole novel, a re-poll is one, and a page crawl gets `scrape_batch` pages per ask.
+    # Four minutes therefore feeds a 292-page book in twelve visible visits (~50 minutes) instead of
+    # twelve days, which is the difference between a bound someone runs and a bound someone disables.
+    # Zero is no pacing, which a test suite of a mock site needs to be able to say out loud.
+    "site_request_gap_s": 240,
     # How many pages one visit to a site may fetch, so that a book with no whole-novel download
     # (a page-per-chapter site: 292 pages, one request each) is a queue of bounded visits instead of one
     # ten-hour job on a box that is designed to be disposable. It bounds *pages fetched*, never

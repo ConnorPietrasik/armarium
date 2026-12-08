@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import sqlite3
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -42,6 +43,24 @@ def create_novel(
     return int(row["id"])
 
 
+SITE_PACE_JITTER = 0.25
+
+
+def _next_allowed(at: float, gap_s: int) -> float:
+    """When the next ask is allowed: the bound, plus noise, decided once and stored.
+
+    Two reasons this is computed at the moment of the contact instead of every time somebody asks how
+    long is left. A wait that is re-drawn on every read is a moving goalpost - the operations table
+    would change under the operator's eyes, and a job whose `not_before` had passed could be pushed back
+    to waiting by a fresh draw, which is a queue that never drains while reporting that it is paced. And
+    a request every 240 seconds exactly is the signature a site looks for; noise costs nothing and makes
+    the crawl look like a reader.
+    """
+    if gap_s <= 0:
+        return at
+    return at + gap_s * (1.0 + random.uniform(-SITE_PACE_JITTER, SITE_PACE_JITTER))
+
+
 def site_last_contact(db: DB, host: str) -> float | None:
     """When the guest was last told to fetch `host`, or None if it never has."""
     host = site_host(host)
@@ -51,7 +70,9 @@ def site_last_contact(db: DB, host: str) -> float | None:
     return float(row["last_at"]) if row else None
 
 
-def note_site_contact(db: DB, host: str, *, job_id: int | None = None, ts: float | None = None) -> None:
+def note_site_contact(
+    db: DB, host: str, *, job_id: int | None = None, gap_s: int = 0, ts: float | None = None
+) -> None:
     """Record that we are about to ask this site for something.
 
     Called *before* the request, not after it: a scrape that dies halfway still woke the site, and a
@@ -63,10 +84,10 @@ def note_site_contact(db: DB, host: str, *, job_id: int | None = None, ts: float
         return
     at = float(ts if ts is not None else now())
     db.write(
-        "insert into site_contacts(host, last_at, fetches, last_job_id) values(?,?,1,?) "
-        "on conflict(host) do update set last_at = excluded.last_at, "
+        "insert into site_contacts(host, last_at, next_at, fetches, last_job_id) values(?,?,?,1,?) "
+        "on conflict(host) do update set last_at = excluded.last_at, next_at = excluded.next_at, "
         "fetches = site_contacts.fetches + 1, last_job_id = excluded.last_job_id",
-        (host, at, job_id),
+        (host, at, _next_allowed(at, int(gap_s or 0)), job_id),
     )
 
 
@@ -75,10 +96,19 @@ def site_wait_s(db: DB, host: str, gap_s: int, *, ts: float | None = None) -> fl
     gap_s = int(gap_s or 0)
     if gap_s <= 0:
         return 0.0
-    last = site_last_contact(db, host)
-    if last is None:
+    host = site_host(host)
+    if not host:
         return 0.0
-    return max(0.0, last + gap_s - float(ts if ts is not None else now()))
+    row = db.conn.execute("select last_at, next_at from site_contacts where host = ?", (host,)).fetchone()
+    if row is None:
+        return 0.0
+    at = float(ts if ts is not None else now())
+    nxt = row["next_at"]
+    if nxt is None:
+        # A row written before `next_at` existed (a dev database that has not been migrated yet): the
+        # unbounced bound is still a bound, so fall back to it rather than letting old rows be due now.
+        return max(0.0, float(row["last_at"]) + gap_s - at)
+    return max(0.0, float(nxt) - at)
 
 
 def site_pace_report(db: DB, *, gap_s: int = 0) -> list[dict]:
@@ -95,6 +125,7 @@ def site_pace_report(db: DB, *, gap_s: int = 0) -> list[dict]:
             {
                 "host": r["host"],
                 "last_at": float(r["last_at"]),
+                "next_at": float(r["next_at"]) if r["next_at"] is not None else None,
                 "fetches": int(r["fetches"]),
                 "due_in_s": round(wait_s),
                 "due": wait_s <= 0,
