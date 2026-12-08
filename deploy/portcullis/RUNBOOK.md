@@ -36,6 +36,37 @@ that asked for a model the router does not serve.
 
 The SQLite DB (which is also the job queue) and the content-addressed blob store will be under `ARMARIUM_DB` and `ARMARIUM_STORE` on the `/models` filesystem (the doctor will FAIL if it’s on the root one). The app container will run as a non-root uid and `/models/armarium/store` gets created by root (fix its ownership before the first container start - Servitor/searxng precedent).
 
+### What the target host reported (surveyed 2026-12-07 with `deploy/survey.sh`)
+
+Facts, not assumptions, and each one changes a step below:
+
+- **CachyOS, kernel 7.3.x, 48 cpus, 251 GB (55 GB available)**, KVM/AMD, `/dev/net/tun` present, qemu +
+  libvirt + `dnsmasq` installed, `libvirtd` active **and enabled**. The server profile in `pins.json`
+  (8192 MB / 4 vCPU) is comfortable. Every image built so far records the laptop profile in its manifest.
+- **`/models` is its own ext4 volume, 1.8 TB with 512 GB free**; root is btrfs with 111 GB free. So the
+  paths in `.env.example` (`/models/armarium/...`) are right for this box, and `deploy/setup.sh` now says
+  out loud if the store or the adapter directory lands on the root volume instead.
+- **libvirt's `default` network is defined but `inactive`, autostart `no`, and `virbr0` does not exist.**
+  This is the single biggest thing standing between this host and a working guest: no `virbr0` means no
+  lease, and `systemd-resolved` listens on `127.0.0.53/54` only, which a VM cannot reach — the guest's
+  resolver is dnsmasq on `virbr0`, and it exists only while that network is up. Step 2 and `setup.sh`
+  define/start/autostart it.
+- **A guest named `servitor` is running while the only virtual network is inactive**, so Servitor's VM gets
+  its networking some other way. Re-run the survey: it now prints each running domain's interface type and
+  source. Armarium's `domain.xml` uses the `default` network; if the panel's convention is a real bridge,
+  the template should follow it rather than invent a second topology on the same host.
+- **`ufw` active, `DEFAULT_FORWARD_POLICY="DROP"`, exactly one `ALLOW FWD` rule, and no rules on `virbr0`
+  at all.** The one FORWARD rule is egress-side (traffic *leaving* a VM), where `route allow` is the right
+  tool. Armarium needs the other direction — traffic *delivered to the host* — which is plain `allow ... in
+  on virbr0` (step 3). Both of its rules are currently absent.
+- **Portcullis is here**: `/opt/panel` present, docker with an `edge` network, `/opt/servitor-repo` present,
+  `servitor-vm-boot.service` enabled (which is the pattern `armarium-vm-boot.service` copies). The guessed
+  path `/opt/panel/compose/traefik/dynamic` does **not** exist, so step 6's file paths are the panel's own
+  and must be taken from the survey's `traefik dirs` / `authelia config` lines before anything is merged.
+- **Ports 8790 and 8791 are free.** `/etc/hosts` has 18 entries and `systemd-resolved` consults it, so any
+  name in the host's `/etc/hosts` is answered for the guest too — convenient for the panel's own sites, and
+  exactly how a stale entry once sent a guest to the wrong box.
+
 ## Step 1: Build the guest image
 
 The guest image gets built by `deploy/guest/build.sh` (fork of Servitor’s build.sh: root, qemu-img, Arch bootstrap, loop mounts, runs in a private mount namespace):

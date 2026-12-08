@@ -36,7 +36,10 @@ fi
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd || true)"
 ENV_FILE=""
 for c in "$REPO/.env" "/opt/armarium-repo/.env" "$PWD/.env"; do
-  [ -n "$c" ] && [ -f "$c" ] && { ENV_FILE="$c"; break; }
+  # Only a file that actually carries Armarium settings. The first real run happened to sit in the panel's
+  # checkout, sourced the panel's .env, and printed it as the app's settings file — harmless only because
+  # that file had no ARMARIUM_ names in it, which is not a fact about .env files in general.
+  [ -n "$c" ] && [ -f "$c" ] && grep -q '^ARMARIUM_' "$c" 2>/dev/null && { ENV_FILE="$c"; break; }
 done
 if [ -n "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
 # The router is a setting, not a fact about the box: before the install there is nothing to read it from,
@@ -83,8 +86,15 @@ if command -v virsh >/dev/null 2>&1; then
   kv "default autostart" "$(virsh net-info default 2>/dev/null | awk -F': *' '/^Autostart/{print $2}')"
   kv "virbr0 address/net" "$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1)"
   kv "virbr0 up" "$(ip -br addr show virbr0 2>/dev/null | tr -s ' ')"
-  kv "dnsmasq on :53" "$(ss -lntu 2>/dev/null | awk '$5 ~ /:53$/{print $1, $5, $6; f=1} END{if(!f)print "nothing listening on 53"}')"
+  kv "dnsmasq binary" "$(has dnsmasq)  (libvirt's default network will not start without it)"
+  kv "who answers :53" "$(ss -lntu 2>/dev/null | awk '$5 ~ /:53$/{print $5}' | tr '\n' ' ')  (127.0.0.5x is systemd-resolved on loopback: reachable by the host only, so the guest cannot use it — the guest's resolver is dnsmasq on virbr0, which needs the default network up)"
   kv "domains" "$(virsh list --all 2>/dev/null | awk 'NR>2 && NF{printf "%s(%s) ", $2, $3}')"
+  # A running guest on a host whose only virtual network is inactive is the interesting case: it means an
+  # existing VM gets its networking some other way, and Armarium's domain template should learn which.
+  for d in $(virsh list --name 2>/dev/null); do
+    kv "iface of $d" "$(virsh domiflist "$d" 2>/dev/null | awk 'NR>3 && NF{printf "%s %s %s ", $1, $5, $6}')"
+    kv "  network of $d" "$(virsh dumpxml "$d" 2>/dev/null | awk '/<interface/,/<\/interface>/' | grep -oE 'type="[^"]*"|<source [^/]*/>' | tr '\n' ' ')"
+  done
 else
   kv "virsh" "not installed"
 fi
@@ -132,7 +142,12 @@ kv "docker networks" "$(docker network ls --format '{{.Name}}' 2>/dev/null | tr 
 for p in /opt/panel /opt/armarium-repo /opt/servitor-repo /opt/servitor/app; do
   kv "$p" "$([ -d "$p" ] && echo present || echo absent)"
 done
-kv "traefik dynamic files" "$(ls -1 /opt/panel/compose/traefik/dynamic 2>/dev/null | tr '\n' ' ')"
+kv "panel top level" "$(ls -1 /opt/panel 2>/dev/null | tr '\n' ' ')"
+# Where the panel keeps Traefik's dynamic config is a fact about this panel, not a guess from a runbook:
+# a merge aimed at a directory that does not exist is a merge that silently does nothing.
+kv "traefik dirs" "$(find /opt/panel -maxdepth 4 -type d \( -name 'dynamic' -o -name 'traefik' \) 2>/dev/null | tr '\n' ' ')"
+kv "routes already defined" "$(grep -rhoE '^\s{4}[a-z0-9_-]+:' /opt/panel/*traefik*/dynamic/*.yml /opt/panel/*/*traefik*/dynamic/*.yml 2>/dev/null | tr -d ' ' | sort -u | tr '\n' ' ')"
+kv "authelia config" "$(find /opt/panel -maxdepth 4 -name 'configuration.yml' -path '*authelia*' 2>/dev/null | head -1)"
 kv "armarium units" "$(systemctl list-unit-files 'armarium*' 2>/dev/null | awk 'NR>1 && NF{printf "%s(%s) ", $1, $2}')"
 kv "servitor units" "$(systemctl list-unit-files 'servitor*' 2>/dev/null | awk 'NR>1 && NF{printf "%s(%s) ", $1, $2}')"
 

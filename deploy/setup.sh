@@ -70,6 +70,13 @@ fi
 # table still says they are active, which is a doctor WARN and not a crash, so nobody notices.
 need_root "directory creation"
 run install -d -m 0750 "$(dirname "$ARMARIUM_DB")" "$(dirname "$ARMARIUM_STORE")" "$ARMARIUM_ADAPTER_DIR"
+for d in "$(dirname "$ARMARIUM_STORE")" "$ARMARIUM_ADAPTER_DIR"; do
+  # A store that is really a directory on the root filesystem, or an adapter directory on a tmpfs, both
+  # pass every test and both lose the deployment: the store is forever, and adapters must outlive a reboot.
+  [ "$(df --output=source "$d" 2>/dev/null | tail -1)" != "$(df --output=source / 2>/dev/null | tail -1)" ] \
+    && echo "  $d is on its own volume" \
+    || echo "  NOTE $d is on the root volume: the RUNBOOK puts state on the data volume named in .env" >&2
+done
 if [ "$(cd "$REPO" && pwd)" != "$APP_REPO" ] && [ "$DRY" = "0" ]; then
   echo "  note: this checkout is $(cd "$REPO" && pwd), the panel expects $APP_REPO — install with:"
   echo "        git clone <remote> $APP_REPO   (or move this checkout there) and re-run setup there"
@@ -100,6 +107,10 @@ if command -v virsh >/dev/null; then
   # install default: a reboot later, virbr0 has no address, the guest gets no lease, and the queue stalls
   # on a box that looks healthy. Idempotent, so this is also the repair.
   need_root "libvirt default network"
+  if ! command -v dnsmasq >/dev/null 2>&1; then
+    echo "  dnsmasq is missing: libvirt's default network cannot start without it, and the guest has no" >&2
+    echo "  resolver at all (systemd-resolved listens on loopback only, which a VM cannot reach)." >&2
+  fi
   if ! virsh net-info default 2>/dev/null | grep -qi 'Active:.*yes'; then
     run virsh net-define /etc/libvirt/qemu/networks/default.xml || true
     run virsh net-start default
