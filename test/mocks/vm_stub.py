@@ -377,6 +377,22 @@ class MockVM:
         url = payload.get("url") or ""
         if self.faults["fail_scrape"] == "crash":
             raise RuntimeError("simulated guest crash")
+        # The box refuses to guess which adapter owns a URL, and so does this mock: a scrape that names an
+        # adapter this machine was never given is answered 422, the same way the real guest answers it.
+        # The mock used to run whatever adapter the fixture happened to hold and journal a shrug, which is
+        # how "the novel row never got its adapter" survived a whole release offline: every test that
+        # dispatched a scrape was quietly graded by a box that improvised.
+        named = str(payload.get("adapter") or payload.get("adapter_id") or "") or None
+        if named and named not in self.adapters:
+            return self._send(
+                422,
+                {
+                    "error": f'no adapter matches {url!r} (name one with "adapter"; this box holds '
+                    f"{sorted(self.adapters) or 'nothing'})"
+                },
+            )
+        if named:
+            self.adapter = REGISTRY.get(named) or self.adapter
         origin = "{0.scheme}://{0.netloc}".format(urlparse(url or (self.site.base_url if self.site else "")))
         allow = tuple(self.allowlist) or (_hosts(origin),)
         self.allowlist = list(allow)

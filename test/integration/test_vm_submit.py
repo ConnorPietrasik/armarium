@@ -369,6 +369,85 @@ def test_every_dispatch_names_the_adapter_the_novel_was_recorded_with(db, store,
     assert sent["adapter"] == "shape_a", sent
 
 
+def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(
+    db, store, vm, vm_client, tmp_path
+):
+    """A rebuilt guest has no adapters at all, and a scrape must not spend the site's bound finding that out.
+
+    Adapters are not shipped in the image and the guest's only writable path is tmpfs, so the box comes back
+    from a rebuild or a reboot with no site knowledge whatsoever. The worker's own pass pushes them, but a
+    job can be claimed by anything that calls `tick()` — and a real rebuilt box answered the first scrape
+    with 422 *after* the app had written the site's contact, so the operator saw "site pace: 4m" covering a
+    request that never left the building. The dispatch path now asks the box what it holds, pushes once if
+    the answer is nothing, and re-reads the box rather than believing its own write.
+    """
+    import pathlib as _pathlib
+
+    from adapters import examples
+    from app.adapters_runtime import install
+    from app.worker import Worker
+
+    source = _pathlib.Path(examples.shape_a.__file__).with_suffix(".py").read_text()
+    install(db, store, site_id="shape_a", source=source, version="1.0.0", hosts=("127.0.0.1",))
+    url = "http://127.0.0.1:9/read/27965/"
+    novel_id = repo.create_novel(db, url, adapter_id="shape_a")
+    repo.allowlist_add(db, "127.0.0.1")
+    db.set_setting("site_request_gap_s", 3600)
+    job = jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
+    assert vm.adapters == {}, "the box is fresh: nothing loaded, exactly what a rebuild looks like"
+
+    worker = Worker(db, store, vm=vm_client, adapter_dir=str(tmp_path / "adapters"))
+    claimed = jobs.claim(db, "test", ("scrape",))
+    assert claimed is not None and int(claimed.id) == int(job)
+    out = worker.handle_scrape(claimed)
+
+    assert vm.adapters.get("shape_a"), f"the box was given the adapter it was missing: {out}"
+    assert vm.dispatches, "and the site was asked only once the box could answer"
+    row = db.conn.execute("select fetches from site_contacts where host = '127.0.0.1'").fetchone()
+    assert row and int(row["fetches"]) == 1, "one contact for one visit that actually happened"
+
+
+def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, store, tmp_path):
+    """A refusal from the box is not a request to the site, and the pace ledger must know the difference.
+
+    The ledger is written before the dispatch on purpose — a scrape that dies halfway still woke the site,
+    and a ledger that counts only successes retries a site at the rate of its failures. But 400/401/422 is
+    the box refusing to start: no adapter, bad payload, wrong token. Leaving that as "we asked" makes the
+    operator wait out our own bug, which is how a table meant to prove politeness becomes decorative.
+    """
+    from app.vm_client import VMError
+    from app.worker import Worker
+
+    class Refusing:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+        def healthz(self) -> dict:
+            return {"adapter_digests": {"shape_a": "0" * 64}}
+
+        def dispatch_scrape(self, **kwargs) -> dict:
+            raise VMError("this box refuses", status=self.status)
+
+    url = "http://127.0.0.1:9/read/27965/"
+    novel_id = repo.create_novel(db, url, adapter_id="shape_a")
+    db.set_setting("site_request_gap_s", 3600)
+    jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
+    worker = Worker(db, store, vm=Refusing(422), adapter_dir=str(tmp_path / "adapters"))
+
+    out = worker.handle_scrape(jobs.claim(db, "test", ("scrape",)))
+    assert out is not None and not out.get("ok")
+    assert repo.site_wait_s(db, url, 3600) <= 0, "the site was never asked, so the site does not wait"
+    assert any("was not asked" in (e["message"] or "") for e in db.recent_events(20, novel_id)), (
+        "and the ledger explains itself in the operations view rather than looking broken"
+    )
+
+    # The other refusal — the site's own 403 — stays in the ledger, because that request happened.
+    jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
+    blocked = Worker(db, store, vm=Refusing(409), adapter_dir=str(tmp_path / "adapters"))
+    blocked.handle_scrape(jobs.claim(db, "test", ("scrape",)))
+    assert repo.site_wait_s(db, url, 3600) > 0, "a site that answered by blocking us has been asked"
+
+
 def test_the_doctor_asks_whether_the_guest_can_reach_the_router(db, vm, vm_client):
     """`model_router` being green only ever proved the app could reach the router. The agents run
     in the guest, so the question that decides whether translation works at all is asked here."""

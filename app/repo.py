@@ -70,6 +70,24 @@ def site_last_contact(db: DB, host: str) -> float | None:
     return float(row["last_at"]) if row else None
 
 
+def release_site_wait(db: DB, url_or_host: str) -> bool:
+    """Give a host back the bound it never spent.
+
+    The ledger is written *before* the dispatch, deliberately: a scrape that dies halfway still woke the
+    site, and a ledger that counts only successes lets a broken integration retry a site at the rate of its
+    failures. But a refusal from the scraper box (400/401/422) is a different fact — no request ever left
+    it, because the adapter was not loaded or the payload was wrong. Making the operator wait out a bug on
+    our own machine teaches them the pace table is decorative, so the wait is given back. The fetch count
+    stays: the app did decide to ask, and the history of that decision is what the operations view shows.
+    """
+    host = site_host(url_or_host)
+    if not host:
+        return False
+    db.write("update site_contacts set next_at = ? where host = ? and next_at > ?", (now(), host, now()))
+    row = db.conn.execute("select next_at from site_contacts where host = ?", (host,)).fetchone()
+    return row is not None and float(row["next_at"]) <= now() + 1.0
+
+
 def note_site_contact(
     db: DB, host: str, *, job_id: int | None = None, gap_s: int = 0, ts: float | None = None
 ) -> None:

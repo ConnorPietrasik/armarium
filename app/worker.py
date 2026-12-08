@@ -533,6 +533,45 @@ class Worker:
             "wait_s": wait_s + 1.0,  # the clock is coarse; give it the second it rounded away
         }
 
+    def adapter_for(self, job: Job, novel) -> str | None:
+        """The adapter this job must run, one expression for the whole worker.
+
+        Either payload key, because the pipeline wrote `adapter_id` and the worker read `adapter` for a
+        whole release: the dispatch went out with no adapter named and the guest guessed by host, which is
+        the one thing the adapter rule says it must never have to do. The novel row is the last resort, and
+        the reason it exists at all.
+        """
+        site_id = job.payload.get("adapter") or job.payload.get("adapter_id")
+        if not site_id and novel is not None:
+            site_id = novel["adapter_id"]
+        return str(site_id) if site_id else None
+
+    def guest_is_ready_for(self, site_id: str | None) -> str | None:
+        """Why this scrape cannot run on the box yet, or None if it can.
+
+        Adapters are not shipped in the image and the guest's only writable path is tmpfs, so a rebuilt or
+        rebooted box has no site knowledge at all. `sync_adapters()` runs on the worker's own pass, but a job
+        can be claimed by anything that calls `tick()` — the run-once path, a driver, a test — and the box
+        answers a scrape it cannot perform with 422 *after* the app has spent the site's pace slot on it. So
+        the dispatch path checks the fact it is about to depend on, pushes once if the fact is missing, and
+        re-reads what the box says rather than believing its own write.
+        """
+        if self.vm is None or self.store is None or not site_id:
+            return None
+        try:
+            if site_id in dict(self.vm.healthz().get("adapter_digests") or {}):
+                return None
+            self.sync_adapters()
+            have = dict(self.vm.healthz().get("adapter_digests") or {})
+        except VMError as e:
+            return f"the scraper VM did not answer: {e.reason[:160]}"
+        if site_id in have:
+            return None
+        return (
+            f"{site_id} is not loaded in the scraper VM and pushing it did not take "
+            f"(the box holds {sorted(have) or 'nothing'})"
+        )
+
     def scrape_url(self, job: Job) -> str:
         """The URL this scrape job will ask for — the same expression `dispatch()` sends."""
         novel = repo.get_novel(self.db, int(job.novel_id)) if job.novel_id else None
@@ -560,14 +599,7 @@ class Worker:
                 # guest refuses to guess which adapter owns a URL, so a scrape that omitted
                 # it would work only while exactly one adapter matches the host — and two
                 # adapters for one site (www and the mobile mirror) is the normal case.
-                # Either key, because the pipeline wrote one and the worker read the other for a whole
-                # release: the adapter went out unnamed and the guest guessed by host, which is the one
-                # thing rule 16 says it must never have to do. Both spellings work; `adapter` is the name.
-                adapter=(
-                    job.payload.get("adapter")
-                    or job.payload.get("adapter_id")
-                    or (novel["adapter_id"] if novel else None)
-                ),
+                adapter=self.adapter_for(job, novel),
                 mode=mode,
                 chapters=chapters,
                 # Pages per visit; 0 in the setting means "fetch everything the site lists".
@@ -582,6 +614,16 @@ class Worker:
             )
         except VMError as e:
             self.db.event("scrape", f"{note or mode} dispatch failed: {e.reason}", job.novel_id)
+            # 400/401/422 is the box refusing the job before it left: no adapter, bad payload, wrong token.
+            # The site was never asked, so the site does not pay for it. 403/409 is the site's own answer and
+            # stays in the ledger, because that request happened.
+            if e.status in (400, 401, 422) and repo.release_site_wait(self.db, str(url)):
+                self.db.event(
+                    "scrape",
+                    f"{repo.site_host(str(url))} was not asked: the box refused before it left, "
+                    "so its place in the pace queue is given back",
+                    job.novel_id,
+                )
             if e.status == 409:
                 repo.set_novel_state(self.db, int(job.novel_id), "blocked", error=e.reason[:400])
             return {"ok": False, "reason": f"dispatch: {e.reason}", "park": e.status in (401, 409)}
@@ -641,6 +683,11 @@ class Worker:
             return {"ok": False, "requeue": True, "reason": "no scraper VM configured"}
         if job.novel_id is None:
             return {"ok": False, "reason": "scrape job has no novel"}
+        # Asked before the pace gate, so a box that cannot run this site has not cost the site anything.
+        not_ready = self.guest_is_ready_for(self.adapter_for(job, repo.get_novel(self.db, int(job.novel_id))))
+        if not_ready:
+            self.db.event("adapter", f"scrape waits: {not_ready}", job.novel_id)
+            return {"ok": False, "requeue": True, "reason": not_ready}
         paced = self.pace(job, self.scrape_url(job))
         if paced:
             # Checked before the novel is called `scraping`: a novel sitting in that state while the
