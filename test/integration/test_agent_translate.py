@@ -463,14 +463,19 @@ REFUSALS = [
         },
         "prompt marker",
     ),
-    (_draft(**{"Qingyun Sect": "Blue Cloud Sect"}), "Qingyun Sect"),
-    (_draft(**{"Qingyun Sect": "Blue Cloud Sect"}), "Qingyun Sect"),
-    # A decided name *replaced* by its Chinese is still a refusal, and this row is the line between the two
-    # kinds of Chinese in a draft: characters left where a name should be means the model ignored the
-    # table, which is a wrong translation; characters left *beside* a name that is spelled right is a
-    # translation with one edit to make. The second is the fixer's, and it is `
-    # test_a_name_left_in_chinese_goes_to_the_fixer_and_not_into_the_bin`.
-    (_draft(**{"Ming Ye": "\u660e\u91ce"}), "decided spelling"),
+    # Two rows that used to be in this table are not refusals any more, and the line between them and
+    # what is left here is the line between "this is not a translation" and "this is a translation with a
+    # defect":
+    #
+    # * `_draft(**{"Qingyun Sect": "Blue Cloud Sect"})` — a decided name written another way;
+    # * `_draft(**{"Ming Ye": "\u660e\u91ce"})` — a decided name left in Chinese.
+    #
+    # Both are string substitutions a fixer makes in one pass, and refusing them paid a full re-translation
+    # to be told one word was wrong, then marked the chapter `failed` with a readable draft in the store.
+    # They are now blocking findings on a kept candidate: see
+    # `test_a_decided_name_written_another_way_is_the_fixers_edit_too` and
+    # `test_a_name_left_in_chinese_goes_to_the_fixer_and_not_into_the_bin`. What is left in this table is
+    # what no edit can rescue — no draft, the wrong number of paragraphs, an empty file, a prompt marker.
 ]
 
 # A stray word beside a name that is spelled right: paragraph count intact, both decided names present,
@@ -1067,6 +1072,29 @@ def test_a_name_left_in_chinese_goes_to_the_fixer_and_not_into_the_bin(agents):
     assert any(e["type"] == "checker" for e in agents["db"].recent_events(20, agents["novel_id"])), (
         "the chapter's log has to show why it is going round again"
     )
+
+
+def test_a_decided_name_written_another_way_is_the_fixers_edit_too(agents):
+    """A draft that says "Blue Cloud Sect" where the table says "Qingyun Sect" is kept and corrected.
+
+    This is the check the library exists for, and it still fires — but it fires as a blocking finding on a
+    stored candidate, because the repair is one string substitution. Refusing here pays for the whole
+    chapter again to be told a word is wrong, and the chapter ends `failed` with a perfectly readable
+    translation in the store that nobody will look at.
+    """
+    _agents(agents, "translator", "reviewer", "fixer")
+    agents["vm"].pi_script.update(_script(_draft(**{"Qingyun Sect": "Blue Cloud Sect"}), role="translator"))
+    _good(agents, "reviewer", "fixer")
+
+    out = _run(agents)
+
+    assert [j["role"] for j in out.jobs] == ["translator"], out.why()
+    chapter = _chapter(agents["db"], agents["chapter_id"])
+    findings = repo.findings_for(agents["db"], int(chapter["current_translation"]), unresolved_only=True)
+    assert [f["kind"] for f in findings] == ["spelling"], [dict(f) for f in findings]
+    assert findings[0]["severity"] == "blocking"
+    assert "Qingyun Sect" in findings[0]["detail"], "the finding says which spelling the table decided"
+    assert [j["type"] for j in jobs.queue(agents["db"], 10) if j["state"] in ("ready", "claimed")] == ["fix"]
 
 
 def test_a_clean_review_does_not_carry_a_chapter_over_a_name_left_in_chinese(agents):

@@ -719,7 +719,7 @@ def read_back(job: Job, produced: dict[str, str], *, source: str | None = None) 
             # failure the whole library exists to prevent, and it needs no reviewer to notice: the
             # target is in the index and the string is either in the draft or it is not.
             target = job.targets.get(name, "")
-            if target and target not in body:
+            if target and target.casefold() not in body.casefold():
                 out.reject("spelling", f"{name}: decided spelling {target!r} does not appear in the draft")
         out.files["draft.md"] = body
     if "findings.md" in out.files:
@@ -777,7 +777,13 @@ def split_directives(text: str) -> tuple[str, list[dict]]:
 #: whole answer and marked the chapter failed. Paragraph counts and length ratios say the answer is not
 #: there; a leftover name says the answer is there and needs a touch. The first is a reason to ask again,
 #: the second is a reason to call the fixer.
-EDITABLE_KINDS = frozenset({"untranslated"})
+#: `spelling` belongs here for the same reason, learned in the same hour: a chapter was refused because
+#: the table says 金元宝 is "Gold Ingot" and the prose said "gold ingot" — a decided spelling the model
+#: honoured in every letter but one. A name the translator invented via `> new:` gets a capitalised target
+#: and then a common noun cannot keep that capital in the middle of a sentence. What the check is for is
+#: *a different name*, so that is what it compares, and a draft that used another name entirely is a
+#: substitution a fixer makes in one edit rather than 26 000 tokens of re-translation.
+EDITABLE_KINDS = frozenset({"untranslated", "spelling"})
 
 
 def compare(source: str, draft: str) -> list[dict]:

@@ -252,7 +252,22 @@ def test_a_leaked_fence_is_stripped_and_a_stray_marker_is_refused(tmp_path):
     assert "marker" in [p["kind"] for p in stray.problems]
 
 
-def test_a_locked_name_spelled_a_second_way_is_refused(tmp_path):
+def test_a_case_only_difference_is_not_a_second_spelling(tmp_path):
+    """What the spelling check is for is a *different name*, not a different capital.
+
+    A real chapter was refused over 金元宝: the translator had proposed "Gold Ingot" in an earlier chapter,
+    the ledger filed it as a decided spelling, and the next chapter wrote "gold ingot" — because that is
+    what a common noun does mid-sentence. Refusing 26 000 tokens of correct translation to teach the model
+    a capital letter is not enforcement, it is an outage, and the checker's own purpose ("Qingyun Sect" vs
+    "Blue Cloud Sect") is untouched by comparing casefolded.
+    """
+    result = read_back(
+        _job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "qingyun sect"})}, source=SOURCE
+    )
+    assert "spelling" not in [p["kind"] for p in result.problems], result.problems
+
+
+def test_a_locked_name_spelled_a_second_way_is_a_finding_the_fixer_clears(tmp_path):
     """The failure the library exists to prevent, caught by a string comparison."""
     result = read_back(
         _job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "Qing Yun Sect"})}, source=SOURCE
