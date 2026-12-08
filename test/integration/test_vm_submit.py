@@ -423,7 +423,17 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
             self.status = status
 
         def healthz(self) -> dict:
-            return {"adapter_digests": {"shape_a": "0" * 64}}
+            from app.scrape_contract import allowlist_sha256
+
+            return {
+                "adapter_digests": {"shape_a": "0" * 64},
+                "allowlist_sha256": allowlist_sha256(["127.0.0.1"]),
+            }
+
+        def push_allowlist(self, rows, note: str = "") -> dict:
+            from app.scrape_contract import allowlist_sha256
+
+            return {"sha256": allowlist_sha256(list(rows))}
 
         def dispatch_scrape(self, **kwargs) -> dict:
             raise VMError("this box refuses", status=self.status)

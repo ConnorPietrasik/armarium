@@ -546,31 +546,46 @@ class Worker:
             site_id = novel["adapter_id"]
         return str(site_id) if site_id else None
 
-    def guest_is_ready_for(self, site_id: str | None) -> str | None:
+    def guest_is_ready_for(self, site_id: str | None, url: str = "") -> str | None:
         """Why this scrape cannot run on the box yet, or None if it can.
 
         Adapters are not shipped in the image and the guest's only writable path is tmpfs, so a rebuilt or
-        rebooted box has no site knowledge at all. `sync_adapters()` runs on the worker's own pass, but a job
-        can be claimed by anything that calls `tick()` — the run-once path, a driver, a test — and the box
-        answers a scrape it cannot perform with 422 *after* the app has spent the site's pace slot on it. So
-        the dispatch path checks the fact it is about to depend on, pushes once if the fact is missing, and
-        re-reads what the box says rather than believing its own write.
+        rebooted box comes back with no site knowledge at all: no allowlist, no adapters. The worker's own
+        pass pushes both, but a job can be claimed by anything that calls `tick()` — the run-once path, a
+        driver, a test — and a real rebuilt box answered the first scrape with 422 *"no adapter matches"*,
+        and the second with a 403 from its own proxy, **after** the app had written the site's contact. The
+        operator saw a pace table full of waits for requests that never left the building.
+
+        So the dispatch path checks the two facts it is about to depend on, pushes the ones the app owns,
+        and believes the box's own reply rather than a re-read of health (the first version of this checked
+        health again immediately after a successful push, and the first scrape after every rebuild was wasted
+        on a race the push had already won). One thing it will not do is invent an egress rule: a host that
+        is not in the database's allowlist is the operator's decision, and the reason says so.
         """
-        if self.vm is None or self.store is None or not site_id:
+        if self.vm is None:
             return None
+        host = repo.site_host(url)
+        enabled = [str(r["domain"]) for r in repo.allowlist_rows(self.db)]
+        # An empty list is "no egress policy has been written yet", which is a fresh install and not this
+        # job's problem — the box will refuse and say so, and the API already tells the operator to add the
+        # domain when it drafts an adapter for an unknown host. A *populated* list that does not contain the
+        # host is different: the operator decided, the answer was no, and that is worth saying before the
+        # site is asked and the proxy answers 403 three layers from the cause.
+        if enabled and host and host not in enabled:
+            return f"{host} is not on the site allowlist: add it in Operations before anything scrapes it"
         try:
-            if site_id in dict(self.vm.healthz().get("adapter_digests") or {}):
-                return None
-            self.sync_adapters()
-            have = dict(self.vm.healthz().get("adapter_digests") or {})
+            health = self.vm.healthz()
         except VMError as e:
             return f"the scraper VM did not answer: {e.reason[:160]}"
-        if site_id in have:
-            return None
-        return (
-            f"{site_id} is not loaded in the scraper VM and pushing it did not take "
-            f"(the box holds {sorted(have) or 'nothing'})"
-        )
+        loaded = dict(health.get("adapter_digests") or {})
+        if site_id and self.store is not None and site_id not in loaded:
+            pushed = (self.sync_adapters() or {}).get("pushed") or []
+            if site_id not in pushed:
+                return f"{site_id} is not loaded in the scraper VM and pushing it did not take"
+        want = scrape_contract.allowlist_sha256(enabled)
+        if str(health.get("allowlist_sha256") or "") != want and self.sync_allowlist() is None:
+            return "the scraper VM does not have this site allowlist and pushing it did not take"
+        return None
 
     def scrape_url(self, job: Job) -> str:
         """The URL this scrape job will ask for — the same expression `dispatch()` sends."""
@@ -684,7 +699,9 @@ class Worker:
         if job.novel_id is None:
             return {"ok": False, "reason": "scrape job has no novel"}
         # Asked before the pace gate, so a box that cannot run this site has not cost the site anything.
-        not_ready = self.guest_is_ready_for(self.adapter_for(job, repo.get_novel(self.db, int(job.novel_id))))
+        not_ready = self.guest_is_ready_for(
+            self.adapter_for(job, repo.get_novel(self.db, int(job.novel_id))), self.scrape_url(job)
+        )
         if not_ready:
             self.db.event("adapter", f"scrape waits: {not_ready}", job.novel_id)
             return {"ok": False, "requeue": True, "reason": not_ready}
