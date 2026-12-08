@@ -65,7 +65,7 @@ sudo ufw route allow from 192.168.122.91/32 comment 'armarium VM egress'
 sudo ufw status numbered | grep 'armarium VM egress'
 ```
 
-`ufw route allow` is not the whole of it on Arch: `DEFAULT_FORWARD_POLICY="DROP"` and UFW
+`ufw route allow` is not the whole of it on Arch: `DEFAULT_FORWARD_POLICY` differs between hosts (the dev box reads `"ACCEPT"`, an earlier server read `"DROP"`) and UFW
 applies that as the **policy** of its own FORWARD chain, at the same hook priority as libvirt's
 accept-and-masquerade chains. Two chains at one priority, one of them `policy drop`, and nft
 orders them by load order — so `ufw status` showed the route rule and the guest still could not
