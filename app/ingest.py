@@ -240,7 +240,13 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
     db.write("update novels set last_poll = ? where id = ?", (repo.now(), novel_id))
     db.event(
         "scrape",
-        f"submit {payload.mode}: +{created} new, {updated} unchanged, {parked} parked",
+        # What the visit *did*, not what the row count looked like. "3 unchanged" was the number of rows
+        # that already existed, and a first crawl of a site whose chapter list the probe already discovered
+        # is three rows that already existed and now hold text — the sentence read as a wasted visit, which
+        # is the same misreading that made the follow-up queue think a 291-chapter book had stalled at six.
+        f"submit {payload.mode}: +{created} new row(s), {max(0, stored - created)} chapter(s) got their text, "
+        f"{max(0, len(payload.chapters) - stored)} already had this text"
+        + (f", {parked} parked" if parked else ""),
         novel_id=novel_id,
     )
 
