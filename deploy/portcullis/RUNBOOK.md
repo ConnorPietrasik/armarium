@@ -51,18 +51,31 @@ Facts, not assumptions, and each one changes a step below:
   lease, and `systemd-resolved` listens on `127.0.0.53/54` only, which a VM cannot reach — the guest's
   resolver is dnsmasq on `virbr0`, and it exists only while that network is up. Step 2 and `setup.sh`
   define/start/autostart it.
-- **A guest named `servitor` is running while the only virtual network is inactive**, so Servitor's VM gets
-  its networking some other way. Re-run the survey: it now prints each running domain's interface type and
-  source. Armarium's `domain.xml` uses the `default` network; if the panel's convention is a real bridge,
-  the template should follow it rather than invent a second topology on the same host.
+- **Servitor's guest is attached to a docker bridge** (`type='bridge'`, `source='br-aea1686ae771'; its
+  egress rule is `ALLOW FWD … from 172.18.0.15`), which is how a running VM and an inactive libvirt network
+  coexist here. **Armarium deliberately does not follow it onto a docker network.** The scraper VM reads
+  hostile HTML from third-party sites on behalf of a model, and a docker bridge is a shared segment with
+  Traefik, Authelia and whatever else the panel schedules — including the network whose entire security
+  argument is a header only the proxy can add. On `virbr0` the guest has one way out (the proxy, then the
+  single nft exception for the router) and one way in (the app's submit port), which is the topology
+  `app.doctor` certifies. The cost is stated plainly: nothing on this host uses `default` today, so it has
+  to be started and autostarted, and `deploy/setup.sh` does exactly that.
 - **`ufw` active, `DEFAULT_FORWARD_POLICY="DROP"`, exactly one `ALLOW FWD` rule, and no rules on `virbr0`
   at all.** The one FORWARD rule is egress-side (traffic *leaving* a VM), where `route allow` is the right
   tool. Armarium needs the other direction — traffic *delivered to the host* — which is plain `allow ... in
   on virbr0` (step 3). Both of its rules are currently absent.
 - **Portcullis is here**: `/opt/panel` present, docker with an `edge` network, `/opt/servitor-repo` present,
   `servitor-vm-boot.service` enabled (which is the pattern `armarium-vm-boot.service` copies). The guessed
-  path `/opt/panel/compose/traefik/dynamic` does **not** exist, so step 6's file paths are the panel's own
-  and must be taken from the survey's `traefik dirs` / `authelia config` lines before anything is merged.
+  paths are `/opt/panel/traefik/dynamic/` and `/opt/panel/authelia/configuration.yml`. The `compose/` prefix
+  this runbook used to carry does not exist on the host, so a merge done from the old wording would have
+  edited nothing at all; step 6 now names the real directories. The panel's update snapshots `/opt/panel/.update-snapshot-*` and rolls back on a red doctor, so the
+  doctor section is what protects a merge rather than a courtesy.- **Traefik runs in docker** (static config: file provider at `/etc/traefik/dynamic` — the mounted view of
+  `/opt/panel/traefik/dynamic` — `aliasHeadersStrategy: delete`, ACME dns-challenge for the wildcard cert).
+  So the app's `__ARMARIUM_HOST__` is a docker host-gateway address, and `ARMARIUM_BIND` has to name an
+  address on that network or the route 502s with nothing in the app's log because the connection never
+  arrives; the survey prints every network's gateway for that substitution. `aliasHeadersStrategy: delete`
+  is also why a browser cannot forge the edge header under an alias spelling — a guarantee the app assumes,
+  which lives in the panel's static config and not in this repo.
 - **Ports 8790 and 8791 are free.** `/etc/hosts` has 18 entries and `systemd-resolved` consults it, so any
   name in the host's `/etc/hosts` is answered for the guest too — convenient for the panel's own sites, and
   exactly how a stale entry once sent a guest to the wrong box.
@@ -262,7 +275,7 @@ Checklist (do VM definition and start before the rest - portcullis doctor reads 
 
 - [x] Define scraper VM and start it
 - [x] Add service to compose/docker-compose.yml
-- [ ] compose/traefik/dynamic/armarium.yml — the file is written (`deploy/portcullis/traefik-dynamic/armarium.yml`); substitute `__ARMARIUM_HOST__` / `__ARMARIUM_PORT__` and merge into the panel:
+- [ ] `/opt/panel/traefik/dynamic/armarium.yml` — the file is written (`deploy/portcullis/traefik-dynamic/armarium.yml`); substitute `__ARMARIUM_HOST__` / `__ARMARIUM_PORT__` and merge into the panel:
 
 ```yaml
 http:
@@ -287,7 +300,7 @@ http:
         # (Don’t add any unknown loadBalancer key: they get silently ignored in Traefik v3.)
 ```
 No Traefik route for the scraper VM as it only communicates with the app container
-- [ ] compose/traefik/dynamic/middlewares.yml — the middleware block is written (`deploy/portcullis/traefik-dynamic/armarium-edge-middleware.yml`), and its placeholder is guarded by the two checks in `deploy/portcullis/fragments.md` §2 (armarium-edge middleware), injects `X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__` (and into .env.example)
+- [ ] `/opt/panel/traefik/dynamic/middlewares.yml` — the middleware block is written (`deploy/portcullis/traefik-dynamic/armarium-edge-middleware.yml`), and its placeholder is guarded by the two checks in `deploy/portcullis/fragments.md` §2 (armarium-edge middleware), injects `X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__` (and into .env.example)
 - [ ] setup/01-secrets.sh — see `deploy/portcullis/fragments.md` §1 for the slice to add. generate the new secret. setup/common.sh: sed for `__ARMARIUM_EDGE_KEY__` (and the grep for leftovers)
 - [ ] setup/common.sh: `check_armarium_edge_key()` — function body in `deploy/portcullis/fragments.md` §3, written against Servitor's contract
 - [ ] Authelia rules (two, above the *.pietrasik.top wildcard rule):
