@@ -340,4 +340,6 @@ TODO
 
 ## Step 12: What’s not implemented yet
 
-`deploy/sync.sh`, `deploy/update.sh` (and the Armarium part of portcullis doctor)
+Written and dry-run proven on a dev box: `deploy/sync.sh` (asks the guest what it holds and pushes only a difference, through the worker's own two methods), `deploy/doctor.sh` (`app.doctor` plus the live `/healthz` probe the app cannot make of itself), `deploy/update.sh` (refuses while an agent run is in flight; never touches the store, the database, the adapter directory or the guest image), and `deploy/guest/armarium-vm-boot.service`.
+
+Still genuinely unimplemented, and not scriptable from a laptop: the Portcullis merges (the `armarium-edge` middleware that injects the edge credential, the Authelia rule, `check_armarium_edge_key()`, the `panel-do` actions, the doctor section in the panel's own doctor), the server-profile guest image (8 GB / 4 vCPU — every image built so far records the laptop profile in its manifest), and the enable step for the boot unit. Until the edge middleware and the Authelia rule exist, nothing may be routed: with `ARMARIUM_EDGE_KEY` unset the app binds loopback by design, and that is the state to deploy into first.

@@ -62,22 +62,15 @@ guest:
 
 ## one-way config sync to the VM (host side, server only)
 sync:
-	@echo "not implemented yet — run the steps in deploy/portcullis/RUNBOOK.md step 5 by hand," >&2
-	@echo "then promote them into deploy/sync.sh once they have been done on the real host." >&2
-	@exit 2
+	$(ENV_LOAD); ./deploy/sync.sh $(if $(DRY),--dry-run,)
+	@echo "nothing new is pushed unless the guest disagrees; 'make sync DRY=1' reports the difference only"
 
 update:
-	@echo "no update script on purpose yet — the first install is documented, not scripted."
-	@echo "see deploy/portcullis/RUNBOOK.md step 7 (what 'update' is allowed to touch)."
-	@exit 2
+	$(ENV_LOAD); ./deploy/update.sh $(if $(REF),--ref $(REF),)$(if $(UNIT),--unit $(UNIT),)$(if $(DRY),--dry-run,)
 
 doctor:
-	@echo "run it on the server, where the host checks are readable:"
-	@echo "  $(PY) -m app.doctor          # host + guest: /opt/panel/.env, Traefik routes, VM firewall, allowlist"
-	@echo "  make doctor-local            # the dev-box subset, everything else SKIPs"
-	@echo "  $(PY) -m app.doctor --json   # for scripts"
-	@echo "see deploy/portcullis/RUNBOOK.md step 8."
-	@exit 2
+	@echo "the doctor is the deploy gate: green before a restart, and after every sync (step 8)"
+	$(ENV_LOAD); ./deploy/doctor.sh $(DOCTOR_ARGS)
 
 ## first install is documented, not scripted — the operator decisions (VM IP,
 ## image build, console watch on first boot, the portcullis merges) are load-bearing
