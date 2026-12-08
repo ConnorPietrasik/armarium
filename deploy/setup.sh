@@ -14,13 +14,34 @@
 #   sudo deploy/setup.sh               do it
 #   sudo deploy/setup.sh --no-image    skip the guest image build (it is long and needs root + network)
 set -euo pipefail
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REPO_DEPLOY="$REPO/deploy"
+# Unlike the survey, setup cannot be a lone file: it builds the guest image, creates the venv, installs the
+# unit and defines the domain, and all of that reads files out of the checkout. So the directory above this
+# script is found by looking for the repo's own shape rather than by trusting `dirname`/`..`, which succeeds
+# on any path and once made this script go looking for `//.env`.
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${ARMARIUM_REPO:-}"
+[ -n "$REPO" ] || for c in "$SELF/.." /opt/armarium-repo "$PWD"; do
+  [ -f "$c/Makefile" ] && [ -f "$c/pyproject.toml" ] && [ -d "$c/deploy/guest" ] && { REPO="$(cd "$c" && pwd)"; break; }
+done
 APP_REPO="/opt/armarium-repo"
-DRY=0; IMAGE=1
-for a in "$@"; do case "$a" in
-  --dry-run) DRY=1;; --no-image) IMAGE=0;;
-  *) echo "unknown argument: $a (try --dry-run, --no-image)" >&2; exit 2;; esac; done
+DRY=0; IMAGE=1; ENV_ARG=""
+while [ $# -gt 0 ]; do case "$1" in
+  --dry-run) DRY=1; shift;;
+  --no-image) IMAGE=0; shift;;
+  --repo) REPO="${2:?}"; shift 2;;   # not resolved with cd: a bad path must reach the check below
+  --env) ENV_ARG="${2:?}"; shift 2;;
+  *) echo "unknown argument: $1 (try --dry-run, --no-image, --repo PATH, --env PATH)" >&2; exit 2;;
+esac; done
+if [ ! -f "$REPO/Makefile" ]; then
+  echo "setup needs the checkout: it builds the guest image, the venv and the systemd unit from files in it." >&2
+  echo "This script was run from $SELF; no checkout found above it, at $APP_REPO, or in $PWD" >&2
+  echo "(a checkout is recognised by Makefile + pyproject.toml + deploy/guest)." >&2
+  echo "  git clone <your remote> $APP_REPO && cd $APP_REPO && sudo ./deploy/setup.sh --dry-run" >&2
+  echo "Or point it at one: $0 --repo /path/to/Armarium --dry-run" >&2
+  echo "(the survey is the file that works alone — that is the one to send over first)" >&2
+  exit 2
+fi
+REPO_DEPLOY="$REPO/deploy"
 
 run() { if [ "$DRY" = "1" ]; then echo "  would: $*"; else echo "  doing: $*"; "$@"; fi; }
 need_root() {
@@ -31,13 +52,28 @@ need_root() {
 }
 
 echo "== Armarium setup"
-[ -f "$REPO/.env" ] || { echo "no $REPO/.env: copy .env.example first, then re-run (setup does not invent your topology)" >&2; exit 2; }
-set -a; . "$REPO/.env"; set +a
+ENV_FILE="$ENV_ARG"
+[ -n "$ENV_FILE" ] || ENV_FILE="$REPO/.env"
+if [ ! -f "$ENV_FILE" ] && [ "$DRY" = "1" ] && [ -f "$REPO/.env.example" ]; then
+  # A dry run on a fresh clone has no .env yet, and refusing to show the plan is a waste of the one
+  # invocation that costs nothing. So the example file is read — labelled, because those paths are the
+  # repo's defaults and not this operator's decisions, and the first real run must come from a real .env.
+  ENV_FILE="$REPO/.env.example"
+  echo "  NOTE: no .env yet, so the paths below come from .env.example. Not your topology — your defaults." >&2
+fi
+[ -f "$ENV_FILE" ] || { echo "no $REPO/.env: copy .env.example and set the paths (setup does not invent your topology)" >&2; exit 2; }
+echo "  settings from $ENV_FILE"
+set -a; . "$ENV_FILE"; set +a
 missing=0
 for name in ARMARIUM_DB ARMARIUM_STORE ARMARIUM_ADAPTER_DIR ARMARIUM_VM_IP ARMARIUM_SUBMIT_PORT; do
   [ -n "${!name:-}" ] || { echo "  $name is unset in .env"; missing=1; }
 done
-[ "$missing" = "0" ] || { echo ".env is incomplete: setup will not guess a path or an address" >&2; exit 2; }
+if [ "$missing" != "0" ]; then
+  echo ".env is incomplete: setup will not guess a path or an address." >&2
+  echo "  add the names above with this box's values — .env.example has the shape, and" >&2
+  echo "  ARMARIUM_ADAPTER_DIR is the one a checkout from before it existed is always missing." >&2
+  exit 2
+fi
 
 # --- packages -------------------------------------------------------------------------
 # Host and server are both Arch-family (the server runs CachyOS), so there is one package manager here,
@@ -86,7 +122,9 @@ fi
 # An existing key is never regenerated: rotating the edge key invalidates every injected header and every
 # session at once, which arrives as "the app is broken" rather than as a rotation.
 if [ "$DRY" = "0" ]; then HAVE_ENV=$(sed -n 's/^ARMARIUM_EDGE_KEY=\(.*\)$/\1/p' "$REPO/.env" | head -1); else HAVE_ENV=""; fi
-if [ -z "$HAVE_ENV" ]; then
+if [ "$ENV_FILE" = "$REPO/.env.example" ]; then
+  echo "  would: create $REPO/.env from .env.example, then generate the secrets into it"
+elif [ -z "$HAVE_ENV" ]; then
   KEY="$(od -An -N48 -tx1 /dev/urandom | tr -d ' \n')"
   if [ "$DRY" = "1" ]; then echo "  would: write ARMARIUM_EDGE_KEY (generated) into .env";
   else printf 'ARMARIUM_EDGE_KEY=%s\n' "$KEY" >> "$REPO/.env"; chmod 600 "$REPO/.env";
