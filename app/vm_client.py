@@ -184,10 +184,14 @@ class VMClient:
         submit_to: str | None = None,
         session_id: str | None = None,
         budget_s: int | None = None,
+        politeness: str | None = None,
     ) -> dict:
         payload: dict[str, Any] = {
             "novel_id": novel_id,
             "url": url,
+            # Named, not inherited: the box must scrape at this novel's tier rather than at whatever pace
+            # its pacer last happened to learn.
+            "politeness": politeness,
             "adapter": adapter,
             "mode": mode,
             "session_id": session_id,

@@ -478,8 +478,7 @@ class Worker:
             # the operator decides whether the daily check is working at all.
             return paced
         self.db.write("update novels set last_poll = ? where id = ?", (repo.now(), job.novel_id))
-        repo.note_site_contact(self.db, str(novel["url"]), job_id=job.id,
-            gap_s=self.pace_gap())
+        repo.note_site_contact(self.db, str(novel["url"]), job_id=job.id, gap_s=self.pace_gap())
         try:
             probe = self.vm.probe(novel["url"])
         except VMError as e:
@@ -567,6 +566,10 @@ class Worker:
                 # Pages per visit; 0 in the setting means "fetch everything the site lists".
                 limit=int(self.db.setting("scrape_batch") or 0) or None,
                 budget_s=int(self.db.setting("scrape_visit_budget_s") or 0) or None,
+                # The novel's own politeness tier, named on the wire. Without it the box scrapes at
+                # whatever pace its pacer last learned (tmpfs state outlives databases), so the tier in
+                # the UI and the interval in the request are unrelated numbers.
+                politeness=(novel["politeness_tier"] if novel else None),
                 submit_to=self.submit_url,
                 session_id=job.payload.get("session_id"),
             )

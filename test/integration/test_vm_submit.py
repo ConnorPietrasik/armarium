@@ -165,7 +165,7 @@ def test_a_partial_visit_queues_the_rest_of_the_book(db, store, vm, vm_client, s
     assert not [j for j in jobs.queue(db, 300) if j["type"] == "scrape"], (
         "no progress means no next visit: a person decides whether the site is holding back"
     )
-    assert any("this visit added none" in e["message"] for e in db.recent_events(20, novel_id))
+    assert any("stored no text" in e["message"] for e in db.recent_events(20, novel_id))
 
 
 def test_the_worker_tells_the_guest_how_long_a_visit_may_take(db, store, vm, vm_client, submit_server, site):

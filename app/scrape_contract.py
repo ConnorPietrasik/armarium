@@ -147,6 +147,12 @@ def run_scrape(
     url = str(payload.get("url") or "")
     cap = int(payload.get("limit") or limit or DEFAULT_LIMIT)
     budget = float(payload.get("budget_s") or budget_s or 0) or None
+    # The tier is named by the job (the novel's own `politeness_tier`, put on the dispatch by the worker)
+    # and is a floor on whatever pace the box already had for this host — see `Pacer.floor`.
+    asked_tier = str(payload.get("politeness") or "") or getattr(politeness, "tier", "") or None
+    if asked_tier is not None and asked_tier not in TIERS:
+        raise ValueError(f"no politeness tier {asked_tier!r}; the tiers are {'/'.join(sorted(TIERS))}")
+    walked: set[str] = set()
     started = time.monotonic()
     pr = adapter.probe(fetch, url)
     body: dict[str, Any] = {
@@ -164,7 +170,7 @@ def run_scrape(
         },
         "chapters": [],
     }
-    pace = pacer or Pacer(politeness or adapter.politeness)
+    pace = pacer or Pacer(politeness or TIERS[asked_tier or "safe"])
 
     def polite(host: str) -> None:
         """Wait the tier's interval, then count the request. See `polite_request` for the promise
@@ -177,6 +183,8 @@ def run_scrape(
         domain the pacer has given up on stops us cold: that is the app's `blocked` state,
         not something to sleep through.
         """
+        pace.floor(host, asked_tier)
+        walked.add(host)
         polite_request(pace, host, sleep)
 
     if pr.bulk_links and str(payload.get("mode", "bulk")) == "bulk":
@@ -199,6 +207,8 @@ def run_scrape(
             # `wait_seconds` is `inf` when the pacer has given up on the domain, and that is not a
             # budget question: let `polite` raise `Blocked` so the app marks the novel and parks the
             # job, rather than submitting a partial visit that looks like success.
+            pace.floor(host, asked_tier)
+            walked.add(host)
             wait = pace.wait_seconds(host)
             if (
                 budget is not None
@@ -213,8 +223,7 @@ def run_scrape(
                 break
             polite(host)
             body["chapters"].append(chapter_json(adapter.chapter(fetch, ref), raw=True))
-    seen = pace.to_dict()
-    body["pacing"] = seen[next(iter(seen))] if seen else {}
+    body["pacing"] = pacing_for(pace, url, walked)
     return body
 
 
@@ -505,8 +514,31 @@ def collect_evidence(
             "limit": limit,
             "collected_utc": time.time(),
         },
-        "pacing": (lambda d: d[next(iter(d))] if d else {})(pace.to_dict()),
+        "pacing": pacing_for(pace, url, {host_of(str(p.get("url") or "")) for p in pages if p.get("url")}),
+        "tier": wanted or pace.politeness.tier,
+        "pacing_all": pace.to_dict(),
     }
+
+
+def pacing_for(pace: Pacer, url: str, walked: set[str]) -> dict:
+    """The pace report for the host this operation actually asked, not whichever entry the box has first.
+
+    `Pacer` state is kept per domain and survives the job (in the guest it is a file in tmpfs, which
+    outlives the database that asked for the scrape), so a dict-wide "first entry" is a report about some
+    unrelated site. A scrape that fetched six pages and then reported a domain it never contacted —
+    wrong tier, wrong interval, plausible numbers — is worse than no report, because the operator reads
+    it as the reason the visit was slow.
+    """
+    seen = pace.to_dict()
+    primary = host_of(url) or ""
+    if primary in seen:
+        state = seen[primary]
+    elif len(seen) == 1:
+        state = next(iter(seen.values()))
+    else:
+        states = [seen[h] for h in walked if h in seen]
+        state = max(states, key=lambda d: int(d.get("requests") or 0)) if states else {}
+    return {**state, "asked_hosts": sorted(walked)} if state else {"asked_hosts": sorted(walked)}
 
 
 class ReplayFetcher:

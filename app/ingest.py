@@ -125,7 +125,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             (bulk_path, bulk_digest, len(bulk_bytes), novel_id),
         )
 
-    created = updated = parked = 0
+    created = updated = parked = stored = 0
     anomalies_seen: list[dict] = []
     for entry in payload.chapters:
         number = entry.get("number")
@@ -144,6 +144,9 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         )
         created += int(is_new)
         updated += int(not is_new)
+        had = db.conn.execute(
+            "select current_revision, content_hash from chapters where id = ?", (chapter_id,)
+        ).fetchone()
 
         raw = _b64(entry.get("raw_b64"), "raw_b64")
         raw_path = None
@@ -170,6 +173,13 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         )
         repo.set_current_revision(db, chapter_id, rev_id, content_hash=tdigest, word_count=len(text))
         repo.set_chapter_state(db, chapter_id, "extracted")
+        # Progress this visit = *text that was not already here*. `created` counts new rows, and on a site
+        # whose chapter list the probe already discovered a first crawl creates nothing: the six chapters
+        # it fetched were rows waiting to be filled, and gating the follow-up visit on `created` dead-ended
+        # a real 291-chapter book at six while reporting "this visit added none". A poll that re-fetches a
+        # chapter and gets the same bytes is still not progress, which is why this is a hash comparison and
+        # not a count of what arrived: a chapter re-stored identically must not restart an endless crawl.
+        stored += int(had["current_revision"] is None or had["content_hash"] != tdigest)
 
         history = [
             r["word_count"] or 0
@@ -241,7 +251,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
     # batch and then sits in `translating` forever, which reads as a stalled worker instead of as a
     # book that costs one request per page.
     missing = _still_missing(db, novel_id, payload)
-    if missing and created:
+    if missing and stored:
         jobs.enqueue(
             db,
             "scrape",
@@ -271,7 +281,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         # with an hour between iterations, so the book waits for a person instead.
         db.event(
             "scrape",
-            f"{len(missing)} chapter(s) still missing and this visit added none; nothing queued - "
+            f"{len(missing)} chapter(s) still missing and this visit stored no text; nothing queued - "
             "either the site is holding back or its list is wrong",
             novel_id=novel_id,
         )
@@ -280,6 +290,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         "novel_id": novel_id,
         "chapters_new": created,
         "chapters_unchanged": updated,
+        "chapters_stored": stored,
         "parked": parked,
         "anomalies": anomalies_seen,
         "bulk_sha256": bulk_digest,

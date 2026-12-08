@@ -307,13 +307,17 @@ def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_re
 
     # The bulk scrape queued a translate job per chapter; clear them so the next tick reaches the
     # scrape this test is actually about - a second ask of the same host, minutes later.
-    db.write("delete from jobs where type = 'translate'")
-    jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": site.url(BOOK), "mode": "chapter"})
+    # Scrape rows go too: a partial visit queues a follow-up of its own now, and a test that is about
+    # the *next* ask must own the queue rather than compete with a job the crawler legitimately made.
+    db.write("delete from jobs where type in ('translate', 'scrape')")
+    asked = jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": site.url(BOOK), "mode": "chapter"})
 
     paced = worker.tick(max_jobs=1)
     assert paced and "site pace" in paced[0][1], (paced, jobs.counts(db), jobs.queue(db, 4))
+    # This job by id, not "the newest scrape row": a partial visit queues a follow-up of its own, and
+    # reading the newest row would be a test that changes meaning when the crawl gets better.
     row = db.conn.execute(
-        "select state, not_before, last_error from jobs where type = 'scrape' order by id desc limit 1"
+        "select state, not_before, last_error from jobs where id = ?", (asked,)
     ).fetchone()
     assert row["state"] == "ready", "a paced job is not a failure and must not look like one"
     assert row["not_before"] and row["not_before"] > repo.now(), "it is ready but not yet due"
@@ -339,7 +343,9 @@ def test_a_poll_that_never_happened_is_not_a_poll(db, store, worker, site, vm):
     db.set_setting("site_request_gap_s", PACE)
     novel_id = add_novel(db, site)
     worker.tick(max_jobs=1)
-    db.write("delete from jobs where type = 'translate'")
+    # Scrape rows go too: a partial visit queues a follow-up of its own now, and a test that is about
+    # the *next* ask must own the queue rather than compete with a job the crawler legitimately made.
+    db.write("delete from jobs where type in ('translate', 'scrape')")
     db.conn.execute(
         "update novels set complete = 0, status = '连载中', last_poll = 0 where id = ?", (novel_id,)
     )

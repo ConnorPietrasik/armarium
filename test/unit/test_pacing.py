@@ -101,3 +101,56 @@ def test_jitter_is_random_but_bounded(pacer):
         waits.append(pacer.wait_seconds("j.example", ordinal=99))
     assert all(60 <= w <= 180 for w in waits)
     assert len(set(waits)) > 5, "jitter must actually jitter or the site sees a robot"
+
+
+def test_a_named_tier_is_a_floor_and_never_a_speedup():
+    """A scrape job's tier may slow a host down; it must never make one go faster.
+
+    The pacer in the guest is a file in tmpfs and it outlives the database that asked for the scrape, so
+    a box used for a scratch run at `aggressive` can still be holding that schedule hours later when a
+    real novel configured `safe` arrives. Applying the named tier only to an unseen domain would let the
+    leftover win, and every screen would keep reporting the configured tier while the requests went out at
+    four-second intervals.
+    """
+    from app.scrape_contract import TIERS
+
+    pace = Pacer(politeness=TIERS["aggressive"])
+    pace.record_request("left.example")
+    assert pace.domain("left.example").tier == "aggressive", "the box is carrying the stale schedule"
+
+    pace.floor("left.example", "safe")
+    assert pace.domain("left.example").tier == "safe", "the slower bound did not win"
+
+    pace.floor("left.example", "aggressive")
+    assert pace.domain("left.example").tier == "safe", "a faster tier sped up a domain the app had bounded"
+
+    assert pace.floor("fresh.example", "normal").tier == "normal", "a new domain takes the named tier"
+    pace.floor("left.example", "not-a-tier")
+    assert pace.domain("left.example").tier == "safe", "an unknown tier name changes nothing"
+
+
+def test_the_pace_report_names_the_host_that_was_asked():
+    """A visit that walked one site must not report another one's schedule.
+
+    The state dict is keyed by every domain this box has ever met, in insertion order, so "first entry"
+    is a report about an unrelated site. That is not cosmetic: a real scrape of one site reported a
+    leftover domain's tier and interval, with numbers plausible enough to believe.
+    """
+    from app.scrape_contract import TIERS, pacing_for
+
+    pace = Pacer(politeness=TIERS["aggressive"])
+    pace.record_request("leftover.example")
+    pace.record_request("leftover.example")
+    pace.record_request("book.example")
+
+    state = pacing_for(pace, "https://book.example/read/1.html", {"book.example"})
+    assert state["domain"] == "book.example", state
+    assert state["requests"] == 1, state
+    assert state["asked_hosts"] == ["book.example"], "the report says who was asked, not who is remembered"
+
+    single = Pacer(politeness=TIERS["safe"])
+    single.record_request("only.example")
+    assert pacing_for(single, "https://elsewhere.example/", set())["domain"] == "only.example"
+
+    blank = pacing_for(pace, "https://nowhere.example/", set())
+    assert blank == {"asked_hosts": []}, "nothing was asked and two domains are known: say so, guess nothing"

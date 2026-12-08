@@ -401,7 +401,12 @@ class MockVM:
                 },
                 "chapters": [],
             }
+            walked: set[str] = set()
+            # The tier the app named for this novel, honoured the same way the real contract honours it:
+            # as a floor on whatever pace this box already had for the host.
+            tier = str(payload.get("politeness") or "") or None
             if pr.bulk_links and payload.get("mode", "bulk") == "bulk":
+                walked |= {_hosts(link.url) for link in pr.bulk_links}
                 bulk = self.adapter.bulk(fetch, pr.meta)
                 body["mode"] = "bulk"
                 body["bulk_b64"] = base64.b64encode(bulk.raw).decode()
@@ -433,10 +438,15 @@ class MockVM:
                             f"of {min(cap, len(refs))} pages this visit"
                         )
                         break
+                    self.pacer.floor(host, tier)
                     self.pacer.record_request(host)
+                    walked.add(host)
                     ch = self.adapter.chapter(fetch, ref)
                     body["chapters"].append(_chapter_json(ch, raw=True))
-        body["pacing"] = self.pacer.to_dict().get(next(iter(self.pacer.to_dict()), ""), {})
+        # The same report the real guest produces: the host this visit walked, not whichever entry the
+        # pacer happens to have first. The mock is the executable definition of the contract, so a
+        # "first entry" bug here would hide the bug in the box.
+        body["pacing"] = scrape_contract.pacing_for(self.pacer, url, walked)
         self.pacer.save(self.pacer_path)
 
         if self.faults["no_submit"]:

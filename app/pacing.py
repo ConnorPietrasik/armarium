@@ -54,6 +54,25 @@ class Pacer:
             st.tier = tier
         return st
 
+    def floor(self, host: str, tier: str | None) -> DomainState:
+        """The state for `host`, with `tier` applied as a floor: slower is allowed, faster is not.
+
+        A scrape job names the tier the *novel's operator* chose, while the pacer in the box may be
+        carrying a schedule it learned for something else — the state file lives in tmpfs and outlives
+        databases, so a scratch run at `aggressive` can still be setting the pace for a real book hours
+        later. Applying the named tier only to a domain the pacer has never met would let that leftover
+        win, which is how a novel configured `safe` ended up crawled at four-second intervals while every
+        screen reported the configured value. Retuning a domain the pacer has already had words with is
+        still refused in the other direction: this can only ever slow a host down.
+        """
+        st = self.domain(host)
+        if tier and tier in TIERS:
+            want = TIERS[tier]
+            have = TIERS.get(st.tier, self.politeness)
+            if want.min_interval_s > have.min_interval_s:
+                st.tier = tier
+        return st
+
     def to_dict(self) -> dict:
         return {d: asdict(st) for d, st in self.state.items()}
 
