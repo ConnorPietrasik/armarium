@@ -464,8 +464,19 @@ REFUSALS = [
         "prompt marker",
     ),
     (_draft(**{"Qingyun Sect": "Blue Cloud Sect"}), "Qingyun Sect"),
-    (_draft(**{"Ming Ye": "明野"}), "CJK"),
+    (_draft(**{"Qingyun Sect": "Blue Cloud Sect"}), "Qingyun Sect"),
+    # A decided name *replaced* by its Chinese is still a refusal, and this row is the line between the two
+    # kinds of Chinese in a draft: characters left where a name should be means the model ignored the
+    # table, which is a wrong translation; characters left *beside* a name that is spelled right is a
+    # translation with one edit to make. The second is the fixer's, and it is `
+    # test_a_name_left_in_chinese_goes_to_the_fixer_and_not_into_the_bin`.
+    (_draft(**{"Ming Ye": "\u660e\u91ce"}), "decided spelling"),
 ]
+
+# A stray word beside a name that is spelled right: paragraph count intact, both decided names present,
+# length intact. This is the defect a real chapter actually produced, and the only check it trips is the
+# one for characters that never made it out of the source.
+STRAY = _draft(**{"did not go up": "did not go up \u5c0f\u732b\u54aa"})
 
 
 @pytest.mark.parametrize("draft, why", REFUSALS, ids=[str(r[1]) for r in REFUSALS])
@@ -1017,6 +1028,114 @@ def test_a_clean_review_is_what_makes_a_chapter_final(agents):
     t = repo.get_translation(agents["db"], int(chapter["current_translation"]))
     assert t["status"] == "final", dict(t)
     assert json.loads(t["reviewer_verdict_json"])["blocking"] == 0, dict(t)
+
+
+CLEAN_FINDINGS = "- [cosmetic] register \u00b62: plain enough\n"
+
+
+def test_a_name_left_in_chinese_goes_to_the_fixer_and_not_into_the_bin(agents):
+    """A draft with two stray characters is a defect, not a refusal.
+
+    The first real chapter through the real model taught this: 26 223 tokens of English came back with one
+    name still in Chinese and the app answered by refusing the whole draft and marking the chapter
+    `failed` — the most expensive possible reading of the cheapest possible defect. The structural checks
+    (paragraph count, length) are what say *this is not a translation*; leftover characters say *this is a
+    translation that needs one edit*, and an edit is the fixer's entire job.
+
+    So the candidate is stored, the checker's finding is written against it as blocking, and the fixer is
+    queued. The reviewer is skipped, not because its opinion is unwanted but because spending a model pass
+    to be told what a comparison said for free is how a chapter ends up with three rounds and no reader.
+    """
+    _agents(agents, "translator", "reviewer", "fixer")
+    agents["vm"].pi_script.update(_script(STRAY, role="translator"))
+    _good(agents, "reviewer", "fixer")
+
+    out = _run(agents)
+
+    assert [j["role"] for j in out.jobs] == ["translator"], out.why()
+    chapter = _chapter(agents["db"], agents["chapter_id"])
+    assert chapter["state"] == "fixer", dict(chapter)
+    assert chapter["current_translation"], "the answer is kept: a defect is not a reason to lose the draft"
+    findings = repo.findings_for(agents["db"], int(chapter["current_translation"]), unresolved_only=True)
+    assert [f["kind"] for f in findings] == ["untranslated"], [dict(f) for f in findings]
+    assert findings[0]["severity"] == "blocking", "it is not a note to read later; it blocks the chapter"
+
+    queued = [j["type"] for j in jobs.queue(agents["db"], 10) if j["type"] in ("fix", "review")]
+    assert queued == ["fix"], f"a known defect goes to the fixer first, queue was {queued}"
+    fix = [j for j in jobs.queue(agents["db"], 10) if j["type"] == "fix"][0]
+    assert fix["payload"].get("checker"), "the row says a checker asked for it, not a reviewer"
+    assert any(e["type"] == "checker" for e in agents["db"].recent_events(20, agents["novel_id"])), (
+        "the chapter's log has to show why it is going round again"
+    )
+
+
+def test_a_clean_review_does_not_carry_a_chapter_over_a_name_left_in_chinese(agents):
+    """The reviewer's silence means "I found nothing else", not "nothing is wrong".
+
+    The pronoun checker already taught this lesson in the other direction: a code-detected finding nobody
+    can edit must not gate a chapter. The opposite half is just as true and is what this test holds — a
+    finding the checker found *and the fixer can fix* stays blocking until it is fixed, whatever the
+    reviewer says about everything else. Without it, a chapter ships with Chinese in it and a green tick.
+    """
+    _agents(agents, "translator", "reviewer", "fixer")
+    agents["vm"].pi_script.update(_script(STRAY, role="translator"))
+    agents["vm"].pi_script.update(_script({"findings.md": CLEAN_FINDINGS}, role="reviewer"))
+    _run(agents)
+
+    # The reviewer is put on the queue by hand because the honest next job is a fixer, and this test is
+    # about what happens if a reviewer's clean verdict arrives anyway: a re-review after an edit that
+    # changed the wrong thing, a human pressing Review from the UI. It must not finalise.
+    chapter = _chapter(agents["db"], agents["chapter_id"])
+    tid = int(chapter["current_translation"])
+    agents["db"].write("delete from jobs where type = 'fix'")
+    jobs.enqueue(agents["db"], "review", novel_id=agents["novel_id"], chapter_id=agents["chapter_id"])
+
+    out = _run(agents)
+
+    assert out and out[-1][1].startswith("reviewer"), (out.why(), "this pass was the review, and it ran")
+    again = _chapter(agents["db"], agents["chapter_id"])
+    assert again["state"] != "final", "a clean review does not outrank the checker"
+    # `jobs.queue` keeps finished rows for the operations view, so "what happens next" has to be asked
+    # of the active rows only — the review that just ran is in this list too, as a done row.
+    active = [j["type"] for j in jobs.queue(agents["db"], 10) if j["state"] in ("ready", "claimed")]
+    assert active == ["fix"], active
+    assert repo.findings_for(agents["db"], tid, unresolved_only=True), (
+        "the finding stays open until it is edited out"
+    )
+    assert any(
+        e["type"] == "checker" and "still stand" in e["message"]
+        for e in agents["db"].recent_events(20, agents["novel_id"])
+    )
+
+
+def test_a_fix_that_clears_the_characters_closes_the_finding_and_asks_for_a_review(agents):
+    """The checker opens its findings and the checker closes them; a fixer's word is not evidence.
+
+    The same comparison over the edited text is the only honest proof the defect is gone, and what happens
+    either way has to be different: cleared, the chapter goes to the reviewer and the finding resolves;
+    still there, the fixer is queued again and the finding is written against the *new* candidate, because
+    that is the text a reader would be served.
+    """
+    _agents(agents, "translator", "reviewer", "fixer")
+    agents["vm"].pi_script.update(_script(STRAY, role="translator"))
+    agents["vm"].pi_script.update(_script({"findings.md": CLEAN_FINDINGS}, role="reviewer"))
+    _good(agents, "fixer")
+
+    out = _run(agents, passes=3)
+
+    assert [j["role"] for j in out.jobs] == ["translator", "fixer", "reviewer"], out.why()
+    chapter = _chapter(agents["db"], agents["chapter_id"])
+    assert chapter["state"] == "final", dict(chapter)
+    made = _candidates(agents)
+    assert [m["model"] for m in made] == ["pi:translator", "pi:fixer"], made
+    assert not repo.findings_for(agents["db"], made[0]["id"], unresolved_only=True), (
+        "the checker's finding closed on the candidate that fixed it"
+    )
+    assert not [
+        f
+        for f in repo.findings_for(agents["db"], made[1]["id"], unresolved_only=True)
+        if f["kind"] == "untranslated"
+    ], "the edited candidate carries no residue, so the checker has nothing left to hold it open"
 
 
 def test_a_fixers_edit_becomes_the_next_candidate_and_goes_back_to_be_read_again(agents):

@@ -770,6 +770,16 @@ def split_directives(text: str) -> tuple[str, list[dict]]:
     return body, found
 
 
+#: Problems a fixer can clear with an edit, as opposed to answers that are unusable.
+#:
+#: A draft with two stray characters in it is not a draft to throw away: on the first real chapter the
+#: translator produced 26 000 tokens of good English and one name left in Chinese, and the app refused the
+#: whole answer and marked the chapter failed. Paragraph counts and length ratios say the answer is not
+#: there; a leftover name says the answer is there and needs a touch. The first is a reason to ask again,
+#: the second is a reason to call the fixer.
+EDITABLE_KINDS = frozenset({"untranslated"})
+
+
 def compare(source: str, draft: str) -> list[dict]:
     """Deterministic differences between the chapter and its translation. No model, no taste."""
     problems: list[dict] = []

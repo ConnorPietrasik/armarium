@@ -281,7 +281,16 @@ def release_pace(db, gap: int) -> None:
     """Time-travel past the bound. Both columns move, because the next-allowed instant is *stored*:
     the jitter is drawn once, when the contact is noted, so a test that only rewinds `last_at` would
     still be waiting and would then be blamed on the pacing rather than on the rewind."""
-    db.write("update site_contacts set last_at = last_at - ?, next_at = next_at - ?", (gap + 1, gap + 1))
+    # 1.25 x the bound, not the bound: the stored next-allowed instant carries up to +25% noise, so a
+    # rewind of exactly `gap + 1` leaves a long draw still waiting and the test fails for arithmetic it
+    # did not do. The bound itself is asserted where the bound is tested, not here.
+    back = int(gap * (1 + repo.SITE_PACE_JITTER)) + 2
+    db.write("update site_contacts set last_at = last_at - ?, next_at = next_at - ?", (back, back))
+    # A paced job carries its own "ask me again then" stamp, written from the wait at the moment it was
+    # paced. Moving the ledger without moving the row leaves a site due and its job still scheduled -
+    # exactly the disagreement an operator would report as a queue that has forgotten to move - so the
+    # one helper moves both clocks together.
+    db.write("update jobs set not_before = not_before - ? where not_before is not null", (back,))
 
 
 def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_read(
@@ -316,9 +325,7 @@ def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_re
     assert paced and "site pace" in paced[0][1], (paced, jobs.counts(db), jobs.queue(db, 4))
     # This job by id, not "the newest scrape row": a partial visit queues a follow-up of its own, and
     # reading the newest row would be a test that changes meaning when the crawl gets better.
-    row = db.conn.execute(
-        "select state, not_before, last_error from jobs where id = ?", (asked,)
-    ).fetchone()
+    row = db.conn.execute("select state, not_before, last_error from jobs where id = ?", (asked,)).fetchone()
     assert row["state"] == "ready", "a paced job is not a failure and must not look like one"
     assert row["not_before"] and row["not_before"] > repo.now(), "it is ready but not yet due"
     assert "site pace" in str(row["last_error"]), "the queue has to say why it has not moved"
@@ -330,9 +337,6 @@ def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_re
     # An hour passes. Nobody edits a row and nothing is re-queued by hand: the clock is the only thing
     # that moved, which is the whole point of `not_before` rather than a park.
     release_pace(db, PACE)
-    # The row carries its own "ask me again then" stamp, so the same hour comes off that clock too:
-    # one hour, seen twice - when the site was last asked, and when this job decided to ask again.
-    db.write("update jobs set not_before = not_before - ? where not_before is not null", (PACE + 1,))
     again = worker.tick(max_jobs=1)
     assert again and "site pace" not in again[0][1], again
     assert int(repo.site_pace_report(db, gap_s=PACE)[0]["fetches"]) == 2
@@ -358,7 +362,6 @@ def test_a_poll_that_never_happened_is_not_a_poll(db, store, worker, site, vm):
     assert not repo.get_novel(db, novel_id)["last_poll"], "a probe that never left is not a poll"
     probes = len(vm.probes)
     release_pace(db, PACE)
-    db.write("update jobs set not_before = not_before - ? where not_before is not null", (PACE + 1,))
     again = polls.tick(max_jobs=1)
     assert again, again
     assert len(vm.probes) == probes + 1, "and once the bound is up the poll goes out"

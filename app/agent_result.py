@@ -105,7 +105,13 @@ def accept(db: DB, store: Store, data: dict, vm=None) -> dict:
     usage = translate_contract.usage(result["events"])
     events_path = _keep(store, novel_id, "agent_events", _events_json(result))
 
-    if not readback.ok:
+    # A translator draft whose only defects are ones a fixer can edit is a draft worth keeping: the
+    # structural checks are what say "this is not an answer", and a name left in Chinese is not that.
+    # Everything else still refuses, and a refusal still keeps the answer where it can be read.
+    only_editable = bool(readback.problems) and all(
+        p.get("kind") in translate_contract.EDITABLE_KINDS for p in readback.problems
+    )
+    if not readback.ok and not (result["role"] == "translator" and only_editable):
         kept = [
             f"{rel}:{store.put_text('model_output', novel_id or 0, text)[1]}"
             for rel, text in sorted(readback.files.items())
@@ -216,16 +222,49 @@ def _store_draft(
         directives=readback.directives,
         usage=usage,
     )
-    # The reviewer is the next step, and it is a queue row rather than a function call: the
-    # translator can be an agent while its reviewer is still a completion, and the gap has to be
-    # visible in the queue instead of a chapter that is quietly never reviewed.
-    jobs.enqueue(
-        db,
-        "review",
-        novel_id=novel_id,
-        chapter_id=chapter_id,
-        payload={"from_agent": str(result["job_id"])[:12]},
-    )
+    # The checker's own defects are recorded here, as blocking findings on the candidate it just stored,
+    # and the fixer — not the reviewer — is the next job. Two reasons for the order: sending text we
+    # already know is defective to a reviewer costs a whole model pass to be told what a regex said for
+    # free, and letting the reviewer's clean verdict finalise it is the failure this repo already met with
+    # the pronoun checker — a defect nobody cleared because the person whose verdict gated the chapter
+    # never saw it. Unlike that checker, this one is exact and its defect is editable, so it *is* a blocker.
+    checker = [p for p in readback.problems if p.get("kind") in translate_contract.EDITABLE_KINDS]
+    if checker:
+        repo.add_findings(
+            db,
+            translation_id,
+            0,
+            [
+                {
+                    "severity": "blocking",
+                    "kind": p["kind"],
+                    "span": None,
+                    "detail": p["detail"],
+                    "source": "code",
+                }
+                for p in checker
+            ],
+        )
+        db.event("checker", "; ".join(p["detail"] for p in checker), novel_id, chapter_id)
+        repo.set_chapter_state(db, chapter_id, "fixer")
+        jobs.enqueue(
+            db,
+            "fix",
+            novel_id=novel_id,
+            chapter_id=chapter_id,
+            payload={"from_agent": str(result["job_id"])[:12], "blocking": len(checker), "checker": True},
+        )
+    else:
+        # The reviewer is the next step, and it is a queue row rather than a function call: the
+        # translator can be an agent while its reviewer is still a completion, and the gap has to be
+        # visible in the queue instead of a chapter that is quietly never reviewed.
+        jobs.enqueue(
+            db,
+            "review",
+            novel_id=novel_id,
+            chapter_id=chapter_id,
+            payload={"from_agent": str(result["job_id"])[:12]},
+        )
     # A name the translator met and the library does not know is a name the next chapter will meet
     # again, and it will be spelled differently. The librarian role is the designed owner of that
     # work and is not cut over yet, so what happens here is the part of its job that cannot do harm:
@@ -291,6 +330,23 @@ def _store_findings(
     iteration = _review_number(db, chapter_id)
     added = repo.add_findings(db, translation_id, iteration, findings) if findings else 0
     blocking = [f for f in findings if f["severity"] == "blocking"]
+    # A clean review does not overrule the checker. An unresolved editable finding — the name still in
+    # Chinese, on the candidate the reviewer just read — is a blocking finding like any other, and the
+    # fixer is queued for it. The reviewer's silence means "I found nothing else", not "it is fine".
+    carried = [
+        dict(f)
+        for f in repo.findings_for(db, translation_id, unresolved_only=True)
+        if f["kind"] in translate_contract.EDITABLE_KINDS and f["severity"] == "blocking"
+    ]
+    if carried:
+        blocking = blocking + carried
+        db.event(
+            "checker",
+            f"review found nothing blocking, {len(carried)} checker finding(s) still stand: "
+            + "; ".join(str(c["detail"])[:70] for c in carried[:2]),
+            novel_id,
+            chapter_id,
+        )
     novel = repo.get_novel(db, novel_id) if novel_id else None
     # Per novel, the same bound the chat path reads: a setting the operator raises as far as they
     # like, and the only reason a fix loop stops by itself.
@@ -638,6 +694,22 @@ def _store_fix(
         db.event("fixer", reason, novel_id, chapter_id)
         return {"ok": True, "job_id": result["job_id"], "changed": False, "status": "stalled"}
 
+    # Did the edit actually clear what the checker found? The finding is the checker's, so the checker
+    # is what closes it: the same comparison over the edited text, and the findings stay open if the
+    # characters are still there. A fixer's own assurance that it fixed something is not evidence.
+    revision = (
+        repo.get_revision(db, int(chapter["current_revision"])) if chapter["current_revision"] else None
+    )
+    source_text = (
+        store.text_of(revision["extracted_text_path"])
+        if revision is not None and revision["extracted_text_path"]
+        else ""
+    )
+    residue = [
+        p
+        for p in (translate_contract.compare(source_text, text) if source_text else [])
+        if p.get("kind") in translate_contract.EDITABLE_KINDS
+    ]
     _, path = store.put_text("translations", novel_id, text)
     translation_id = repo.add_translation(
         db,
@@ -651,7 +723,29 @@ def _store_fix(
         fix_rounds_used=rounds,
     )
     repo.set_current_translation(db, chapter_id, translation_id)
-    repo.set_chapter_state(db, chapter_id, "reviewing")
+    if residue:
+        # The characters are still in the text, so the finding is still true — now against this
+        # candidate, which is the one a reader would be served. The checker's findings close when the
+        # checker says they close, not when the fixer says the job is done.
+        repo.add_findings(
+            db,
+            translation_id,
+            0,
+            [
+                {
+                    "severity": "blocking",
+                    "kind": p["kind"],
+                    "span": None,
+                    "detail": p["detail"],
+                    "source": "code",
+                }
+                for p in residue
+            ],
+        )
+        repo.set_chapter_state(db, chapter_id, "fixer")
+    else:
+        repo.resolve_findings(db, previous_id, 0)
+        repo.set_chapter_state(db, chapter_id, "reviewing")
     repo.set_translation_tokens(db, translation_id, usage["tokens_in"], usage["tokens_out"])
     repo.finish_agent_run(
         db,
@@ -666,17 +760,32 @@ def _store_fix(
     # The chapter goes back to the reviewer, because a fix round that nobody re-reads is not a fix
     # round. `re_review` is in the payload so the queue says which reviews are verdicts and which are
     # checks on an edit.
-    jobs.enqueue(
-        db,
-        "review",
-        novel_id=novel_id,
-        chapter_id=chapter_id,
-        payload={"from_agent": str(result["job_id"])[:12], "re_review": True},
-    )
+    if residue:
+        # Another round for the fixer rather than a review: the defect is the same one, it is exact, and
+        # the reviewer would spend a whole model pass rediscovering what the comparison already knows.
+        jobs.enqueue(
+            db,
+            "fix",
+            novel_id=novel_id,
+            chapter_id=chapter_id,
+            payload={"from_agent": str(result["job_id"])[:12], "blocking": len(residue), "checker": True},
+        )
+    else:
+        # The chapter goes back to the reviewer, because a fix round that nobody re-reads is not a fix
+        # round. `re_review` is in the payload so the queue says which reviews are verdicts and which are
+        # checks on an edit.
+        jobs.enqueue(
+            db,
+            "review",
+            novel_id=novel_id,
+            chapter_id=chapter_id,
+            payload={"from_agent": str(result["job_id"])[:12], "re_review": True},
+        )
     _close_queue(db, stored, ok=True)
     db.event(
         "agent",
         f"fixer edited the draft: candidate {translation_id}, {usage['tokens_out']} tokens out"
+        + ("; still untranslated: " + "; ".join(p["detail"] for p in residue[:2]) if residue else "")
         + _moves(moved),
         novel_id,
         chapter_id,
