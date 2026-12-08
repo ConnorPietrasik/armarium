@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Armarium server setup — the one-time prep, idempotent, and honest about what it cannot prove.
+#
+# What it does: packages, the two state directories the app owns, the checkout's venv and .env (with
+# secrets generated only if absent), the host firewall rules the scraper VM needs, the guest image build
+# and domain definition, and the boot unit. Every step checks the world before changing it, so re-running
+# this is how you *verify* a server, not how you break one.
+#
+# What it does NOT do: it will not create the edge route, will not touch Traefik or Authelia, and will
+# not put a token in a file in this repo. Until the Portcullis merge in deploy/portcullis/ exists, the app
+# binds loopback only and that is the intended first state — see RUNBOOK step 6 and fragments.md.
+#
+#   sudo deploy/setup.sh --dry-run     print every step, change nothing (runnable as a non-root user)
+#   sudo deploy/setup.sh               do it
+#   sudo deploy/setup.sh --no-image    skip the guest image build (it is long and needs root + network)
+set -euo pipefail
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_DEPLOY="$REPO/deploy"
+APP_REPO="/opt/armarium-repo"
+DRY=0; IMAGE=1
+for a in "$@"; do case "$a" in
+  --dry-run) DRY=1;; --no-image) IMAGE=0;;
+  *) echo "unknown argument: $a (try --dry-run, --no-image)" >&2; exit 2;; esac; done
+
+run() { if [ "$DRY" = "1" ]; then echo "  would: $*"; else echo "  doing: $*"; "$@"; fi; }
+need_root() {
+  # A --dry-run is meant to be readable by an unprivileged user — that is how you review what a deploy
+  # would do to a server before you are standing on it — so the refusal is for real changes only.
+  [ "$DRY" = "1" ] && { echo "  (dry run: $1 would need root)"; return 0; }
+  [ "$(id -u)" = "0" ] || { echo "$1 needs root" >&2; exit 2; }
+}
+
+echo "== Armarium setup"
+[ -f "$REPO/.env" ] || { echo "no $REPO/.env: copy .env.example first, then re-run (setup does not invent your topology)" >&2; exit 2; }
+set -a; . "$REPO/.env"; set +a
+missing=0
+for name in ARMARIUM_DB ARMARIUM_STORE ARMARIUM_ADAPTER_DIR ARMARIUM_VM_IP ARMARIUM_SUBMIT_PORT; do
+  [ -n "${!name:-}" ] || { echo "  $name is unset in .env"; missing=1; }
+done
+[ "$missing" = "0" ] || { echo ".env is incomplete: setup will not guess a path or an address" >&2; exit 2; }
+
+# --- packages -------------------------------------------------------------------------
+if command -v apt-get >/dev/null; then
+  INSTALL=(apt-get install -y)
+  PKGS=(qemu-kvm libvirt-daemon-system libvirt-clients iproute2 curl rsync python3 python3-venv)
+elif command -v dnf >/dev/null; then
+  INSTALL=(dnf -y install)
+  PKGS=(qemu-kvm libvirt libvirt-client iproute curl rsync python3)
+elif command -v pacman >/dev/null; then
+  # The dev box is Arch, and a setup script that silently prints "do it by hand" there is a script that
+  # is never tested until it is being run on the machine that matters.
+  INSTALL=(pacman -Syu --noconfirm)
+  PKGS=(qemu-desktop libvirt iproute2 curl rsync python)
+else
+  echo "  no apt-get or dnf: install qemu/kvm, libvirt, iproute2, curl, rsync by hand" >&2; PKGS=()
+fi
+if [ "${#PKGS[@]}" -gt 0 ]; then
+  need_root "package install"
+  # shellcheck disable=SC2068
+  run sudo "${INSTALL[@]}" ${PKGS[@]}
+fi
+
+# --- state the app owns ----------------------------------------------------------------
+# The store holds every stored translation forever (immutable objects); the adapter directory holds the
+# materialised modules the app loaded at start-up. Both must outlive the checkout and both are on the
+# volume they name in .env — an adapter directory on a tmpfs means adapters vanish at reboot while the
+# table still says they are active, which is a doctor WARN and not a crash, so nobody notices.
+need_root "directory creation"
+run install -d -m 0750 "$(dirname "$ARMARIUM_DB")" "$(dirname "$ARMARIUM_STORE")" "$ARMARIUM_ADAPTER_DIR"
+if [ "$(cd "$REPO" && pwd)" != "$APP_REPO" ] && [ "$DRY" = "0" ]; then
+  echo "  note: this checkout is $(cd "$REPO" && pwd), the panel expects $APP_REPO — install with:"
+  echo "        git clone <remote> $APP_REPO   (or move this checkout there) and re-run setup there"
+fi
+
+# --- secrets, only if absent -----------------------------------------------------------
+# An existing key is never regenerated: rotating the edge key invalidates every injected header and every
+# session at once, which arrives as "the app is broken" rather than as a rotation.
+if [ "$DRY" = "0" ]; then HAVE_ENV=$(sed -n 's/^ARMARIUM_EDGE_KEY=\(.*\)$/\1/p' "$REPO/.env" | head -1); else HAVE_ENV=""; fi
+if [ -z "$HAVE_ENV" ]; then
+  KEY="$(od -An -N48 -tx1 /dev/urandom | tr -d ' \n')"
+  if [ "$DRY" = "1" ]; then echo "  would: write ARMARIUM_EDGE_KEY (generated) into .env";
+  else printf 'ARMARIUM_EDGE_KEY=%s\n' "$KEY" >> "$REPO/.env"; chmod 600 "$REPO/.env";
+       echo "  wrote ARMARIUM_EDGE_KEY. It must be copied into the panel's secrets before any route goes in."; fi
+else
+  echo "  ARMARIUM_EDGE_KEY already set: left alone"
+fi
+
+# --- firewall: what the guest needs from the host ---------------------------------------
+# Two rules, and the second one is the bug that cost a whole evening: the guest resolves site names
+# through the host's resolver, and an ICMP ping is answered while every TCP connect to the host times
+# out, so the box looks alive and can reach nothing. `allow`, never `route allow` — this traffic is
+# delivered to the host, and a FORWARD rule matches nothing while looking exactly right in
+# `ufw status numbered`.
+HOST_IF="virbr0"
+if command -v virsh >/dev/null; then
+  HOST_IP="$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 | cut -d/ -f1 || true)"
+  GUEST_NET="$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 || true)"
+else HOST_IP=""; GUEST_NET=""; fi
+if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
+  need_root "firewall rules"
+  for proto in tcp udp; do
+    if ! ufw status | grep -q "53/${proto}.*ALLOW IN.*${HOST_IF}"; then
+      run ufw allow in on "$HOST_IF" to "$HOST_IP" port 53 proto "$proto" from "$GUEST_NET" \
+        comment 'armarium: guest DNS through the host resolver'
+    else echo "  DNS/${proto} rule present"; fi
+  done
+  if ! ufw status | grep -q "${ARMARIUM_SUBMIT_PORT}.*ALLOW IN.*${HOST_IF}"; then
+    run ufw allow in on "$HOST_IF" to "$HOST_IP" port "$ARMARIUM_SUBMIT_PORT" proto tcp from "$GUEST_NET" \
+      comment 'armarium: scraper VM submits results home'
+  else echo "  submit-port rule present"; fi
+else
+  echo "  no virbr0 to read (libvirt net 'default' not defined?) — apply RUNBOOK step 3 by hand" >&2
+fi
+
+# --- the app itself ---------------------------------------------------------------------
+run make -C "$REPO" venv
+echo "  gates on this box:"
+run make -C "$REPO" check
+
+# --- the guest: image, domain, boot unit --------------------------------------------------
+if [ "$IMAGE" = "1" ] && command -v virsh >/dev/null; then
+  need_root "image build and domain definition"
+  if [ "$DRY" = "1" ]; then echo "  would: build the guest image (long; root + network) unless --no-image"; else
+    run "$REPO_DEPLOY/guest/build.sh"
+    run virsh define "$REPO/deploy/guest/domain.xml"
+    run virsh start armarium-guest || echo "  domain did not start: check deploy/guest/README.md (rule 26: a rebuilt image is not the running guest)"
+  fi
+  if [ -f /etc/systemd/system/armarium-vm-boot.service ]; then echo "  boot unit installed"; else
+    run install -m 0644 "$REPO/deploy/guest/armarium-vm-boot.service" /etc/systemd/system/
+    run systemctl daemon-reload
+    run systemctl enable armarium-vm-boot
+  fi
+else
+  echo "  skipping the guest (no virsh, or --no-image). RUNBOOK steps 1-2 before the app can scrape anything." >&2
+fi
+
+echo "== done. Not done on purpose:"
+echo "   * no edge route: deploy/portcullis/ (fragments.md) has to be merged into the panel first, and"
+echo "     ARMARIUM_EDGE_KEY has to be the same value on both sides. Until then the app is loopback-only."
+echo "   no first novel: add one through the UI; that is the run that drafts the site's adapter."
+echo "   then: deploy/doctor.sh (green is the gate for deploy/update.sh)"

@@ -1,0 +1,13 @@
+# armarium-edge — merge into portcullis's compose/traefik/dynamic/middlewares.yml (append the
+# `armarium-edge:` key under `http.middlewares`; do not ship this file whole if that file already
+# exists, Traefik takes one middlewares file per name).
+#
+# The header value is a placeholder substituted by the panel's setup from its .env. Two ways this goes
+# wrong silently, so both are guarded on the panel side (see ../fragments.md): the sed does not run
+# (Traefik then sends the literal placeholder and every request 401s with a reason that names neither
+# the key nor the middleware), or it runs with an empty key (Traefik sends an empty header, which the
+# app also refuses, and the operator reads "auth is broken" instead of "no key was generated").
+armarium-edge:
+  headers:
+    customRequestHeaders:
+      X-Armarium-Edge-Key: "__ARMARIUM_EDGE_KEY__"

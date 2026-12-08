@@ -1,0 +1,48 @@
+# Portcullis route for Armarium. Merge into portcullis's compose/traefik/dynamic/ and run the panel's
+# `make update` (gated by its doctor, which snapshots and rolls back). The panel prunes deployed Traefik
+# files that are absent from its repo, so this route must live there — a hand-placed file on the host is
+# deleted by the next update and the site is down for a reason nobody can see.
+#
+# Substitute before merging, both from the app's own .env:
+#   __ARMARIUM_HOST__   the host address Traefik reaches the app on (the app runs as a host process, the
+#                       Servitor shape: no container, so this is the docker host's bridge address, not a
+#                       service name — and NOT the loopback address the app binds when the edge key is unset)
+#   __ARMARIUM_PORT__   ARMARIUM_PORT
+#
+# Two gates, both on this route, and the second one is the whole reason a route may not go in early:
+#   (1) auth-chain@file  — Authelia 2FA forward-auth authenticates the *user*;
+#   (2) armarium-edge@file — injects X-Armarium-Edge-Key, whose value lives in the panel's .env as
+#       ARMARIUM_EDGE_KEY and MUST equal the app's. The app re-checks it on every route, including the
+#       SSE stream, and that the user is in `admins`.
+# Gate (2) is what stops a neighbour container on the edge subnet from driving the app directly: the
+# firewall admits the whole segment and the proxy's source address is indistinguishable from a
+# neighbour's. Armarium adds no authentication of its own — no session, no login page — by design.
+#
+# ONE route only. ARMARIUM_SUBMIT_PORT is the machine listener the scraper VM posts home to; it is never
+# routed, and a route to it would put a browser in front of the door that holds the machine token.
+#
+# Until this file AND the Authelia rule (authelia-rule.yml next to it) are merged, deploy loopback-only:
+# with ARMARIUM_EDGE_KEY unset the app refuses to bind anywhere but loopback, and that is the state to
+# bring the server up in.
+http:
+  routers:
+    armarium:
+      rule: "Host(`armarium.pietrasik.top`)"
+      entryPoints:
+        - websecure
+      service: armarium
+      middlewares:
+        - auth-chain@file
+        - armarium-edge@file
+  services:
+    armarium:
+      loadBalancer:
+        servers:
+          - url: "http://__ARMARIUM_HOST__:__ARMARIUM_PORT__"
+        responseForwarding:
+          # The UI watches the queue over SSE; a buffered proxy turns a live queue into a page that
+          # refreshes when it feels like it. 100ms is what Servitor runs.
+          flushInterval: 100ms
+        passHostHeader: true
+        # Unknown keys under loadBalancer are silently ignored in Traefik v3, so add nothing here
+        # without checking it is a real field.

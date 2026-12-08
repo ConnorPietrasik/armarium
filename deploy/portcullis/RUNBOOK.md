@@ -231,7 +231,7 @@ Checklist (do VM definition and start before the rest - portcullis doctor reads 
 
 - [x] Define scraper VM and start it
 - [x] Add service to compose/docker-compose.yml
-- [ ] compose/traefik/dynamic/armarium.yml:
+- [ ] compose/traefik/dynamic/armarium.yml — the file is written (`deploy/portcullis/traefik-dynamic/armarium.yml`); substitute `__ARMARIUM_HOST__` / `__ARMARIUM_PORT__` and merge into the panel:
 
 ```yaml
 http:
@@ -256,9 +256,9 @@ http:
         # (Don’t add any unknown loadBalancer key: they get silently ignored in Traefik v3.)
 ```
 No Traefik route for the scraper VM as it only communicates with the app container
-- [ ] compose/traefik/dynamic/middlewares.yml: armarium-edge middleware, injects `X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__` (and into .env.example)
-- [ ] setup/01-secrets.sh: generate the new secret. setup/common.sh: sed for `__ARMARIUM_EDGE_KEY__` (and the grep for leftovers)
-- [ ] setup/common.sh: check_armarium_edge_key() like the one for servitor
+- [ ] compose/traefik/dynamic/middlewares.yml — the middleware block is written (`deploy/portcullis/traefik-dynamic/armarium-edge-middleware.yml`), and its placeholder is guarded by the two checks in `deploy/portcullis/fragments.md` §2 (armarium-edge middleware), injects `X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__` (and into .env.example)
+- [ ] setup/01-secrets.sh — see `deploy/portcullis/fragments.md` §1 for the slice to add. generate the new secret. setup/common.sh: sed for `__ARMARIUM_EDGE_KEY__` (and the grep for leftovers)
+- [ ] setup/common.sh: `check_armarium_edge_key()` — function body in `deploy/portcullis/fragments.md` §3, written against Servitor's contract
 - [ ] Authelia rules (two, above the *.pietrasik.top wildcard rule):
 
 ```yaml
