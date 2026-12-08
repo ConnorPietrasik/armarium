@@ -815,6 +815,15 @@ def record_adapter(
     model: str | None = None,
     diff_path: str | None = None,
 ) -> int:
+    # One site, one active adapter. Installing a second source for a site retires the first, because two
+    # active rows for one `site_id` is two digests for one site and `materialize()` can only write one file:
+    # the last writer wins, the guest is pushed whichever digest the sync happened to read, and the operator
+    # reading `GET /api/adapters` sees two rows that cannot both be true. The superseded object stays in the
+    # store, as everything else does — this moves a pointer, it does not delete a fact.
+    db.write(
+        "update adapters set state = 'superseded' where site_id = ? and state in ('active', 'candidate')",
+        (site_id,),
+    )
     db.write(
         "insert or ignore into adapters(site_id, adapter_version, hosts_json, state, source, pi_session_id, "
         "model, created_at, diff_path) values(?,?,?,?,?,?,?,?,?)",
@@ -834,6 +843,17 @@ def record_adapter(
         "select id from adapters where site_id = ? and adapter_version = ?", (site_id, adapter_version)
     ).fetchone()
     return int(row["id"])
+
+
+def set_novel_adapter(db: DB, novel_id: int, site_id: str) -> None:
+    """Record which adapter owns this novel, on the novel.
+
+    Rule: every dispatch names its adapter, and the novel row is where a scrape job that arrives an hour
+    later — a poll, a follow-up visit, a human pressing Scrape — finds the name. A novel whose adapter is
+    only remembered in the job that created it dispatches probes with a name and scrapes without one,
+    which is the shape where a site works at 21:00 and fails at 21:05.
+    """
+    db.write("update novels set adapter_id = ? where id = ?", (site_id, novel_id))
 
 
 # --- misc ----------------------------------------------------------------

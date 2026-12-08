@@ -20,6 +20,7 @@ request per hour; the polite-scrape path has its own tests where the bound is th
 from __future__ import annotations
 
 import json
+import pathlib
 from pathlib import Path
 
 import pytest
@@ -333,7 +334,62 @@ def test_a_reviewers_finding_sends_the_draft_back_and_a_clean_one_activates_it(p
     novel = repo.get_novel(pipe["db"], pipe["novel_id"])
     assert novel["state"] == "queued" and novel["title"], novel["error"]
     scrape = [j for j in _queue(pipe["db"]) if j["type"] == "scrape"]
-    assert scrape and scrape[0]["payload"]["adapter_id"] == "shape_a"
+    assert scrape and scrape[0]["payload"]["adapter"] == "shape_a", (
+        "under the key the worker actually reads: the pipeline wrote `adapter_id` and the worker read "
+        "`adapter`, so every first scrape after activation reached the box with no adapter named and the "
+        "guest was left to guess by host — the one thing rule 16 says must never happen, and the reason a "
+        "site worked at 21:00 and failed at 21:05"
+    )
+    assert novel["adapter_id"] == "shape_a", (
+        "the novel row carries its adapter: a poll, a follow-up visit and a human pressing Scrape all "
+        "arrive an hour later with a URL and nothing else, and the row is where they find the name"
+    )
+
+
+def test_a_second_adapter_for_one_site_supersedes_the_first(pipe, tmp_path):
+    """One site, one active row — because `materialize()` can only write one file per site.
+
+    Two active rows for one `site_id` is two digests for one site: the directory holds whichever source
+    was written last, the guest is pushed whichever digest the sync happened to read, and `GET
+    /api/adapters` shows the operator two statements that cannot both be true. A real scratch database
+    had exactly that, from a manual install that ran beside the pipeline's own.
+    """
+    from adapters import examples
+    from app import adapters_runtime, doctor
+    from app.env import Config
+
+    db, store = pipe["db"], pipe["store"]
+    source = pathlib.Path(examples.shape_a.__file__).with_suffix(".py").read_text()
+    site = "dup_site_test"
+    first = adapters_runtime.install(
+        db, store, site_id=site, source=source, version="1.0.0", hosts=("a.example",)
+    )
+    second = adapters_runtime.install(
+        db, store, site_id=site, source=source, version="1.0.1", hosts=("a.example",)
+    )
+    assert first["digest"] == second["digest"], (
+        "the same source is the same object, and both rows point at a fact"
+    )
+
+    rows = [r for r in adapters_runtime.active_rows(db) if str(r["site_id"]) == site]
+    live = [r for r in rows if str(r["state"]) == "active"]
+    assert len(live) == 1, [tuple(r) for r in rows]
+    assert str(live[0]["adapter_version"]) == "1.0.1", "the newer source is the one in service"
+    assert str(rows[0]["state"]) == "superseded", "and the older row says so instead of lying about the site"
+    assert store.text_of(first["path"]) == source, "superseded is a pointer move, not a deletion"
+
+    twin = db.conn.execute(
+        "insert into adapters(site_id, adapter_version, hosts_json, state, source, created_at, diff_path) "
+        "values(?,?,?,?,?,?,?)",
+        (site, "9.9.9", "[]", "active", "manual", 1.0, second["path"]),
+    )
+    assert twin.rowcount == 1
+    cfg = Config(db_path=db.path, store_root=str(tmp_path / "store"), adapter_dir=str(tmp_path / "adapters"))
+    check = doctor.check_adapter_registry(cfg, db, store)
+    assert check.state == doctor.FAIL and site in check.detail, (
+        "a database with two active rows for one site has to be shouted about, because the doctor is the "
+        "only place an operator learns that the guest and the table disagree"
+    )
 
 
 def test_activated_adapter_reaches_the_guest_by_digest(pipe):

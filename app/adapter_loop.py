@@ -704,8 +704,9 @@ def probe_and_queue(db: DB, vm: VMClient | None, *, novel_id: int, url: str, sit
     Shared with `POST /api/novels` deliberately: an adapter that was drafted for a URL and a probe of
     that same URL are the same two facts, and two implementations of them is two places to be wrong.
     """
+    repo.set_novel_adapter(db, novel_id, site_id)
     if vm is None:
-        jobs_enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter_id": site_id})
+        jobs_enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": site_id})
         repo.set_novel_state(db, novel_id, "queued", error=None, progress="adapter installed, no VM to probe")
         db.event("adapter", f"{site_id} active; novel queued without a probe", novel_id=novel_id)
         return {"ok": True, "probed": False, "site_id": site_id}
@@ -735,7 +736,7 @@ def probe_and_queue(db: DB, vm: VMClient | None, *, novel_id: int, url: str, sit
             url=c.get("url"),
             kind=c.get("kind") or "chapter",
         )
-    jobs_enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "mode": "bulk", "adapter_id": site_id})
+    jobs_enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "mode": "bulk", "adapter": site_id})
     repo.set_novel_state(db, novel_id, "queued", progress=f"adapter {site_id} drafted and probed")
     db.event(
         "adapter",

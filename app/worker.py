@@ -560,7 +560,14 @@ class Worker:
                 # guest refuses to guess which adapter owns a URL, so a scrape that omitted
                 # it would work only while exactly one adapter matches the host — and two
                 # adapters for one site (www and the mobile mirror) is the normal case.
-                adapter=job.payload.get("adapter") or (novel["adapter_id"] if novel else None),
+                # Either key, because the pipeline wrote one and the worker read the other for a whole
+                # release: the adapter went out unnamed and the guest guessed by host, which is the one
+                # thing rule 16 says it must never have to do. Both spellings work; `adapter` is the name.
+                adapter=(
+                    job.payload.get("adapter")
+                    or job.payload.get("adapter_id")
+                    or (novel["adapter_id"] if novel else None)
+                ),
                 mode=mode,
                 chapters=chapters,
                 # Pages per visit; 0 in the setting means "fetch everything the site lists".
