@@ -40,20 +40,23 @@ done
 [ "$missing" = "0" ] || { echo ".env is incomplete: setup will not guess a path or an address" >&2; exit 2; }
 
 # --- packages -------------------------------------------------------------------------
-if command -v apt-get >/dev/null; then
-  INSTALL=(apt-get install -y)
-  PKGS=(qemu-kvm libvirt-daemon-system libvirt-clients iproute2 curl rsync python3 python3-venv)
-elif command -v dnf >/dev/null; then
-  INSTALL=(dnf -y install)
-  PKGS=(qemu-kvm libvirt libvirt-client iproute curl rsync python3)
-elif command -v pacman >/dev/null; then
-  # The dev box is Arch, and a setup script that silently prints "do it by hand" there is a script that
-  # is never tested until it is being run on the machine that matters.
-  INSTALL=(pacman -Syu --noconfirm)
-  PKGS=(qemu-desktop libvirt iproute2 curl rsync python)
+# Host and server are both Arch-family (the server runs CachyOS), so there is one package manager here,
+# not a try-everything ladder: an apt branch in a script that only ever runs under pacman is a branch
+# nobody tests, and the guest image is Arch too (`deploy/guest/build.sh` bootstraps an Arch root), so the
+# stack agrees on one distro family on purpose.
+#   dnsmasq — libvirt's default network is what answers the guest's DNS at the host address; without it
+#             the box boots, resolves nothing, and every scrape fails somewhere far from here.
+#   ufw     — not installed by default on Arch, and RUNBOOK step 3 is written in `ufw` terms.
+if ! command -v pacman >/dev/null; then
+  echo "no pacman: this script assumes the Arch-family host the RUNBOOK describes." >&2
+  echo "Install qemu-desktop, libvirt, dnsmasq, ufw, iproute2, curl, rsync, python by hand," >&2
+  echo "then continue at RUNBOOK step 3." >&2
+  PKGS=()
 else
-  echo "  no apt-get or dnf: install qemu/kvm, libvirt, iproute2, curl, rsync by hand" >&2; PKGS=()
+  INSTALL=(pacman -Syu --noconfirm)
+  PKGS=(qemu-desktop libvirt dnsmasq ufw iproute2 curl rsync python)
 fi
+
 if [ "${#PKGS[@]}" -gt 0 ]; then
   need_root "package install"
   # shellcheck disable=SC2068
@@ -93,6 +96,18 @@ fi
 # `ufw status numbered`.
 HOST_IF="virbr0"
 if command -v virsh >/dev/null; then
+  # Arch ships libvirt with no default network defined-and-started, and `virsh net-autostart` is not the
+  # install default: a reboot later, virbr0 has no address, the guest gets no lease, and the queue stalls
+  # on a box that looks healthy. Idempotent, so this is also the repair.
+  need_root "libvirt default network"
+  if ! virsh net-info default 2>/dev/null | grep -qi 'Active:.*yes'; then
+    run virsh net-define /etc/libvirt/qemu/networks/default.xml || true
+    run virsh net-start default
+    run virsh net-autostart default
+  else
+    echo "  libvirt default network active"
+  fi
+  run systemctl enable --now libvirtd
   HOST_IP="$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 | cut -d/ -f1 || true)"
   GUEST_NET="$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 || true)"
 else HOST_IP=""; GUEST_NET=""; fi
