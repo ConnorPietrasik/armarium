@@ -12,6 +12,9 @@ import getpass
 import json
 import os
 
+import pytest
+
+from app.doctor import check_disk
 from app.doctor import check_worker as doctor_check_worker
 from app.doctor_host import (
     _fwd_rule_present,
@@ -23,6 +26,7 @@ from app.doctor_host import (
     check_state_dirs,
     check_systemd_unit,
     check_ufw,
+    check_ui_edge_rule,
     check_unit_state_paths,
     check_vm_boot_unit,
     check_vm_egress_rule,
@@ -112,6 +116,37 @@ UFW_WITHOUT_RULES = """Status: active
 To                         Action      From
 --                         ------      ----
 22/tcp                     ALLOW IN    any
+"""
+
+#: The RUNBOOK's `ui-edge` rule — Traefik's container into a host process — in the printing plain
+#: `ufw status` gives, which is what `deploy/setup.sh` reads. This is the shape Portcullis ships for its
+#: own host-resident service (`allow from <edge subnet> to 172.17.0.1 port 8010 proto tcp`).
+UFW_EDGE_RULE = """Status: active
+
+To                         Action      From
+--                         ------      ----
+8790/tcp                   ALLOW       172.18.0.0/16                # armarium UI from the edge network
+8791/tcp on virbr0         ALLOW IN    192.168.122.0/24             # armarium: submits home
+"""
+
+#: The same rule naming the subnet the edge used to be on. Portcullis's doctor fails on exactly this shape
+#: ("allow from 172.17.0.0/16 to 172.17.0.1 port 8010 when docker edge is on a different range"), because a
+#: stale rule is a second way in that reads as configured.
+UFW_EDGE_RULE_STALE = """Status: active
+
+To                         Action      From
+--                         ------      ----
+8790/tcp                   ALLOW       172.17.0.0/16                # armarium UI from the edge network
+"""
+
+#: A rule for the UI port with nothing on the From column: the shape that removes the only gate the app
+#: applies to itself, and the one an operator reaches for when the scoped rule 502s and they want that to
+#: stop. The agent-concurrency of it is invisible; the edge credential is the only thing left.
+UFW_EDGE_RULE_WIDE = """Status: active
+
+To                         Action      From
+--                         ------      ----
+8790/tcp                   ALLOW IN    Anywhere                     # armarium UI
 """
 
 NET_XML = "<network><ip address='192.168.122.1' netmask='255.255.255.0'><dhcp/></ip></network>"
@@ -287,10 +322,16 @@ def test_a_rule_is_matched_by_port_and_interface_not_by_line_shape():
         "`br0` is a substring of `virbr0`: the interface is matched as a word or the doctor certifies"
         " an interface this box does not have"
     )
-    assert _rule_present(
-        ["192.168.122.9 8791/tcp on virbr0   ALLOW IN   any   # written for 172.17.0.1"],
-        8791, "virbr0", "tcp", "172.17.0.1",
-    ) is False, "a comment is prose somebody typed; the destination is matched in the To column"
+    assert (
+        _rule_present(
+            ["192.168.122.9 8791/tcp on virbr0   ALLOW IN   any   # written for 172.17.0.1"],
+            8791,
+            "virbr0",
+            "tcp",
+            "172.17.0.1",
+        )
+        is False
+    ), "a comment is prose somebody typed; the destination is matched in the To column"
 
 
 def test_both_real_printings_pass_the_firewall_checks():
@@ -329,27 +370,139 @@ def test_the_shell_helper_and_the_doctor_answer_the_firewall_the_same_way():
     from pathlib import Path
 
     helper = Path(__file__).resolve().parents[2] / "deploy" / "ufw_rule.sh"
-    for shape in (UFW_PLAIN_STATUS, UFW_VERBOSE_STATUS, UFW_ROUTE_ALLOW_ONLY, UFW_WITHOUT_RULES):
+    for shape in (
+        UFW_PLAIN_STATUS,
+        UFW_VERBOSE_STATUS,
+        UFW_ROUTE_ALLOW_ONLY,
+        UFW_WITHOUT_RULES,
+        UFW_EDGE_RULE,
+        UFW_EDGE_RULE_STALE,
+        UFW_EDGE_RULE_WIDE,
+    ):
         lines = shape.splitlines()
-        for port, proto, iface, dest in (
-            (53, "udp", "virbr0", ""),
-            (53, "tcp", "virbr0", "192.168.122.1"),
-            (53, "udp", "virbr0", "10.0.0.1"),
-            (8791, "tcp", "virbr0", "192.168.122.1"),
-            (8791, "tcp", "virbr0", "172.17.0.1"),
-            (8791, "tcp", "br0", ""),
-            (22, "tcp", "virbr0", ""),
+        for port, proto, iface, dest, src in (
+            (53, "udp", "virbr0", "", ""),
+            (53, "tcp", "virbr0", "192.168.122.1", ""),
+            (53, "udp", "virbr0", "10.0.0.1", ""),
+            (8791, "tcp", "virbr0", "192.168.122.1", ""),
+            (8791, "tcp", "virbr0", "172.17.0.1", ""),
+            (8791, "tcp", "br0", "", ""),
+            (22, "tcp", "virbr0", "", ""),
+            # the UI rule: no interface to name, and the source range is the whole question
+            (8790, "tcp", "", "", "172.18.0.0/16"),
+            (8790, "tcp", "", "", "172.17.0.0/16"),
+            (8790, "tcp", "", "", "10.20.0.0/24"),
+            (8790, "tcp", "", "192.168.122.1", "172.18.0.0/16"),
+            (8791, "tcp", "virbr0", "192.168.122.1", "192.168.122.0/24"),
         ):
-            want = _rule_present(lines, port, iface, proto, dest or None)
-            argv = [str(helper), "--port", str(port), "--proto", proto, "--iface", iface]
+            want = _rule_present(lines, port, iface or None, proto, dest or None, src or None)
+            argv = [str(helper), "--port", str(port), "--proto", proto]
+            if iface:
+                argv += ["--iface", iface]
             if dest:
                 argv += ["--dest", dest]
+            if src:
+                argv += ["--from", src]
             got = subprocess.run(argv, input=shape, capture_output=True, text=True)
             assert got.returncode in (0, 1), got.stderr
             assert (got.returncode == 0) is want, (
-                f"{helper.name} and _rule_present disagree on {port}/{proto} {iface} -> {dest or 'any'}"
+                f"{helper.name} and _rule_present disagree on {port}/{proto}"
+                f"{(' ' + iface) if iface else ''} -> {dest or 'any'} from {src or 'any'}"
                 f" (shell={got.returncode}, doctor={want})"
             )
+
+
+def test_the_edge_container_needs_its_own_ingress_rule_and_nothing_wrote_it():
+    """Traefik is a container and the app is a host process, so a request for the public hostname is a
+    connection from the docker segment into a `DROP` INPUT chain — the same reason the guest's two rules
+    exist, pointing the other way. Portcullis ships exactly such a rule for its own host-resident service
+    (`allow from <edge subnet> to 172.17.0.1 port 8010 proto tcp`) over this same network, and its doctor
+    fails when that rule is missing, so "the panel admits the containers, it will admit this one" was never
+    going to be true. What this check exists to name is a 502 with nothing in the app's log and a
+    `/healthz` that answers from the host: `ui-edge` and the route look identical from every screen this
+    app has, and only one of them is a firewall."""
+    cfg = Config(bind="172.18.0.1", port=8790, edge_subnet="172.18.0.0/16", edge_key="k" * 40)
+    shape = "ok"
+
+    def run(argv):
+        cmd = " ".join(argv)
+        if "docker network inspect" in cmd:
+            return 0, "172.18.0.0/16\n"
+        if "ufw status" in cmd:
+            return 0, {"ok": UFW_EDGE_RULE, "stale": UFW_EDGE_RULE_STALE, "wide": UFW_EDGE_RULE_WIDE}[shape]
+        return (-1, f"{argv[0]} is not installed here")
+
+    for shape, state, needle in (
+        ("ok", "ok", "172.18.0.0/16"),
+        ("stale", "fail", "not the edge segment"),
+        ("wide", "fail", "Anywhere"),
+    ):
+        out = check_ui_edge_rule(run, cfg)
+        assert out.state == state, (shape, out.detail)
+        assert needle in out.detail, (shape, out.detail)
+
+
+def test_the_edge_rule_is_not_asked_of_a_box_that_refuses_the_edge_by_binding_loopback():
+    """Before step 6 the app *must* be loopback-only (rule 1, and `main.build` enforces it), and a red
+    firewall line in that state teaches an operator to ignore the doctor. Same reasoning as
+    `check_ufw_submit_port`, which skips rather than fails when there is no address it can name."""
+    out = check_ui_edge_rule(lambda argv: (0, UFW_EDGE_RULE), Config(bind="127.0.0.1", port=8790))
+    assert out.state == "skip", out.detail
+    assert "the app binds 127.0.0.1" in out.detail and "the bind, not the firewall" in out.detail
+
+    # a doctor run without root cannot read the firewall, and "I could not look" must not read as "no rule"
+    out = check_ui_edge_rule(
+        lambda argv: (1, "ERROR: could not run iptables: run me as root"),
+        Config(bind="172.18.0.1", port=8790, edge_subnet="172.18.0.0/16", edge_key="k" * 40),
+    )
+    assert out.state == "skip" and "root" in out.detail, out.detail
+
+    # and a box where ufw says it is off, with a bind that is meant to be routed: "off" is not a rule, and
+    # the docker defaults could be allowing the edge today and not after the next reboot
+    out = check_ui_edge_rule(
+        lambda argv: (0, "Status: inactive"),
+        Config(bind="172.18.0.1", port=8790, edge_subnet="172.18.0.0/16", edge_key="k" * 40),
+    )
+    assert out.state == "warn" and "inactive" in out.detail, out.detail
+
+
+def test_the_edge_range_comes_from_docker_when_docker_answers_and_from_the_env_when_it_does_not():
+    """This fleet's `edge` network sits on an *auto*-subnet, so the range `ARMARIUM_EDGE_SUBNET` ships with
+    (docker0's) is not necessarily the range the proxy is on. Asking docker first is the difference between
+    a rule that admits Traefik and a rule scoped to a network nobody lives on — and the check says which of
+    the two it believed, because a rule that admits nobody reads as configured."""
+    cfg = Config(bind="172.18.0.1", port=8790, edge_subnet="172.17.0.0/16", edge_key="k" * 40)
+    seen: list[str] = []
+
+    def run(argv):
+        cmd = " ".join(argv)
+        seen.append(cmd)
+        if "docker network inspect" in cmd:
+            return 0, "172.18.0.0/16\n"
+        return (0, UFW_EDGE_RULE) if "ufw status" in cmd else (-1, "absent")
+
+    out = check_ui_edge_rule(run, cfg)
+    assert out.state == "ok", out.detail
+    assert "the live 'edge' network" in out.detail, out.detail
+    assert not any("172.17.0.0/16" in c for c in seen), "the env range must not be consulted at all"
+
+    def no_docker(argv):
+        cmd = " ".join(argv)
+        if "docker network inspect" in cmd:
+            return 1, "Error: No such network: edge"
+        return (0, UFW_EDGE_RULE_STALE) if "ufw status" in cmd else (-1, "absent")
+
+    # a box where docker has no such network (or is not installed) falls back to the env, and the report
+    # has to say so: the number it is holding is a guess the operator wrote, not a fact about the kernel
+    env_only = Config(bind="172.18.0.1", port=8790, edge_subnet="172.19.0.0/16", edge_key="k" * 40)
+    out = check_ui_edge_rule(no_docker, env_only)
+    assert out.state == "fail", out.detail
+    assert "ARMARIUM_EDGE_SUBNET" in out.detail, out.detail
+
+    # and with neither source there is no range to require, which is a skip and not a red line
+    blind = Config(bind="172.18.0.1", port=8790, edge_subnet="", edge_key="k" * 40)
+    out = check_ui_edge_rule(no_docker, blind)
+    assert out.state == "skip" and "no edge range" in out.detail, out.detail
 
 
 # --- who owns the state ------------------------------------------------------
@@ -480,8 +633,12 @@ ROUTED_ALLOW = "Status: active\n\nDefault: deny (incoming), allow (outgoing), al
 def test_the_egress_rule_is_a_forward_rule_for_this_guest_and_nothing_else():
     run = stub(**{"ufw status verbose": (0, ROUTED_ALLOW), "ufw status": (0, UFW_GUEST_EGRESS)})
     assert check_vm_egress_rule(run, vm_ip="192.168.122.91").state == "ok"
-    off = stub(**{"ufw status verbose": (0, "Default: deny (incoming), allow (outgoing), deny (routed)"),
-                  "ufw status": (0, UFW_INGRESS_ONLY)})
+    off = stub(
+        **{
+            "ufw status verbose": (0, "Default: deny (incoming), allow (outgoing), deny (routed)"),
+            "ufw status": (0, UFW_INGRESS_ONLY),
+        }
+    )
     got = check_vm_egress_rule(off, vm_ip="192.168.122.91")
     assert got.state == "fail" and "192.168.122.91" in got.detail
     assert "route allow" in got.detail and "default allow routed" in got.detail, (
@@ -559,8 +716,14 @@ def test_the_guest_is_started_again_after_a_reboot():
     """`enabled` is the only word that means the guest comes back; libvirt's own autostart fires too
     early for it to be the answer, and a `shut off` domain after a reboot reads as a busy queue."""
     assert check_vm_boot_unit(stub(**{"is-enabled": (0, "enabled")})).state == "ok"
-    missing = stub(**{"is-enabled": (4, "Failed to get unit file state for armarium-vm-boot.service: "
-                                     "No such file or directory")})
+    missing = stub(
+        **{
+            "is-enabled": (
+                4,
+                "Failed to get unit file state for armarium-vm-boot.service: No such file or directory",
+            )
+        }
+    )
     c = check_vm_boot_unit(missing)
     assert c.state == "fail" and "setup.sh" in c.detail, c.detail
     assert "shut off" in c.detail
@@ -603,13 +766,11 @@ def test_the_doctor_does_not_create_the_database_it_is_only_asked_about(tmp_path
     cfg = Config(db_path=str(tmp_path / "armarium.sqlite3"))
     db, missing = open_reported_db(cfg)
     assert missing is not None and missing.state == "warn", (
-        "\"not yet\" is the state a fresh install is in when the doctor is first run, so it is said "
+        '"not yet" is the state a fresh install is in when the doctor is first run, so it is said '
         "and not failed — but it is never silently fixed by creating the file as the wrong user"
     )
     assert "systemctl start" in missing.detail
-    assert not (tmp_path / "armarium.sqlite3").exists(), (
-        "the doctor created the database the service owns"
-    )
+    assert not (tmp_path / "armarium.sqlite3").exists(), "the doctor created the database the service owns"
     assert db.conn.execute("select 1").fetchone()[0] == 1, "the other checks still get a database"
 
     db_file = tmp_path / "armarium.sqlite3"
@@ -663,10 +824,98 @@ def test_ufw_submit_port_is_asked_about_the_address_the_app_will_use():
     """`host_checks` passes the derived submit host down, or the check answers a question nobody asked."""
     cfg = Config(bind="172.17.0.1", submit_port=8791, vm_ip="192.168.122.91")
     run = stub(**{"ufw status": (0, UFW_SUBMIT_VIRBR0_GATEWAY), "ufw status verbose": (0, "")})
-    names = {c.name: c for c in check_ufw(
-        run, submit_port=cfg.submit_port, submit_dest=cfg.submit_url()[0].split("://", 1)[-1].rsplit(":", 1)[0]
-    )}
+    names = {
+        c.name: c
+        for c in check_ufw(
+            run,
+            submit_port=cfg.submit_port,
+            submit_dest=cfg.submit_url()[0].split("://", 1)[-1].rsplit(":", 1)[0],
+        )
+    }
     assert names["ufw_submit_port"].state == "fail"
     assert "172.17.0.1" in names["ufw_submit_port"].detail
     bound = check_ufw(run, submit_port=cfg.submit_port, submit_dest="192.168.122.1")
     assert {c.name: c.state for c in bound}["ufw_submit_port"] == "ok"
+
+
+def test_the_manifest_is_found_in_the_checkout_and_not_beside_the_env_file(tmp_path):
+    """`ARMARIUM_REPO` is a directory and `ARMARIUM_REPO_ENV` is a file, and a server that keeps its
+    secrets outside the checkout (`setup.sh --env /etc/armarium/armarium.env`, the RUNBOOK's shape) puts
+    them in two different places. Deriving one from the other sent this check looking for
+    `/etc/deploy/guest/images/manifest.json`, where it SKIPs — so the address baked into the guest's disk
+    went un-compared against the address the app dials, which is rule 40's own failure wearing a skip: the
+    domain reports `running` and every dispatch to it times out."""
+    images = tmp_path / "checkout" / "deploy" / "guest" / "images"
+    images.mkdir(parents=True)
+    (images / "manifest.json").write_text(
+        json.dumps({"image_version": "0.2.13", "guest": {"addr": "192.168.122.91"}})
+    )
+    secrets = tmp_path / "etc" / "armarium"
+    secrets.mkdir(parents=True)
+    (secrets / "armarium.env").write_text("ARMARIUM_VM_IP=192.168.122.91\n")
+
+    cfg = Config(
+        vm_ip="192.168.122.91", repo_env=str(secrets / "armarium.env"), repo_dir=str(tmp_path / "checkout")
+    )
+    found = check_guest_image_address(cfg)
+    assert found.state == "ok", found.detail
+    assert str(images / "manifest.json") in found.detail, "and it names the manifest it read (rule 56)"
+
+    # the same settings without the checkout named: the old behaviour, a skip that reads as "no image here"
+    blind = check_guest_image_address(Config(vm_ip="192.168.122.91", repo_env=str(secrets / "armarium.env")))
+    assert blind.state == "skip"
+    assert "ARMARIUM_REPO" in blind.detail, "and the reason says which knob to set"
+
+
+def test_the_edge_key_check_says_which_silence_it_is_hearing(tmp_path):
+    """`not readable here` about a file that does not exist sends an operator to `chmod`, on the wrong
+    file, on a box that has not merged the panel fragments yet — and this is the only check that answers
+    the question a first deploy cannot answer for itself, so it has to name which of the two files is
+    missing and which is merely private."""
+    from app.doctor import check_edge_key
+
+    present = tmp_path / "armarium.env"
+    present.write_text("ARMARIUM_EDGE_KEY=abc123\n")
+    away = tmp_path / "no-such-panel.env"
+
+    missing = check_edge_key(Config(edge_key="abc123", panel_env=str(away), repo_env=str(present)))
+    assert missing.state == "skip"
+    assert "no such file" in missing.detail and str(away) in missing.detail
+    assert str(present) not in missing.detail, "the file that is there is not part of the reason"
+
+    private = tmp_path / "panel.env"
+    private.write_text("ARMARIUM_EDGE_KEY=abc123\n")
+    private.chmod(0o000)
+    try:
+        private.read_text()
+    except PermissionError:
+        pass
+    else:
+        pytest.skip("running as a user that permissions cannot refuse")
+    hidden = check_edge_key(Config(edge_key="abc123", panel_env=str(private), repo_env=str(present)))
+    assert hidden.state == "skip"
+    assert "not readable" in hidden.detail and str(private) in hidden.detail
+    private.chmod(0o644)
+
+
+def test_a_store_that_cannot_grow_is_a_failing_deployment(tmp_path):
+    """`disk_space`: judged against a floor the caller names, because the box has whatever it has.
+
+    The store is immutable for the life of a novel (rule 4) and a fix round writes a new candidate instead
+    of editing one, so the tree only grows; nothing truncates a chapter to fit (rule 12). A full disk is
+    therefore a *failed job that already spent its model tokens*, reported as a translation problem, and
+    `/healthz` had been printing the raw number next to no threshold for months. `fail` is reserved for a
+    box that claims to be the server (rule 40), so the same reading is amber under `--local`.
+    """
+    from app.store import Store
+
+    store = Store.open(tmp_path / "store")
+    assert check_disk(Config(min_free_gb=1), store).state == "ok"
+    assert "floor 1 GB" in check_disk(Config(min_free_gb=1), store).detail
+    tight = check_disk(Config(min_free_gb=100_000), store)
+    assert tight.state == "fail" and "Purge an archived novel" in tight.detail
+    assert check_disk(Config(min_free_gb=100_000), store, server=False).state == "warn"
+    # A floor of 0 is not a very strict floor; it is the operator saying "do not judge this", and it says
+    # so rather than passing. A store that does not exist yet is measured by nothing.
+    assert check_disk(Config(min_free_gb=0), store).state == "skip"
+    assert check_disk(Config(min_free_gb=1), Store.open(tmp_path / "nothing", create=False)).state == "skip"

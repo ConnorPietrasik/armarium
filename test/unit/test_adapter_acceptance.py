@@ -14,6 +14,7 @@ be written against.
 from __future__ import annotations
 
 import base64
+import json
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from adapters.base import Fetched
 # the same modules as text through the acceptance battery. If the two ever disagree, the directory is
 # lying about what is shipped.
 from adapters.examples.shape_a import ShapeAAdapter
+from app import guest_evidence
 from app.fetch import HttpFetcher
 from app.pacing import Pacer
 from app.scrape_contract import accept_adapter, collect_evidence
@@ -269,3 +271,75 @@ def test_an_adapter_that_finds_no_novel_is_refused(evidence_a):
     out = accept_adapter(gutted, evidence_a["pages"], seed_url=seed, site_id="shape_a")
     assert not out["ok"]
     assert any(f["kind"] == "identity" for f in out["findings"]), out["findings"]
+
+
+def test_the_isolated_check_says_exactly_what_the_in_process_one_says(evidence_a):
+    """The default runs a draft in a child process; this is the proof that it is the *same* check.
+
+    `run_check` isolates by default now, because what it executes is machine-generated source and the
+    process that would otherwise execute it is the app, holding the edge credential, the machine token
+    and the model key. A sandbox nobody compared to the thing it replaced is exactly the kind of change
+    that quietly grades every draft as a hang for a week. So: same bytes, same seed, both modes, one
+    answer — including the *refusal* answer, because a child that could only reproduce a pass would
+    prove nothing about the findings the pipeline reads.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    good = guest_evidence.run_check(SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a")
+    assert good["ok"], good["findings"]
+    assert good == guest_evidence.run_check(
+        SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False
+    ), "the two modes disagree about a passing draft"
+
+    gutted = _broken(
+        SHAPE_A_SOURCE,
+        "        return ProbeResult(meta, tuple(chapters), bulk_links, tuple(warnings))",
+        "        return ProbeResult(meta, (), bulk_links, tuple(warnings))",
+    )
+    bad = guest_evidence.run_check(gutted, evidence_a["pages"], url=seed, site_id="shape_a")
+    assert not bad["ok"] and any(f["blocking"] for f in bad["findings"]), bad
+    assert bad == guest_evidence.run_check(
+        gutted, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False
+    ), f"the two modes disagree about a failing draft: {bad['findings']}"
+
+
+def test_a_draft_that_loops_is_answered_in_both_modes(evidence_a):
+    """The bound is the other half of why this is safe to run at all, so it has to survive isolation."""
+    looping = SHAPE_A_SOURCE.replace(
+        "    def matches(self, url: str) -> bool:",
+        "    def matches(self, url: str) -> bool:\n        _spin = [i * 3 for i in range(120_000_000)]\n"
+        "        del _spin\n",
+        1,
+    )
+    for isolated in (True, False):
+        out = guest_evidence.run_check(
+            looping,
+            evidence_a["pages"],
+            url=evidence_a["pages"][0]["url"],
+            site_id="shape_a",
+            timeout_s=2.0,
+            isolated=isolated,
+        )
+        assert not out["ok"] and any(f["kind"] == "hang" for f in out["findings"]), (isolated, out)
+
+
+def test_the_check_child_is_handed_none_of_the_app_secrets(monkeypatch):
+    """The child's environment is the whole point of the subprocess, so it is tested as a control.
+
+    Asserted on the values and not only the names: an env built by copying `os.environ` and deleting a
+    few keys would pass a name check the first time somebody adds a secret, and the thing being kept out
+    of the room is a credential, not a spelling.
+    """
+    for name, value in (
+        ("ARMARIUM_EDGE_KEY", "edge-credential"),
+        ("ARMARIUM_SUBMIT_TOKEN", "machine-credential"),
+        ("ARMARIUM_LLM_API_KEY", "model-credential"),
+        ("ARMARIUM_DB", "/somewhere/armarium.sqlite3"),
+    ):
+        monkeypatch.setenv(name, value)
+    env = guest_evidence._child_env()
+    assert not [k for k in env if k.startswith("ARMARIUM_")], sorted(env)
+    for secret in ("edge-credential", "machine-credential", "model-credential", "armarium.sqlite3"):
+        assert secret not in json.dumps(env), f"{secret} rode into the child's environment"
+    assert env.get("PYTHONPATH"), (
+        "the child cannot import the contract without it, and then every check hangs"
+    )

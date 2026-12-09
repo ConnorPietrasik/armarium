@@ -339,7 +339,11 @@ nft --file "$RULESET"
 chown root:armarium "$STATE_DIR"
 chmod 0750 "$STATE_DIR"
 RULES="$(nft -nn list table inet armarium)"
-POLICY_OUT="$(printf '%s\n' "$RULES" | sed -n 's/.*hook output.*policy \([a-z]*\).*/\1/p' | head -1)"
+# `sed -n '1p'`, not `head -1`: this file is `set -euo pipefail`, so `head` closing the pipe early
+# kills its writer with SIGPIPE, which makes the *pipeline* failed — and an assignment takes its
+# command substitution's status, so `set -e` would end the firewall installer right here: no ruleset
+# installed, and the unit still reporting success. `sed -n '1p'` reads everything and never exits early.
+POLICY_OUT="$(printf '%s\n' "$RULES" | sed -n 's/.*hook output.*policy \([a-z]*\).*/\1/p' | sed -n '1p')"
 # An allowance on 80/443 that is not tied to the proxy's uid would be a hole in the whole
 # design, so it is reported rather than assumed away.
 DIRECT="$(printf '%s\n' "$RULES" | grep -E 'tcp dport' | grep -vE 'meta skuid' | grep -cE '\b(80|443)\b' || true)"

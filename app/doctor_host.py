@@ -14,7 +14,10 @@ five have made a deployment look healthy while it did nothing:
   * the host firewall. With UFW at `INPUT DROP` the guest pings the host and every TCP connect to it
     times out, and guest DNS is a packet *to* the host's resolver: a missing `allow ... on virbr0` rule
     looks like a broken site, twice, with the same timeout. `route allow` looks even more right and
-    matches nothing, because this traffic is delivered to the host and not forwarded through it.
+    matches nothing, because this traffic is delivered to the host and not forwarded through it. The same
+    chain drops the *other* direction that matters — Traefik's container to the app's UI port — because a
+    host process behind a container proxy is still an INPUT connection, and the panel ships exactly such a
+    rule for its own API.
   * who owns the state. A store root-owned 0700 and a service user that cannot write its own database is
     a service that starts, binds both ports and fails its first job.
 
@@ -166,23 +169,25 @@ def check_guest_image_address(cfg: Config, *, domain: str = GUEST_DOMAIN) -> Che
     that owns no address the app is dialling - and `guest_domain` above reports `running`, which is
     true, while every dispatch to it times out. This is the one place the two facts meet.
 
-    The manifest sits in a checkout, and the doctor uses the one `.env` names (`cfg.repo_env`, which on
-    the server is the deployment) rather than the tree it happens to be running out of: a check that
-    silently read whatever image was lying around the developer's machine would answer different
-    questions on different boxes, which is the failure rule 18 exists to prevent. On a dev box that is
-    not the installed layout, set `ARMARIUM_REPO_ENV=$PWD/.env` and the check comes alive.
+    The manifest sits in a **checkout** (`ARMARIUM_REPO`, which `deploy/doctor.sh` sets to the tree it is
+    running in), and falls back to the directory beside `ARMARIUM_REPO_ENV` — which is the same place in
+    the installed layout, where the deployment's env file is the checkout's own `.env`, and a different one
+    as soon as `setup.sh --env /etc/armarium/armarium.env` keeps the secrets elsewhere. Guessing a third
+    place is not allowed: a check that read whatever image was lying around the machine would answer
+    different questions on different boxes, which is the failure rule 18 exists to prevent. What it read is
+    in the message either way, so a green line names its source (rule 56's lesson).
     """
     env = (cfg.vm_ip or "").strip()
     if not env:
         return Check("guest_image_address", SKIP, "ARMARIUM_VM_IP is not configured")
-    repo_dir = os.path.dirname(cfg.repo_env or "")
+    repo_dir = (cfg.repo_dir or "").strip() or os.path.dirname(cfg.repo_env or "")
     manifest = os.path.join(repo_dir, "deploy", "guest", "images", "manifest.json") if repo_dir else ""
     if not manifest or not os.path.isfile(manifest):
         return Check(
             "guest_image_address",
             SKIP,
-            f"no image manifest at {manifest or '(no ARMARIUM_REPO_ENV)'}: build the guest (`make guest`) "
-            "and point ARMARIUM_REPO_ENV at the checkout it was built from, or this stays unchecked",
+            f"no image manifest at {manifest or '(no ARMARIUM_REPO)'}: build the guest (`make guest`) "
+            "and point ARMARIUM_REPO at the checkout it was built from, or this stays unchecked",
         )
     try:
         with open(manifest, encoding="utf-8") as fh:
@@ -266,16 +271,23 @@ def _to_column(line: str) -> str:
     return "" if action is None else text[: action.start()].strip()
 
 
-def _rule_present(
-    lines: list[str], port: int | str, iface: str, proto: str = "", dest: str = ""
-) -> bool:
-    """A line that allows *something to this port on this interface*, in whichever order ufw prints them.
+def _rule_sources(
+    lines: list[str], port: int | str, iface: str = "", proto: str = "", dest: str = ""
+) -> list[str]:
+    """The `From` column of every ingress allow line for this port, as ufw printed it.
+
+    One parse for both questions the doctor asks of the firewall — "is there such a rule" and "what does
+    it admit" — because a matcher that answers only yes/no cannot tell a missing rule from a rule scoped
+    to the wrong segment, and those two have different fixes and look identical in `ufw status`.
 
     Deliberately tolerant of column order and of `53/tcp` versus a bare `53` (which is both protocols),
     because matching one exact printing is how a check starts passing on a box whose output changed shape.
-    The question is only ever "is there a rule for this port, on virbr0, for this protocol" — and the
-    protocol part is answered honestly: a line for `53/tcp` does not satisfy a query for `53/udp`, which
-    is the mistake that leaves guest DNS dead while the rule for it looks present.
+    The protocol part is answered honestly: a line for `53/tcp` does not satisfy a query for `53/udp`,
+    which is the mistake that leaves guest DNS dead while the rule for it looks present.
+
+    `iface` is a requirement only when it is named: the two rules the guest needs arrive on `virbr0`, but
+    the rule the edge needs arrives on whichever docker bridge Traefik lives on, and its name is not
+    stable across hosts (and is a substring trap: `br0` inside `virbr0`).
 
     `dest` is answered the same way when it is given: the guest's packets are addressed to the address the
     app told it to come back to (`Config.submit_url()`), so a rule scoped to a *different* destination is
@@ -288,17 +300,43 @@ def _rule_present(
     token = re.compile(rf"(?:^|[\s,]){re.escape(str(port))}(?:/(?:{re.escape(proto)}|any))?(?:$|[\s,])")
     # The interface is matched as a whole word too: `br0` is a substring of `virbr0`, and a matcher that
     # ignores the boundary answers "present" about an interface this box does not have.
-    iface_re = re.compile(rf"(?:^|[^a-z0-9]){re.escape(iface.lower())}(?:$|[^a-z0-9])")
+    iface_re = (
+        re.compile(rf"(?:^|[^a-z0-9]){re.escape(iface.lower())}(?:$|[^a-z0-9])") if iface else None
+    )
+    found: list[str] = []
     for line in lines:
         low = line.split("#", 1)[0].lower()
         to = _to_column(line)
-        if not to or not iface_re.search(low):
+        if not to or (iface_re is not None and not iface_re.search(low)):
             continue
         if dest and dest.lower() not in low:
             continue
-        if token.search(to):
-            return True
-    return False
+        if not token.search(to):
+            continue
+        action = _ALLOW_ACTION.search(low)
+        # Everything after the action word is the From column: `ufw status verbose` inserts a bare `in`
+        # there and the line may end `on <iface>`; a `/32` prints as the bare address.
+        rest = low[action.end() :].strip() if action else ""
+        rest = re.sub(r"^in\s+", "", rest)
+        found.append(re.sub(r"\s+on\s+\S+\s*$", "", rest).strip())
+    return found
+
+
+def _rule_present(
+    lines: list[str], port: int | str, iface: str = "", proto: str = "", dest: str = "", src: str = ""
+) -> bool:
+    """A line that allows *something to this port* — on this interface, from this network, when named.
+
+    `src` is matched in the From column as a whole field, so a rule admitting `172.17.0.0/16` does not
+    answer a question about `172.18.0.0/16` (the two are one digit apart and the panel's own doctor has a
+    check for exactly that drift: a rule scoped to a stale subnet is a port that is closed while the
+    firewall looks configured).
+    """
+    sources = _rule_sources(lines, port, iface, proto, dest)
+    if not src:
+        return bool(sources)
+    want = re.compile(rf"(?:^|[\s,]){re.escape(src.lower())}(?:$|[\s,])")
+    return any(want.search(s) for s in sources)
 
 
 def _fwd_rule_present(lines: list[str], ip: str) -> bool:
@@ -422,6 +460,129 @@ def check_ufw(
         ),
     )
     return [*dns, submit]
+
+
+#: The docker network Traefik runs on. A name, not an address — its *subnet* is what the edge's packets
+#: are sourced from, and this fleet's `edge` network is an auto-subnet, so its range is not knowable here
+#: (`docs/RUNBOOK.md` in the panel: "auto-subnet (external: true), so derive the IP range when needed").
+EDGE_NETWORK = "edge"
+
+
+def _edge_subnet(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK) -> tuple[str, str]:
+    """Where the edge's packets come from, and which record said so.
+
+    Docker first, because that is the fact: this fleet's Traefik sits on the `edge` network, whose subnet
+    docker chose, while `ARMARIUM_EDGE_SUBNET` is the knob the *guest* firewall uses and ships as docker0's
+    range (`172.17.0.0/16`). On the server those are two different ranges, and a rule written from the
+    wrong one admits nobody. The config value is the fallback for a box with no docker in it — and the
+    check says which one it used, because "the edge segment" meaning two numbers on one host is how a
+    green line and a 502 end up in the same report.
+    """
+    code, out = run(
+        ["docker", "network", "inspect", network, "-f", "{{(index .IPAM.Config 0).Subnet}}"]
+    )
+    got = (out or "").strip().splitlines()[0].strip() if (out or "").strip() else ""
+    if code == 0 and re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}", got):
+        return got, f"the live '{network}' network"
+    return (cfg.edge_subnet or "").strip(), "ARMARIUM_EDGE_SUBNET"
+
+
+def check_ui_edge_rule(
+    run: Runner, cfg: Config, *, network: str = EDGE_NETWORK, proto: str = "tcp"
+) -> Check:
+    """Can Traefik's container actually reach the app? The rule the panel needed for its own API.
+
+    The app is a host process and Traefik is a container, so a request for `armarium.pietrasik.top` is a
+    connection from the docker segment to a *host* address — which is INPUT, and INPUT is DROP. This is
+    not a theory taken from this app's design: Portcullis ships exactly such a rule for `panel-api` ("allow
+    from <edge subnet> to 172.17.0.1 port 8010 proto tcp"), its doctor fails when the rule is missing or
+    scoped to the wrong range, and it proves the path by running curl *from inside an edge container*.
+    Armarium's own route file already assumes the segment is admitted (that assumption is why the edge
+    credential exists at all: a neighbour container is reachable and indistinguishable), and nothing in
+    this repo wrote or checked the rule, which left one way to install this app where every request 502s
+    with *nothing in the app's log* — the same sentence this RUNBOOK uses for a loopback bind, caused by a
+    firewall rule nobody was told to add.
+
+    A loopback bind is not a failure here, it is the unrouted state step 4 tells a pre-merge box to sit in,
+    and `traefik_routes` is already the check that shouts about a merged route pointing at loopback.
+    """
+    bind = (cfg.bind or "").strip()
+    port = cfg.port
+    if not bind or bind.startswith("127.") or bind in ("localhost", "::1"):
+        return Check(
+            "ui_edge_rule",
+            SKIP,
+            f"the app binds {bind or '(unset)'}, so nothing off this host can reach the UI at all — that is "
+            "the unrouted state before RUNBOOK step 6, and the reason a merged route 502s here is the bind, "
+            "not the firewall (`traefik_routes` and `submit_address` are the checks that say so)",
+        )
+    code, out = run(["ufw", "status"])
+    if code == -1:
+        return Check("ui_edge_rule", SKIP, out)
+    low = out.lower()
+    if "status: inactive" in low:
+        return Check(
+            "ui_edge_rule", WARN, "ufw is inactive: nothing is filtering, and RUNBOOK step 3 assumes it is"
+        )
+    if code != 0 or "status: active" not in low:
+        first = out.splitlines()[0] if out.strip() else "it printed nothing"
+        return Check("ui_edge_rule", SKIP, f"cannot read `ufw status` (run the doctor with root): {first}")
+    subnet, whence = _edge_subnet(run, cfg, network=network)
+    dest = "" if bind in ("0.0.0.0", "::", "*") else bind
+    where = f"to {dest} " if dest else ""
+    if not subnet:
+        return Check(
+            "ui_edge_rule",
+            SKIP,
+            f"no edge range to look for: `docker network inspect {network}` did not answer here and "
+            "ARMARIUM_EDGE_SUBNET is empty, so there is no source address to require",
+        )
+    lines = out.splitlines()
+    scoped = ""
+    found = _rule_present(lines, port, proto=proto, dest=dest, src=subnet)
+    if not found and dest:
+        # A rule written `from <subnet> to any port 8790` admits the edge just as well: the source is the
+        # half that carries the security, and refusing to believe this shape would only teach an operator
+        # to delete a working rule and retype it with the destination in it.
+        found = _rule_present(lines, port, proto=proto, src=subnet)
+        scoped = " (it names no destination, so it admits this port on every address this host has)"
+    if found:
+        return Check(
+            "ui_edge_rule",
+            OK,
+            f"the edge may reach the UI: {proto} {where}port {port} from {subnet} ({whence}){scoped}",
+        )
+    # Same port, wrong source. Three sentences and one fix, but they are different sentences: a rule scoped
+    # to a stale range and no rule at all look the same from a browser. Looked for without a destination, so
+    # a rule addressed to an address this host no longer has still shows up as the stale thing it is.
+    others = [s for s in _rule_sources(lines, port, proto=proto) if s]
+    command = f"sudo ufw allow in from {subnet} {where}port {port} proto {proto} comment 'armarium UI from the edge network'"
+    if any(s in ("anywhere", "0.0.0.0/0") for s in others):
+        return Check(
+            "ui_edge_rule",
+            FAIL,
+            f"port {port} is open to Anywhere, not to {subnet} ({whence}): the only thing between the WAN "
+            f"and this app is the edge credential. Scope it — delete the wide rule and add: {command}",
+        )
+    if others:
+        return Check(
+            "ui_edge_rule",
+            FAIL,
+            f"a rule admits {proto} {where}port {port} but from {'; '.join(sorted(set(others)))}, which is "
+            f"not the edge segment ({subnet}, read from {whence}) — so Traefik is dropped and the site 502s "
+            f"with nothing in the app's log. Derive the live range (sudo docker network inspect {network} "
+            f"-f '{{{{(index .IPAM.Config 0).Subnet}}}}'), delete the stale rule "
+            f"(sudo ufw status numbered), and add: {command}",
+        )
+    return Check(
+        "ui_edge_rule",
+        FAIL,
+        f"nothing admits the edge segment ({subnet}, read from {whence}) to the UI on "
+        f"{where}port {port}: Traefik's container connects to a *host* address, which is INPUT, and INPUT "
+        f"is DROP — so the route answers 502 and the app's log stays empty, exactly as it does with a "
+        f"loopback bind. This is the rule Portcullis ships for its own API over the same segment: {command} "
+        "(RUNBOOK step 3; prove it from inside an edge container, not from the host)",
+    )
 
 
 def check_unit_state_paths(run: Runner, cfg: Config, *, unit: str = UNIT) -> Check:
@@ -601,6 +762,10 @@ def host_checks(
             submit_dest=cfg.submit_url()[0].split("://", 1)[-1].rsplit(":", 1)[0],
         ),
         check_vm_egress_rule(run, vm_ip=cfg.vm_ip, iface=iface),
+        # The third ingress rule, and the one in the other direction: the edge reaching the UI. It reads
+        # the same `ufw status` output for the same reason — a route that 502s with an empty app log is
+        # indistinguishable from a dead app, and only the firewall knows which one it is.
+        check_ui_edge_rule(run, cfg),
         check_unit_state_paths(run, cfg, unit=unit),
         check_vm_boot_unit(run),
         check_state_dirs(cfg, user=service_user),

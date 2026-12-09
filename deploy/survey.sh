@@ -100,20 +100,34 @@ kv "mem available" "$(awk '/MemAvailable/{printf "%.1f GB", $2/1048576}' /proc/m
 
 sec "libvirt default network (this is the guest's DNS; Arch ships it off)"
 if command -v virsh >/dev/null 2>&1; then
-  kv "net-list" "$(virsh net-list --all 2>/dev/null | tr -s ' ' | tr '\n' '|' || echo unreadable)"
+  # The system URI, pinned. A bare `virsh` reads whatever the caller's environment says, and for anybody
+  # who is not root that is `qemu:///session` — a namespace with no networks and no domains in it. This
+  # survey is the one document a first deploy is planned from, and un-elevated it used to print "default
+  # active <none>" two lines above "virbr0 UP 192.168.122.1/24": a believable report about a network that
+  # is up, which is the trap `deploy/setup.sh` and `app/doctor_host.py` already pin the URI to avoid.
+  VSH="virsh -c qemu:///system"
+  kv "net-list" "$($VSH net-list --all 2>/dev/null | tr -s ' ' | tr '\n' '|' || echo unreadable)"
   kv "default.xml template" "$([ -f /etc/libvirt/qemu/networks/default.xml ] && echo present || echo 'MISSING: net-define has nothing to define')"
-  kv "default active" "$(virsh net-info default 2>/dev/null | awk -F': *' '/^Active/{print $2}')"
-  kv "default autostart" "$(virsh net-info default 2>/dev/null | awk -F': *' '/^Autostart/{print $2}')"
-  kv "virbr0 address/net" "$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1)"
+  kv "default active" "$($VSH net-info default 2>/dev/null | awk -F': *' '/^Active/{print $2}')"
+  kv "default autostart" "$($VSH net-info default 2>/dev/null | awk -F': *' '/^Autostart/{print $2}')"
+  # The address the *kernel* holds, not the one the XML holds. libvirt prints its attributes in single
+  # quotes, and the sed here matched `<ip address="...">` — so this line read empty on a host whose
+  # virbr0 was up and addressed, in the one document a first deploy is planned from. The XML also gives
+  # an address and a netmask rather than the CIDR a firewall rule needs.
+  kv "virbr0 address/net" "$(ip -o -4 addr show virbr0 2>/dev/null | awk 'NR==1{print $4}')  $(ip -o -4 route show dev virbr0 2>/dev/null | awk '$1 ~ /\// && $2 == "proto"{print $1; exit}')  (the network the guest is on: a firewall rule needs this CIDR, and the XML only gives an address and a netmask)"
+  kv "default network XML" "$($VSH net-dumpxml default 2>/dev/null | tr -d '\n' | sed -n "s:.*\(<ip [^>]*>\).*:\1:p")  (as libvirt states it — single quotes, which is why nothing here greps for a double-quoted attribute)"
   kv "virbr0 up" "$(ip -br addr show virbr0 2>/dev/null | tr -s ' ')"
   kv "dnsmasq binary" "$(has dnsmasq)  (libvirt's default network will not start without it)"
   kv "who answers :53" "$(ss -lntu 2>/dev/null | awk '$5 ~ /:53$/{print $5}' | tr '\n' ' ')  (127.0.0.5x is systemd-resolved on loopback: reachable by the host only, so the guest cannot use it — the guest's resolver is dnsmasq on virbr0, which needs the default network up)"
-  kv "domains" "$(virsh list --all 2>/dev/null | awk 'NR>2 && NF{printf "%s(%s) ", $2, $3}')"
+  kv "domains" "$($VSH list --all 2>/dev/null | awk 'NR>2 && NF{printf "%s(%s) ", $2, $3}')"
   # A running guest on a host whose only virtual network is inactive is the interesting case: it means an
   # existing VM gets its networking some other way, and Armarium's domain template should learn which.
-  for d in $(virsh list --name 2>/dev/null); do
-    kv "iface of $d" "$(virsh domiflist "$d" 2>/dev/null | awk 'NR>3 && NF{printf "%s %s %s ", $1, $5, $6}')"
-    kv "  network of $d" "$(virsh dumpxml "$d" 2>/dev/null | awk '/<interface/,/<\/interface>/' | grep -oE 'type="[^"]*"|<source [^/]*/>' | tr '\n' ' ')"
+  # Quote-agnostic on purpose: libvirt prints `type='bridge'`, and a matcher written for `type="bridge"`
+  # answers nothing — which is how this line hid the fact that the fleet's other VM sits on a docker
+  # bridge, the one topology decision of this deployment.
+  for d in $($VSH list --name 2>/dev/null); do
+    kv "iface of $d" "$($VSH domiflist "$d" 2>/dev/null | awk 'NR>3 && NF{printf "%s %s %s ", $1, $5, $6}')"
+    kv "  network of $d" "$($VSH dumpxml "$d" 2>/dev/null | awk '/<interface/,/<\/interface>/' | grep -oE "type=[\"'][^\"']*[\"']|<source [^/]*/>" | tr '\n' ' ')"
   done
 else
   kv "virsh" "not installed"
@@ -124,7 +138,10 @@ for b in mkinitcpio bsdtar mkfs.ext4 truncate rsync curl python3 sudo; do kv "$b
 kv "root for loop mounts" "$([ "$(id -u)" = 0 ] && echo yes || echo 'no: run the build with sudo')"
 if [ -n "$REPO" ] && [ -f "$REPO/deploy/guest/build.sh" ] && [ "$REPO" != "/" ]; then
   kv "this checkout" "$REPO (survey is running from inside a repo: re-run deploy/survey.sh there)"
-  kv "built images" "$(ls -1t "$REPO"/deploy/guest/images/*.qcow2 2>/dev/null | head -2 | tr '\n' ' ')"
+    # `sed -n '1,2p'`, not `head -2`: this script runs `set -uo pipefail`, so `head` leaving the pipe
+  # early kills `ls` with SIGPIPE and the pipeline's status is 141 — a line that only wants the newest
+  # two images is one SIGPIPE away from reporting none at all.
+  kv "built images" "$(ls -1t "$REPO"/deploy/guest/images/*.qcow2 2>/dev/null | sed -n '1,2p' | tr '\n' ' ')"
 else
   kv "checkout" "no repo beside this script (expected: the survey goes over first)"
 fi
@@ -146,7 +163,12 @@ done
 
 sec "firewall"
 kv "ufw" "$(has ufw)"
-kv "ufw active" "$(ufw status 2>/dev/null | head -1 || echo 'unreadable without root')"
+# `sed -n '1p'`, not `head -1`, and this one changes what an operator reads: `ufw status` answers with a
+# dozen lines, `head` exits after the first, `ufw` dies of SIGPIPE, and under `pipefail` the pipeline is
+# a failure — so the `|| echo` branch fires and this line reads "unreadable without root" on a box
+# where ufw answered perfectly well. The survey is the document a first deploy is planned from, and a
+# firewall that reads as absent when it is present is the worst kind of survey answer.
+kv "ufw active" "$(ufw status 2>/dev/null | sed -n '1p' || echo 'unreadable without root')"
 kv "forward policy" "$(awk -F= '/DEFAULT_FORWARD_POLICY/{print $2}' /etc/default/ufw 2>/dev/null || echo 'unreadable without root')"
 kv "nft vs iptables" "$(awk -F= '/^IPT_BACKEND/{print $2}' /etc/default/ufw 2>/dev/null)"
 if ufw status numbered >/dev/null 2>&1; then

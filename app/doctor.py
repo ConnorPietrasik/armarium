@@ -72,9 +72,21 @@ class Report:
 
 
 def _read_env(path: str) -> dict[str, str]:
+    """An env file the doctor may not open, answered as "nothing here" and explained by the caller.
+
+    `parse_env_file` raises, and rightly does when a program was told to read a file and cannot; the doctor
+    is different because it is asking about *two* files that belong to other services and other users —
+    `/opt/panel/.env` is root-owned mode 0600 on the server, and `python -m app.doctor` runs as whoever ran
+    it. A PermissionError there used to end the whole doctor with a traceback about pathlib, on the box
+    where the check matters most, which is the opposite of rule 40's `skip` with a reason: the operator
+    gets no other check, and no line naming the file.
+    """
     from app.env import parse_env_file
 
-    return parse_env_file(path)
+    try:
+        return parse_env_file(path)
+    except OSError:  # PermissionError, a directory in place of the file, an undecodable capture
+        return {}
 
 
 def check_healthz(db: DB) -> Check:
@@ -152,6 +164,45 @@ def check_store(store: Store, *, server: bool, prefix: str = "/models") -> Check
     return Check("blob_store", OK, f"{store.root.resolve()}, {free} GB free")
 
 
+def check_disk(cfg: Config, store: Store, *, server: bool = True) -> Check:
+    """Free space on the filesystem the object store lives on, against a number the operator chose.
+
+    This is the one capacity fact in the system with a deadline attached to it. The store is immutable
+    for the life of a novel (rule 4) and a fix round writes another candidate rather than editing one,
+    so the tree only grows; `app/purge.py` is the single place bytes come back and it is deliberately
+    manual. Nothing truncates a chapter or caps an output to fit (rule 12), so when the disk is full the
+    next thing that happens is a failed job whose model tokens were already spent, reported as a
+    translation error three screens away from a filesystem. `/healthz` prints `store_free_gb` and always
+    has; printing a number next to no threshold is how it stayed unread.
+    """
+    if not store.root.is_dir():
+        return Check("disk_space", SKIP, f"{store.root} does not exist yet: nothing to measure")
+    try:
+        free = store.free_space_gb()
+    except OSError as e:
+        return Check("disk_space", SKIP, f"cannot read the filesystem behind {store.root}: {e}")
+    floor = max(0, int(cfg.min_free_gb or 0))
+    if floor <= 0:
+        return Check("disk_space", SKIP, f"{free} GB free; ARMARIUM_MIN_FREE_GB=0, so this is not judged")
+    if free < floor:
+        # Red only on a box that claims to be the server (rule 40), and the number that decided it is in
+        # the sentence either way, so the two printings cannot be confused for each other.
+        remedy = "" if server else " (a dev box: a warning, not a fault)"
+        return Check(
+            "disk_space",
+            FAIL if server else WARN,
+            f"{free} GB free on {store.root}, below the {floor} GB floor{remedy}: the object store only "
+            "grows (rule 4) and a job that cannot write has already spent its model call. Purge an "
+            "archived novel (`DELETE /api/novels/{id}`, rule 47), move ARMARIUM_STORE, or raise the "
+            "floor if this box really is meant to run this close",
+        )
+    if free < floor * 2:
+        return Check(
+            "disk_space", WARN, f"{free} GB free on {store.root}: above the {floor} GB floor, under twice it"
+        )
+    return Check("disk_space", OK, f"{free} GB free on {store.root} (floor {floor} GB)")
+
+
 def _role_split(res, provider: Provider) -> str:
     """` (translator=Qwen4-35B, reviewer=Qwen3.8-27B)` when the roles are split across
     models: a check that names one model while the prompts run on two is a check that
@@ -181,7 +232,21 @@ def check_edge_key(cfg: Config) -> Check:
         return Check("edge_key", WARN, "unset: dev mode, loopback bind only")
     a, b = _read_env(cfg.panel_env), _read_env(cfg.repo_env)
     if not a or not b:
-        return Check("edge_key", SKIP, f"{cfg.panel_env} / {cfg.repo_env} not readable here")
+        # Which of the two, and whether it is missing or merely private. "not readable here" about a file
+        # that does not exist sends an operator to chmod, on the wrong file, on a box that has not merged
+        # the panel fragments yet — and this is the one check that answers the question a first deploy
+        # cannot answer for itself (do the two sides agree?), so it has to name which silence it is
+        # hearing, the way rule 43's router probe and rule 61's two endings do.
+        missing = [
+            p for p, got in ((cfg.panel_env, a), (cfg.repo_env, b)) if not got and not os.path.isfile(p)
+        ]
+        private = [p for p, got in ((cfg.panel_env, a), (cfg.repo_env, b)) if not got and os.path.isfile(p)]
+        why = []
+        if missing:
+            why.append("no such file: " + " ".join(missing))
+        if private:
+            why.append("not readable: " + " ".join(private) + " (needs root, or the group that owns it)")
+        return Check("edge_key", SKIP, "; ".join(why) or "neither env file names an ARMARIUM_EDGE_KEY")
     pa, pb = a.get("ARMARIUM_EDGE_KEY", ""), b.get("ARMARIUM_EDGE_KEY", "")
     if not pa or not pb:
         return Check("edge_key", FAIL, "one of the two .env files has no ARMARIUM_EDGE_KEY")
@@ -718,6 +783,7 @@ def run(
     rep.add_check(check_db_writable(db))
     rep.add_check(check_worker(db))
     rep.add_check(check_store(store, server=not local, prefix=cfg.store_prefix))
+    rep.add_check(check_disk(cfg, store, server=not local))
     provider = Provider.from_settings(db.setting("provider") or {})
     llm = LLM(provider) if provider.base_url and provider.model else None
     rep.add_check(check_provider(llm, provider))

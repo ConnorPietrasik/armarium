@@ -14,12 +14,30 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
-[ -f .env ] && while IFS= read -r line; do case "$line" in [A-Za-z_]*) n=${line%%=*}; v=$(printf '%s' "$line" | cut -s -d= -f2-); export "$n=$v";; esac; done < ./.env
+# `ARMARIUM_ENV_FILE` is the one name for "which file is the configuration" in this repo (build.sh,
+# local-loop.sh, setup.sh --env and deploy/doctor.sh all use it). This script reads the queue straight out
+# of the database named in that file, and it does it as root, so reading a *different* file from the one
+# the service loads means checking some other deployment's queue while this one is mid-chapter.
+ENV_FILE="${ARMARIUM_ENV_FILE:-$REPO/.env}"
+if [ -f "$ENV_FILE" ]; then
+  # root:armarium 0640 after deploy/setup.sh, so without sudo this is a file that exists and says nothing
+  # — and an empty environment here is a KeyError on ARMARIUM_DB out of the python below, which reads as a
+  # broken script rather than as the missing privilege it is.
+  [ -r "$ENV_FILE" ] || { echo "cannot read $ENV_FILE (deploy/setup.sh makes it root:armarium 0640): run this with sudo" >&2; exit 2; }
+  echo "  settings from $ENV_FILE"
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in [A-Za-z_]*) ;; *) continue ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    n="${line%%=*}"; v="${line#*=}"
+    v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
+    export "$n=$v"
+  done < "$ENV_FILE"
+fi
 PY="${PYTHON:-$REPO/.venv/bin/python}"
 UNIT="armarium"; DRY=0; REF=""
 while [ $# -gt 0 ]; do case "$1" in
   --unit) UNIT="$2"; shift 2;; --ref) REF="$2"; shift 2;; --dry-run) DRY=1; shift;;
-  *) echo "unknown argument: $1" >&2; exit 2;; esac; done
+  *) echo "unknown argument: $1 (try --unit, --ref, --dry-run)" >&2; exit 2;; esac; done
 [ -n "${ARMARIUM_DB:-}" ] || { echo "ARMARIUM_DB unset: refusing to update a box whose state this is not" >&2; exit 2; }
 # And it has to exist. This script reads the queue as root, and SQLite creates what it opens: against a
 # database the service has never started, that is a root-owned file in a directory `armarium` owns, and

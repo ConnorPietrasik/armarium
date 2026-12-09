@@ -9,10 +9,12 @@ inventory that drifted, or the copyrighted whole-novel sample creeping back into
 from __future__ import annotations
 
 import ast
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -924,6 +926,265 @@ def check_shell_expansion(rep: Report) -> None:
         rep.ok("shell expansion", f"{scanned} shell line(s) carry no expandable backtick")
 
 
+def _code_only(line: str) -> str:
+    """The shell code in a line: nothing after a `#` comment, single-quoted text blanked to spaces.
+
+    Single quotes are data in every shell, so a `| grep -q` inside them is a string being written somewhere,
+    not a pipeline being run. Double quotes are not: `"$(cmd | head -1)"` expands, and the pipeline inside
+    it runs, which is the shape that bit `armarium-nftables.sh`. Same reasoning as `check_shell_expansion`,
+    reached from the other side — that gate cares about backticks, this one about pipes.
+    """
+    out, quote = [], ""
+    for c in line:
+        if quote == "'":
+            out.append(" " if c != "'" else c)
+            if c == "'":
+                quote = ""
+            continue
+        if quote == '"':
+            out.append(c)
+            if c == '"':
+                quote = ""
+            continue
+        if c == "'":
+            quote = c
+            out.append(" ")
+            continue
+        if c == '"':
+            quote = c
+            out.append(c)
+            continue
+        if c == "#" and (not out or out[-1] in " \t"):
+            break
+        out.append(c)
+    return "".join(out)
+
+
+#: a pipeline stage that stops reading: `head` leaves at the first lines and `grep -q` (in any of its
+#: bundled spellings: -q, -qi, -qE, --quiet) leaves at the first match, and the writer is then killed.
+#: a `set` line that turns on pipefail, in either of the two spellings shell scripts use.
+PIPEFAIL = re.compile(r"\bset\b[^|;&]*\bpipefail\b")
+
+
+_STOPS_READING = (
+    (re.compile(r"\|[^|]*\bhead\b"), "| head"),
+    (re.compile(r"\|[^|]*\bgrep\b[^|]*?(?:\s-(?:[a-zA-Z]*q[a-zA-Z]*|--quiet)\b)"), "| grep -q"),
+)
+
+
+def check_pipefail_pipelines(rep: Report) -> None:
+    """No pipeline whose last stage stops reading early, in a script that sets `pipefail`.
+
+    `cmd | grep -q PATTERN` looks like a test of the output and is not one under `set -o pipefail`. `grep
+    -q` exits the moment it matches; the writer is still writing, so it dies of SIGPIPE; `pipefail` makes
+    the pipeline's status the writer's 141; and `if` reads that as *no match*. The answer is therefore
+    decided by whether the producer happened to finish before the consumer left — and it is biased towards
+    the wrong answer, because the pattern usually matches early in a long output. `| head` is the same trap
+    with a different tool.
+
+    Measured on this box, in `deploy/setup.sh`:`virsh net-info default | grep -qi 'Active:.*yes'` returned
+    NOMATCH with pipefail and MATCH without it, on a network that is active. So the script decided the
+    libvirt network was down, ran `net-start default`, was answered "already active", and `set -e` ended
+    the setup — which made the one-time install script unable to run a second time on any box where the
+    network had been started, and RUNBOOK step 2 starts it before step 4 runs that script. The same shape
+    sat in `deploy/guest/build.sh` (`losetup -j … | grep -q .`), where the answer decides whether the build
+    converts a raw disk the kernel may still be writing, and in `armarium-nftables.sh`, where an assignment
+    that inherits a failed substitution ends the firewall installer under `set -e`.
+
+    The fix is one process instead of two: capture the output, then test the string
+    (`[[ "$out" == *"Active:"*"yes"* ]]`, `[ -n "$out" ]`) or ask `sed -n '1p'`, which reads everything.
+
+    The shell fences in `deploy/portcullis/*.md` are scanned too, and assumed to run under `pipefail`.
+    They are the merge, not a description of it (`check_panel_fragments` says why), and the two files they
+    land in are `set -euo pipefail` and `set -uo pipefail`. This is not theoretical for one of them: a
+    fragment copied from the panel's own servitor section checked the panel-do registry with
+    `--list | grep -q '"name":…'`, and a `bad` in that script restores a snapshot of the whole fleet, so
+    a `grep -q` that loses a race against a big `--list` would roll back Authelia and Traefik because an
+    Armarium line said NO MATCH about a registry that contained the line.
+    """
+    bad: list[str] = []
+    scanned = 0
+    deploy = ROOT / "deploy"
+    for path in sorted(deploy.rglob("*.sh")) if deploy.exists() else []:
+        rel = str(path.relative_to(ROOT))
+        text = path.read_text(encoding="utf-8")
+        # Asked of the `set` lines, not of the prose: these scripts discuss pipefail at length (this gate
+        # is one of the reasons), and a file that only *mentions* it is not a file that sets it.
+        if not any(PIPEFAIL.search(_code_only(line)) for line in text.splitlines()):
+            continue  # without pipefail the pipeline's status is the reader's, and the reader is right
+        scanned += 1
+        for n, line in enumerate(text.splitlines(), 1):
+            code = _code_only(line.strip())
+            for pattern, label in _STOPS_READING:
+                if pattern.search(code):
+                    bad.append(f"{rel}:{n} ({label})")
+                    break
+    for path in sorted((deploy / "portcullis").glob("*.md")) if deploy.exists() else []:
+        rel = str(path.relative_to(ROOT))
+        for block_no, block in enumerate(_MD_SH_BLOCK.findall(path.read_text(encoding="utf-8")), 1):
+            scanned += 1
+            for n, line in enumerate(block.splitlines(), 1):
+                code = _code_only(line.strip())
+                for pattern, label in _STOPS_READING:
+                    if pattern.search(code):
+                        bad.append(f"{rel} shell block {block_no} line {n} ({label})")
+                        break
+    if bad:
+        rep.fail(
+            "pipefail pipelines",
+            "a pipeline ends in a stage that stops reading, which under `set -o pipefail` reads as "
+            "NO MATCH when the answer is yes: " + ", ".join(bad) + " — capture the output into a variable "
+            'and test the string ([ -n "$out" ], [[ "$out" == *x* ]]), or sed -n 1p instead of head',
+        )
+    elif not list(deploy.rglob("*.sh")) if deploy.exists() else True:
+        rep.fail("pipefail pipelines", "no shell under deploy/ any more: this gate is stale")
+    else:
+        rep.ok("pipefail pipelines", f"{scanned} pipefail script(s), no early-exiting pipeline stage")
+
+
+def _code_with_quotes(line: str) -> str:
+    """The line with its trailing `#` comment removed and its quotes intact.
+
+    `_code_only` exists for the pipeline gate and blanks single-quoted text, because to that question a
+    `| grep -q` inside quotes is data being written rather than a pipeline being run. To this question a
+    single-quoted argument IS the thing that does the matching — every sed and grep pattern in these scripts
+    is single-quoted — so blanking it would blank the exact bug: `sed -n 's:.*<ip address="..."…'` is the
+    line that hid the guest's firewall rules, and it is invisible to `_code_only`.
+    """
+    out, quote = [], ""
+    for c in line:
+        if quote:
+            out.append(c)
+            if c == quote:
+                quote = ""
+            continue
+        if c in "'\"":
+            quote = c
+            out.append(c)
+            continue
+        if c == "#" and (not out or out[-1] in " \t"):
+            break
+        out.append(c)
+    return "".join(out)
+
+
+#: an XML tag whose attribute value is written with a double quote (`<ip address="`). Legal XML, and the
+#: spelling almost every human reaches for — but not the spelling libvirt prints, so a matcher written this
+#: way quietly matches nothing. See `check_libvirt_xml_quotes`.
+#: an XML tag whose attribute value is written with a double quote (`<ip address="`), or a matcher for the
+#: `type=` attribute of an `<interface>` element. Both are legal XML and the spelling a human reaches for —
+#: but libvirt prints single quotes, so a matcher written this way quietly matches nothing. `type="` gets
+#: its own pattern because the survey's version of the bug sits a quoted argument away from the `<` (an
+#: awk range on `/<interface/` feeding a `grep -oE 'type="[^"]*"'`), and a tag must be adjacent to its own
+#: attribute for the tight pattern to see it. `type=` is not a shell variable name, so this half costs no
+#: false positives to be that loose.
+_XML_ATTR_DOUBLE = re.compile(r'<[a-zA-Z_][\w:.-]*[^<>]*[ \t][\w:.-]+="')
+_XML_TYPE_DOUBLE = re.compile(r"\btype=\"")
+
+
+def check_libvirt_xml_quotes(rep: Report) -> None:
+    """No shell code matches a libvirt/XML attribute with a double-quoted value: libvirt prints single.
+
+    `virsh net-dumpxml` prints `<ip address='192.168.122.1' netmask='255.255.255.0'>` and `virsh dumpxml`
+    prints `<interface type='network'>`. A sed or grep written against `address="..."` therefore matches
+    nothing, and — this is the part that makes it expensive rather than untidy — a non-matching sed is not
+    an error. It exits 0 with no output. So the caller gets an empty string where an address should be and
+    reports the absence of the thing it failed to read:
+
+      * `deploy/setup.sh` derived no `HOST_IP`/`GUEST_NET`, skipped its whole firewall block, and printed
+        "no virbr0 to read (libvirt net 'default' not defined?)" one line after printing "libvirt default
+        network active". The guest's two INPUT rules went unwritten on a box that had been through setup.
+      * `deploy/survey.sh` printed an empty "virbr0 address/net" and an empty "network of <domain>" — and
+        the survey is the one document a first deploy is planned from, whose whole purpose is to replace
+        guessed facts with measured ones.
+
+    `app/doctor_host.py` already reads these attributes quote-agnostically and has a unit test named for
+    it, which is how the shell half was left as the only half still matching one printing.
+
+    The remedy is a character class (`["']` … `[^"']`) or, better, no XML parsing at all where the kernel
+    already holds the fact (`ip -4 addr show virbr0` for a bridge's address and network — which is also
+    the answer in the CIDR form a firewall rule needs, where the XML gives an address and a netmask).
+    """
+    bad: list[str] = []
+    scanned = 0
+    deploy = ROOT / "deploy"
+    for path in sorted(deploy.rglob("*.sh")) if deploy.exists() else []:
+        rel = str(path.relative_to(ROOT))
+        scanned += 1
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            code = _code_with_quotes(line.strip())
+            if _XML_ATTR_DOUBLE.search(code) or _XML_TYPE_DOUBLE.search(code):
+                bad.append(f"{rel}:{n}")
+    if bad:
+        rep.fail(
+            "libvirt xml quotes",
+            "shell code matches an XML attribute written with double quotes, and libvirt prints them "
+            "single-quoted — a non-matching sed exits 0 with no output, so the caller reports the absence "
+            "of a value it only failed to parse (libvirt prints <ip address='192.168.122.1' ...>): "
+            + ", ".join(bad) + " — match ['\"] or [^'\"], or read the kernel (ip -4 addr show <bridge>) "
+            "instead of the XML",
+        )
+    elif not list(deploy.rglob("*.sh")) if deploy.exists() else True:
+        rep.fail("libvirt xml quotes", "no shell under deploy/ any more: this gate is stale")
+    else:
+        rep.ok("libvirt xml quotes", f"{scanned} shell script(s) parse no XML attribute by double quote")
+
+
+#: a fenced `sh` block in a panel-bound document: it is not run here, it is *pasted* into somebody else's
+#: script, which is exactly why it needs a syntax gate — a stray `fi` in a fragment is discovered by the
+#: panel's own doctor, in the middle of an update that has a rollback wired to it.
+_MD_SH_BLOCK = re.compile(r"```sh\n(.*?)```", re.S)
+
+
+def check_panel_fragments(rep: Report) -> None:
+    """Every shell block in `deploy/portcullis/*.md` parses with `bash -n`.
+
+    These files are not prose about a merge; they are the merge. An operator cuts block 3 into
+    `setup/07-doctor.sh` and block 2 into `setup/common.sh`, and `check_shell_syntax` cannot see any of it
+    because it walks `deploy/*.sh`. The panel's doctor is `set -uo pipefail` with no `-e`, `common.sh` is
+    `-e`, and both are re-synced and re-run by `make update`, which rolls the whole fleet back when the
+    doctor goes red — so a fragment that does not parse is not a typo in a document, it is a failed update
+    on a machine that also runs Authelia.
+
+    One fragment was already found this way in the shape of a *duplicated* block (the panel-do registry
+    check pasted twice into one `else`, two FAILs for one fault), which is the same class of defect and the
+    reason this gate exists alongside the careful reading rather than instead of it.
+    """
+    docs = sorted((ROOT / "deploy" / "portcullis").glob("*.md"))
+    if not docs:
+        rep.note("no deploy/portcullis/*.md: the panel fragments are not here")
+        return
+    bad: list[str] = []
+    blocks = 0
+    for path in docs:
+        rel = str(path.relative_to(ROOT))
+        for n, block in enumerate(_MD_SH_BLOCK.findall(path.read_text(encoding="utf-8")), 1):
+            blocks += 1
+            with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as handle:
+                handle.write(block)
+                tmp = handle.name
+            try:
+                proc = subprocess.run(
+                    ["bash", "-n", tmp], capture_output=True, text=True, timeout=30, check=False
+                )
+            except (OSError, subprocess.TimeoutExpired) as e:
+                rep.ok("panel fragments", f"bash unavailable ({e.__class__.__name__}): blocks unchecked")
+                return
+            finally:
+                os.unlink(tmp)
+            if proc.returncode != 0:
+                bad.append(f"{rel} block {n}: {proc.stderr.strip().splitlines()[-1:]}")
+    if bad:
+        rep.fail(
+            "panel fragments",
+            "a shell block an operator is told to paste into the panel does not parse (it is pasted into "
+            "scripts that `make update` runs, one of which rolls the fleet back on a red doctor): "
+            + "; ".join(bad),
+        )
+    else:
+        rep.ok("panel fragments", f"{blocks} shell block(s) in the panel-bound docs parse")
+
+
 def main() -> int:
     rep = Report()
     print("contract gates")
@@ -931,6 +1192,7 @@ def main() -> int:
     check_embedded_python(rep)
     check_heredoc_expansion(rep)
     check_shell_expansion(rep)
+    check_pipefail_pipelines(rep)
     check_env_names(rep)
     check_pinned_env(rep)
     check_no_hardcoded_wiring(rep)
@@ -943,6 +1205,8 @@ def main() -> int:
     check_ui_api_wiring(rep)
     check_shell_syntax(rep)
     check_internal_namespace(rep)
+    check_libvirt_xml_quotes(rep)
+    check_panel_fragments(rep)
     if rep.failures:
         print(f"\n{len(rep.failures)} gate(s) failed")
         return 1

@@ -4,10 +4,33 @@ no model, no server. `pytest` must pass on a laptop with the cable unplugged.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+# Rule 18, as an executable: **a test must never see a developer's `.env`.** The defence used to be that
+# the app loads `.env` from its *working directory* and the subprocess tests run with a `cwd` outside the
+# checkout — which held until `make test` grew a loader that `export`s the repo's own `.env` into the
+# suite's environment, and put an edge key, a store prefix, a router and a VM address into the
+# environment of tests written to assume there were none. So the offline suite starts by removing every
+# `ARMARIUM_*` name it was handed: a test that only passes because of a value in somebody's `.env` now
+# fails here, on their machine, instead of passing there and failing on the clone.
+#
+# `make test-live` (which sets `ARMARIUM_LIVE=1`) is the one suite that reads the deployment's own
+# configuration — `test/live/live_provider.py` needs `ARMARIUM_DB` to find the provider row at all — so it
+# keeps what it was given, and prints where its router came from.
+if not os.environ.get("ARMARIUM_LIVE"):
+    _inherited = sorted(k for k in os.environ if k.startswith("ARMARIUM_"))
+    if _inherited:
+        for _name in _inherited:
+            del os.environ[_name]
+        print(
+            f"conftest: dropped {len(_inherited)} ARMARIUM_* variable(s) inherited from the shell "
+            f"({', '.join(_inherited[:4])}{' …' if len(_inherited) > 4 else ''}) — offline tests must "
+            "not read a developer's .env (AGENTS rule 18)"
+        )
 
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:

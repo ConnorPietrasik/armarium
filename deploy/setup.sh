@@ -12,7 +12,13 @@
 #
 #   sudo deploy/setup.sh --dry-run     print every step, change nothing (runnable as a non-root user)
 #   sudo deploy/setup.sh               do it
-#   sudo deploy/setup.sh --no-image    skip the guest image build (it is long and needs root + network)
+#   sudo deploy/setup.sh --no-image    skip the guest image build (it is long and needs root + network);
+#                                      the boot unit is still installed, because that is not image work
+#   sudo deploy/setup.sh --no-packages skip `pacman -Syu`, which upgrades the whole host, not just the
+#                                      packages this app needs (see the package block below)
+#   sudo deploy/setup.sh --env PATH    read and write the configuration in PATH, not $REPO/.env; the
+#                                      installed unit's `EnvironmentFile=` says so, and deploy/doctor.sh,
+#                                      sync.sh and update.sh take the same file through ARMARIUM_ENV_FILE
 set -euo pipefail
 # Unlike the survey, setup cannot be a lone file: it builds the guest image, creates the venv, installs the
 # unit and defines the domain, and all of that reads files out of the checkout. So the directory above this
@@ -24,13 +30,14 @@ REPO="${ARMARIUM_REPO:-}"
   [ -f "$c/Makefile" ] && [ -f "$c/pyproject.toml" ] && [ -d "$c/deploy/guest" ] && { REPO="$(cd "$c" && pwd)"; break; }
 done
 APP_REPO="/opt/armarium-repo"
-DRY=0; IMAGE=1; ENV_ARG=""
+DRY=0; IMAGE=1; PKG=1; ENV_ARG=""
 while [ $# -gt 0 ]; do case "$1" in
   --dry-run) DRY=1; shift;;
   --no-image) IMAGE=0; shift;;
+  --no-packages) PKG=0; shift;;
   --repo) REPO="${2:?}"; shift 2;;   # not resolved with cd: a bad path must reach the check below
   --env) ENV_ARG="${2:?}"; shift 2;;
-  *) echo "unknown argument: $1 (try --dry-run, --no-image, --repo PATH, --env PATH)" >&2; exit 2;;
+  *) echo "unknown argument: $1 (try --dry-run, --no-image, --no-packages, --repo PATH, --env PATH)" >&2; exit 2;;
 esac; done
 if [ ! -f "$REPO/Makefile" ]; then
   echo "setup needs the checkout: it builds the guest image, the venv and the systemd unit from files in it." >&2
@@ -52,7 +59,12 @@ need_root() {
 }
 
 echo "== Armarium setup"
-ENV_FILE="$ENV_ARG"
+# One name for "where is the configuration", everywhere in this repo: `deploy/guest/build.sh` and
+# `local-loop.sh` already read `$ARMARIUM_ENV_FILE`, and `deploy/doctor.sh`, `sync.sh` and `update.sh` do
+# too. `--env` wins over it because an explicit argument beats an inherited one. Without this the
+# box that keeps its secrets outside the checkout installs a unit reading one file and a doctor reading
+# another — and the doctor reports on paths the service never got.
+ENV_FILE="${ENV_ARG:-${ARMARIUM_ENV_FILE:-}}"
 [ -n "$ENV_FILE" ] || ENV_FILE="$REPO/.env"
 if [ ! -f "$ENV_FILE" ] && [ "$DRY" = "1" ] && [ -f "$REPO/.env.example" ]; then
   # A dry run on a fresh clone has no .env yet, and refusing to show the plan is a waste of the one
@@ -85,7 +97,7 @@ load_env() { # load_env <file>: export every NAME=value line, each as one litera
 
 load_env "$ENV_FILE"
 missing=0
-for name in ARMARIUM_DB ARMARIUM_STORE ARMARIUM_ADAPTER_DIR ARMARIUM_VM_IP ARMARIUM_SUBMIT_PORT; do
+for name in ARMARIUM_DB ARMARIUM_STORE ARMARIUM_ADAPTER_DIR ARMARIUM_VM_IP ARMARIUM_PORT ARMARIUM_SUBMIT_PORT; do
   [ -n "${!name:-}" ] || { echo "  $name is unset in .env"; missing=1; }
 done
 if [ "$missing" != "0" ]; then
@@ -113,10 +125,19 @@ else
   PKGS=(qemu-desktop libvirt dnsmasq ufw iproute2 curl rsync python)
 fi
 
-if [ "${#PKGS[@]}" -gt 0 ]; then
+if [ "${#PKGS[@]}" -gt 0 ] && [ "$PKG" = "1" ]; then
   need_root "package install"
+  # `pacman -Syu` is a FULL SYSTEM UPGRADE, not an install of the eight names below: on a running server
+  # it can move the kernel, glibc, libvirt, docker and the toolchain the panel's containers are built
+  # against, and a kernel move means the box needs a reboot the script cannot ask for. That is an
+  # operator's decision on a box that is already serving a fleet, so the step says what it is before it
+  # does it, and `--no-packages` skips it on a host whose packages are already current.
+  echo "  packages: ${INSTALL[*]} ${PKGS[*]}"
+  echo "            (-Syu upgrades EVERY package on this host, not only these; --no-packages to skip)"
   # shellcheck disable=SC2068
   run sudo "${INSTALL[@]}" ${PKGS[@]}
+elif [ "$PKG" != "1" ]; then
+  echo "  --no-packages: assumed present ($(command -v qemu-img >/dev/null && echo qemu || echo 'no qemu-img'), $(command -v virsh >/dev/null && echo virsh || echo 'no virsh'), $(command -v dnsmasq >/dev/null && echo dnsmasq || echo 'no dnsmasq'), $(command -v ufw >/dev/null && echo ufw || echo 'no ufw'))"
 fi
 
 # --- state the app owns ----------------------------------------------------------------
@@ -126,12 +147,29 @@ fi
 # table still says they are active, which is a doctor WARN and not a crash, so nobody notices.
 need_root "directory creation"
 run install -d -m 0750 "$(dirname "$ARMARIUM_DB")" "$(dirname "$ARMARIUM_STORE")" "$ARMARIUM_ADAPTER_DIR"
+volume_of() { # volume_of <path> — the filesystem that *will* hold it, by the nearest ancestor that exists
+  # On the first run of this script none of these directories exist yet, and `df` of a path that is not
+  # there prints an error on stderr and nothing on stdout. The comparison this replaces then asked
+  # `"" != "/dev/nvme0n1p2"`, got "true", and told the operator the store was on its own volume — a
+  # clean bill of health from the one check that exists to catch a store landing on the root filesystem,
+  # handed out on exactly the fresh server where it matters (AGENTS rule 50's shape: a check that cannot
+  # measure must say so, never report the good answer).
+  local p="$1"
+  while [ ! -e "$p" ] && [ "$p" != "/" ]; do p="$(dirname "$p")"; done
+  df --output=source "$p" 2>/dev/null | tail -1 | tr -d ' '
+}
+ROOT_VOLUME="$(volume_of /)"
 for d in "$(dirname "$ARMARIUM_STORE")" "$ARMARIUM_ADAPTER_DIR"; do
   # A store that is really a directory on the root filesystem, or an adapter directory on a tmpfs, both
   # pass every test and both lose the deployment: the store is forever, and adapters must outlive a reboot.
-  [ "$(df --output=source "$d" 2>/dev/null | tail -1)" != "$(df --output=source / 2>/dev/null | tail -1)" ] \
-    && echo "  $d is on its own volume" \
-    || echo "  NOTE $d is on the root volume: the RUNBOOK puts state on the data volume named in .env" >&2
+  vol="$(volume_of "$d")"
+  if [ -z "$vol" ]; then
+    echo "  NOTE cannot tell which volume $d will be on (df said nothing) — check it yourself" >&2
+  elif [ "$vol" != "$ROOT_VOLUME" ]; then
+    echo "  $d is on $vol, not the root volume ($ROOT_VOLUME)"
+  else
+    echo "  NOTE $d is on the root volume ($ROOT_VOLUME): the RUNBOOK puts state on the data volume named in .env" >&2
+  fi
 done
 if [ "$(cd "$REPO" && pwd)" != "$APP_REPO" ] && [ "$DRY" = "0" ]; then
   echo "  note: this checkout is $(cd "$REPO" && pwd), the panel expects $APP_REPO — install with:"
@@ -275,17 +313,82 @@ if command -v virsh >/dev/null; then
   # fails, and this script runs under `set -e`, so the fresh box — the only one this block exists for —
   # died on its own repair instead of performing it.
   run systemctl enable --now libvirtd
-  if ! $VIRSH_SYS net-info default 2>/dev/null | grep -qi 'Active:.*yes'; then
-    run $VIRSH_SYS net-define /etc/libvirt/qemu/networks/default.xml || true
-    run $VIRSH_SYS net-start default
-    run $VIRSH_SYS net-autostart default
-  else
+  # No pipe in this test, and that is the point. `cmd | grep -q PATTERN` does not answer "is the pattern in
+  # the output" under `set -o pipefail`: `grep -q` exits the instant it matches, the producer is still
+  # writing, takes SIGPIPE, and the pipeline's status becomes 141 — which `if` reads as *no match*. So
+  # `virsh net-info default | grep -qi 'Active:.*yes'` answers NO on a box whose network is up (measured on
+  # this host: one pipeline, MATCH without pipefail and NOMATCH with it). This script then ran
+  # `net-start default` against an active network, got "already active", and `set -e` ended the setup four
+  # steps in — which made `deploy/setup.sh` unable to run a second time on any box where the network had
+  # been started, and RUNBOOK step 2 starts it before step 4 runs this. Capture, then test the string: one
+  # process, so there is nothing to SIGPIPE.
+  net_is_active() {
+    local out
+    out="$($VIRSH_SYS net-info default 2>/dev/null || true)"
+    [[ "$out" == *"Active:"*"yes"* ]]
+  }
+  if net_is_active; then
     echo "  libvirt default network active"
+  else
+    # `net-info` says two different things when it fails: "no such network" (the fresh box, which is what
+    # this block exists for) and "cannot reach the daemon right now" — and enabling libvirtd above can be
+    # exactly such a moment, because the socket units are re-created and a query in the second after it
+    # says nothing at all. Taking the first reading of a failed query as "not defined" and running
+    # `net-start` is what killed a re-run of this script here: the network was active, `net-start` answered
+    # "already active", and `set -e` ended the setup four steps in — on the one line whose whole purpose is
+    # to be a repair. So: attempt, then ask again, and only call it a failure if the network is *still*
+    # not up. The RUNBOOK calls re-running this script the way to verify a server; that has to be true.
+    run $VIRSH_SYS net-define /etc/libvirt/qemu/networks/default.xml || true
+    run $VIRSH_SYS net-start default || true
+    run $VIRSH_SYS net-autostart default || true
+    if net_is_active; then
+      echo "  libvirt default network active"
+    elif [ "$DRY" = "1" ]; then
+      echo "  would: define/start/autostart libvirt's 'default' network (not active, or not readable)"
+    else
+      echo "  the libvirt 'default' network is not active, and the guest has no virbr0, no lease and no" >&2
+      echo "  resolver without it. Run:"
+      echo "    $VIRSH_SYS net-start default && $VIRSH_SYS net-autostart default"
+      echo "  and if that answers 'already active', dump the definition and look for the bridge:"
+      echo "    $VIRSH_SYS net-dumpxml default"
+      echo "   an active network with no virbr0 behind it is a dnsmasq that failed to start)" >&2
+      exit 2
+    fi
   fi
   NET_XML="$($VIRSH_SYS net-dumpxml default 2>/dev/null || true)"
-  HOST_IP="$(printf '%s\n' "$NET_XML" | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 | cut -d/ -f1 || true)"
-  GUEST_NET="$(printf '%s\n' "$NET_XML" | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 || true)"
-else HOST_IP=""; GUEST_NET=""; fi
+  # The bridge's name comes out of the XML; the bridge's *address and subnet* come out of the kernel.
+  # Both halves of that split were learned the hard way, on this box, with the network demonstrably up:
+  #   - libvirt prints attributes in SINGLE quotes (`<ip address='192.168.122.1' netmask='...'/>`), and
+  #     the sed that used to read them matched `<ip address="...">` — double quotes. It matched nothing,
+  #     HOST_IP came back empty, the whole firewall block below was skipped, and the script printed
+  #     "no virbr0 to read (libvirt net 'default' not defined?)" one line after printing "libvirt default
+  #     network active". Two silences that read as one, in the script the RUNBOOK calls the way to verify
+  #     a server — and the guest's two INPUT rules went unwritten on a box that had been through setup.
+  #   - even with the quotes fixed, the XML gives an address and a netmask, and what a firewall rule needs
+  #     is a *network*: `from 192.168.122.1` admits the host and refuses the guest. The kernel already
+  #     holds that, in CIDR form, because it is the kernel that put the address on the bridge — and it is
+  #     also the answer that is true of the packets about to be sent, as opposed to the one libvirt
+  #     intends. (`app/doctor_host.check_guest_network` is where libvirt's intent gets compared with
+  #     `.env`; that question is the other one, and it stays there.)
+  # Quote-agnostic on the one attribute that is still read, for the same reason `app/doctor_host.py` is.
+  BRIDGE="$(printf '%s\n' "$NET_XML" | sed -n "s:.*<bridge name=[\"']\([^\"']*\)[\"'].*:\1:p" | sed -n 1p)"
+  HOST_IP=""; GUEST_NET=""
+  if [ -n "$BRIDGE" ]; then
+    HOST_IP="$(ip -o -4 addr show dev "$BRIDGE" 2>/dev/null | awk 'NR==1{split($4,a,"/"); print a[1]}')"
+    GUEST_NET="$(ip -o -4 route show dev "$BRIDGE" 2>/dev/null | awk '$1 ~ /\// && $2 == "proto" {print $1; exit}')"
+  fi
+  if [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
+    NET_WHY=""
+  elif [ -n "$BRIDGE" ]; then
+    NET_WHY="libvirt defines 'default' on $BRIDGE, but $BRIDGE carries no IPv4 address: the network is"
+    NET_WHY="$NET_WHY defined and not up, or its bridge/dnsmasq failed. No firewall rule for the guest can"
+    NET_WHY="$NET_WHY be written against a bridge that carries nothing (RUNBOOK step 3; look with:"
+    NET_WHY="$NET_WHY ip -4 addr show $BRIDGE)"
+  elif [ -n "$NET_XML" ]; then
+    NET_WHY="libvirt's 'default' network names no <bridge name=...>, which is a definition this script"
+    NET_WHY="$NET_WHY cannot use: $VIRSH_SYS net-dumpxml default"
+  fi
+else HOST_IP=""; GUEST_NET=""; NET_WHY="virsh is not installed: RUNBOOK step 2 and step 3 are manual here"; fi
 if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
   need_root "firewall rules"
   # One read of the firewall for all three questions, and the judgement is not written here: it is
@@ -323,6 +426,23 @@ if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
   SUBMIT_HOST="${ARMARIUM_SUBMIT_HOST:-}"
   [ -n "$SUBMIT_HOST" ] || SUBMIT_HOST="${ARMARIUM_BIND:-$HOST_IP}"
   case "$SUBMIT_HOST" in ""|0.0.0.0|"::"|"*") SUBMIT_HOST="" ;; esac
+  # AGENTS rule 51, applied at the moment it is cheap: a loopback submit address with a guest configured
+  # is not a rule waiting to be written, it is a guest that cannot report anything. The URL the app hands
+  # the guest is derived from the address the app bound, so with ARMARIUM_BIND=127.0.0.1 (what
+  # .env.example ships, and right up until the edge merge) the guest is told to post to its own door —
+  # and a `ufw ... to 127.0.0.1` rule matches nothing that can ever arrive on virbr0. Writing that rule
+  # and printing "submit-port rule present" is how a box ends with a firewall that looks configured and a
+  # every-scrape-dies-on-submit failure; `app.doctor` says the same thing as `submit_address`, but here it
+  # is one line and no guest has been built yet.
+  SUBMIT_UNREACHABLE=0
+  case "$SUBMIT_HOST" in 127.*|localhost) SUBMIT_UNREACHABLE=1 ;; esac
+  if [ "$SUBMIT_UNREACHABLE" = "1" ]; then
+    echo "  NOT added: ARMARIUM_BIND is $SUBMIT_HOST, so the guest would be told to post its results to"
+    echo "   127.0.0.1 — inside the guest that is the guest's own door, and no rule on $HOST_IF can fix"
+    echo "   that. This is the expected state before the edge merge (RUNBOOK step 6), and nothing can"
+    echo "   scrape until it changes: name an address on $HOST_IF in ARMARIUM_BIND, or the address the"
+    echo "   guest should reach in ARMARIUM_SUBMIT_HOST, and re-run this script to get the rule."
+  fi
   submit_rule=(ufw allow in on "$HOST_IF")
   if [ -n "$SUBMIT_HOST" ]; then
     submit_rule+=(to "$SUBMIT_HOST")
@@ -330,7 +450,9 @@ if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
     echo "  ARMARIUM_BIND is a wildcard: the submit rule is written for any destination on $HOST_IF"
   fi
   submit_rule+=(port "$ARMARIUM_SUBMIT_PORT" proto tcp from "$GUEST_NET")
-  if ! ufw_has_in_rule "$ARMARIUM_SUBMIT_PORT" tcp "$SUBMIT_HOST"; then
+  if [ "$SUBMIT_UNREACHABLE" = "1" ]; then
+    echo "  (submit rule skipped: see above)"
+  elif ! ufw_has_in_rule "$ARMARIUM_SUBMIT_PORT" tcp "$SUBMIT_HOST"; then
     run "${submit_rule[@]}" comment 'armarium: scraper VM submits results home'
     if [ -n "$SUBMIT_HOST" ]; then
       echo "  (a submit rule naming some other destination is stale, not a second way in:"
@@ -351,11 +473,89 @@ else
     echo "  no virbr0 read: a dry run as $(id -un) may not be allowed to read qemu:///system. The three"
     echo "  rules below need root and need virbr0; step 3 has them verbatim for the real run." >&2
   else
-    echo "  no virbr0 to read (libvirt net 'default' not defined?) — apply RUNBOOK step 3 by hand" >&2
+    echo "  ${NET_WHY:-no virbr0 to read — apply RUNBOOK step 3 by hand}" >&2
   fi
 fi
 
+# --- firewall: what the edge needs from the host -----------------------------------------
+# The third ingress rule, and the only one that points the other way: Traefik's container to the app's UI
+# port. The app is a host process and the proxy is a container, so a request for the public hostname is a
+# connection from the docker segment into INPUT — and INPUT is DROP. That this needs a rule of its own is
+# not a theory about this app: Portcullis ships exactly one for `panel-api` over the same segment
+# (`allow from <edge subnet> to 172.17.0.1 port 8010 proto tcp`), its doctor fails when that rule is
+# missing or scoped to a stale range, and it proves the path with curl run *inside an edge container*.
+# Armarium's own route file already assumes the segment is admitted — that assumption is the whole reason
+# the edge credential exists, since a neighbour container is reachable and indistinguishable — and nothing
+# in this repo wrote or checked the rule. Without it a merged route 502s with *nothing in the app's log*,
+# which is the identical symptom a loopback bind produces, and step 4's warning about the bind then sends
+# an operator to the wrong file with a working firewall and a broken site.
+#
+# Deliberately outside the virbr0 block above: this rule has nothing to do with libvirt, and a rule the
+# edge needs must not go unwritten because the libvirt network happened to be down when setup ran.
+if command -v ufw >/dev/null; then
+  UI_BIND="${ARMARIUM_BIND:-}"
+  case "$UI_BIND" in
+    "" | 127.* | localhost | ::1)
+      # Not a failure: it is the state step 4 tells a pre-merge box to sit in, and the app itself refuses
+      # any other bind while the edge key is unset. Saying it here is what makes step 6 a checklist and
+      # not a mystery.
+      echo "  NOT added: the UI rule. The app binds ${UI_BIND:-nothing}, so nothing off this host can reach"
+      echo "   it and the rule would admit traffic that cannot exist. Name the address Traefik's container"
+      echo "   can reach in ARMARIUM_BIND (RUNBOOK step 4) and re-run this to get the rule."
+      ;;
+    *)
+      need_root "the UI firewall rule"
+      UI_STATUS="$(ufw status 2>/dev/null || true)"
+      # Where Traefik's packets come from. docker is the fact and the env is the fallback, in that order:
+      # this fleet's edge network is an *auto*-subnet, so the range the guest firewall is configured with
+      # (ARMARIUM_EDGE_SUBNET, docker0's range by default) is not necessarily the range the proxy is on —
+      # and a rule written from the wrong one admits nobody while looking configured.
+      EDGE_RANGE=""
+      EDGE_WHERE=""
+      if command -v docker >/dev/null; then
+        EDGE_RANGE="$(docker network inspect edge -f '{{(index .IPAM.Config 0).Subnet}}' 2>/dev/null || true)"
+        case "$EDGE_RANGE" in *.*/[0-9]*) EDGE_WHERE="the live 'edge' network" ;; *) EDGE_RANGE="" ;; esac
+      fi
+      if [ -z "$EDGE_RANGE" ]; then
+        EDGE_RANGE="${ARMARIUM_EDGE_SUBNET:-}"
+        EDGE_WHERE="ARMARIUM_EDGE_SUBNET"
+      fi
+      if [ -z "$EDGE_RANGE" ]; then
+        echo "  NOT added: the UI rule — no edge range to scope it to. There is no 'edge' network docker can"
+        echo "   describe and ARMARIUM_EDGE_SUBNET is empty. Step 3 has the command; derive the range with"
+        echo "   sudo docker network inspect edge -f '{{(index .IPAM.Config 0).Subnet}}'."
+      else
+        ufw_has_ui_rule() {
+          if [ -n "$1" ]; then
+            "$SELF/ufw_rule.sh" --port "$ARMARIUM_PORT" --proto tcp --dest "$1" --from "$EDGE_RANGE" <<<"$UI_STATUS"
+          else
+            "$SELF/ufw_rule.sh" --port "$ARMARIUM_PORT" --proto tcp --from "$EDGE_RANGE" <<<"$UI_STATUS"
+          fi
+        }
+        ui_rule=(ufw allow in from "$EDGE_RANGE")
+        case "$UI_BIND" in 0.0.0.0 | "::" | "*") UI_DEST="" ;; *) UI_DEST="$UI_BIND"; ui_rule+=(to "$UI_DEST") ;; esac
+        ui_rule+=(port "$ARMARIUM_PORT" proto tcp)
+        if ufw_has_ui_rule "$UI_DEST"; then
+          echo "  UI rule present: tcp from $EDGE_RANGE to ${UI_DEST:-any address} port $ARMARIUM_PORT"
+        else
+          run "${ui_rule[@]}" comment 'armarium UI from the edge network'
+          echo "  (the range came from $EDGE_WHERE; a rule for this port naming a different From is stale,"
+          echo "   not a second way in — sudo ufw status numbered, then sudo ufw delete <n>. The edge"
+          echo "   credential is what actually gates the app, so an unscoped 'Anywhere' rule is worse than"
+          echo "   none: the doctor reports it as ui_edge_rule.)"
+        fi
+      fi
+      ;;
+  esac
+fi
+
 # --- the app itself ---------------------------------------------------------------------
+# Root runs this script, and the two `make` calls below import from the checkout — so without this the
+# first thing a root-run setup leaves in an operator's tree is root-owned `__pycache__` directories,
+# which is the same mistake AGENTS rule 50 made of the database: a tool that runs as root creating state
+# somebody else owns. A `PYTHONPYCACHEPREFIX` under /tmp would be worse than the problem (a world-writable
+# prefix is a directory where a planted .pyc gets imported by root), so the answer is to write none.
+export PYTHONDONTWRITEBYTECODE=1
 run make -C "$REPO" venv
 echo "  gates on this box:"
 run make -C "$REPO" check
@@ -428,14 +628,35 @@ fi
 # .env names are written into a drop-in at install time. Regenerated from .env on every run: edit .env
 # and re-run this script, never the drop-in.
 DROP="/etc/systemd/system/$SERVICE.d/state.conf"
+# `ProtectHome=true` in the shipped unit makes /home, /root and /run/user invisible to the service, and a
+# checkout under one of them therefore has no python: the unit dies at EXEC with
+# `Unable to locate executable /home/you/…/.venv/bin/python: No such file or directory` — about a file that
+# is plainly there, and which a `runuser -u armarium` test run by hand *executes fine*, because the shell
+# test has no sandbox and the unit does. Measured here on the first run of this script: the unit installed,
+# enabled, and refused to start. The checkout the RUNBOOK names (/opt/armarium-repo) is outside the
+# protected homes, so this only bites a box running the app from a home directory — which is every dev box
+# and every first attempt. `read-only` keeps the point of the setting (the service cannot read or write
+# anybody's files) while letting it execute its own code, and everything it writes is named in
+# `ReadWritePaths=` below, elsewhere.
+HOMED=0
+case "$PREFIX" in /home/*|/root*|/run/user/*) HOMED=1 ;; esac
+if [ "$HOMED" = "1" ]; then
+  echo "  the checkout is under a protected home ($PREFIX), so the unit gets ProtectHome=read-only"
+  echo "  instead of the shipped true: with true the service cannot see its own python and exits at EXEC."
+  echo "  It still cannot read or write anything under $PREFIX — it can only execute it." >&2
+fi
 if [ "$DRY" = "1" ]; then
   echo "  would: write $DROP: ReadWritePaths=${STATE_DIRS[*]} $PREFIX/var"
+  [ "$HOMED" = "1" ] && echo "  would: and ProtectHome=read-only, for the reason above"
 else
   install -d -m 0755 "$(dirname "$DROP")"
   {
     echo "# generated by deploy/setup.sh from $ENV_FILE — change .env and re-run setup, not this file"
     echo "[Service]"
     printf 'ReadWritePaths=%s\n' "${STATE_DIRS[*]} $PREFIX/var"
+    if [ "$HOMED" = "1" ]; then
+      echo "ProtectHome=read-only"
+    fi
   } > "$DROP"
   systemctl daemon-reload
 fi
@@ -444,20 +665,34 @@ echo "  not started by this script: run deploy/doctor.sh, then 'systemctl start 
 echo "  (the unit is $SERVICE, the checkout it points at is $PREFIX; update.sh takes --unit ${SERVICE%.service})"
 
 # --- the guest: image, domain, boot unit --------------------------------------------------
-if [ "$IMAGE" = "1" ] && command -v virsh >/dev/null; then
-  need_root "image build and domain definition"
-  if [ "$DRY" = "1" ]; then echo "  would: build the guest image (long; root + network) unless --no-image"; else
-    run "$REPO_DEPLOY/guest/build.sh"
-    run $VIRSH_SYS define "$REPO/deploy/guest/domain.xml"
-    run $VIRSH_SYS start armarium-guest || echo "  domain did not start: check deploy/guest/README.md (rule 26: a rebuilt image is not the running guest)"
-  fi
+# Two separate things, and `--no-image` used to skip both: building the disk (long, needs network, and
+# already done on a server that has built one) and installing the boot unit (two seconds, and the only
+# thing that starts the domain after a host reboot). Conflating them meant the flag an operator reaches
+# for when the image is already built also skipped the unit whose absence `app.doctor` answers as
+# `vm_boot_unit` — the guest comes back `shut off` from every reboot and the queue looks busy.
+if command -v virsh >/dev/null; then
+  need_root "boot unit"
   if [ -f /etc/systemd/system/armarium-vm-boot.service ]; then echo "  boot unit installed"; else
     run install -m 0644 "$REPO/deploy/guest/armarium-vm-boot.service" /etc/systemd/system/
     run systemctl daemon-reload
     run systemctl enable armarium-vm-boot
+    # Enabled is not started. On a box that is already up — which is every box this line ever runs on —
+    # systemd will not run the unit until the next boot, so the domain stays down for the rest of the
+    # session and the operator is told it is handled. `--now` is the whole point of the unit existing.
+    run systemctl start armarium-vm-boot
+  fi
+  if [ "$IMAGE" = "1" ]; then
+    need_root "image build and domain definition"
+    if [ "$DRY" = "1" ]; then echo "  would: build the guest image (long; root + network)"; else
+      run "$REPO_DEPLOY/guest/build.sh"
+      run $VIRSH_SYS define "$REPO/deploy/guest/domain.xml"
+      run $VIRSH_SYS start armarium-guest || echo "  domain did not start: check deploy/guest/README.md (rule 26: a rebuilt image is not the running guest)"
+    fi
+  else
+    echo "  --no-image: the guest image was not rebuilt or defined. RUNBOOK steps 1-2 before the app can scrape anything."
   fi
 else
-  echo "  skipping the guest (no virsh, or --no-image). RUNBOOK steps 1-2 before the app can scrape anything." >&2
+  echo "  no virsh: skipping the guest work (the boot unit needs it). RUNBOOK steps 1-2 before the app can scrape anything." >&2
 fi
 
 echo "== done. Not done on purpose:"

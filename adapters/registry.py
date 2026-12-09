@@ -58,17 +58,20 @@ ALLOWED_MODULES: frozenset[str] = frozenset(
     }
 )
 
-#: Names an adapter may not call. `open` and `__import__` are the obvious ones; `getattr` is here
-#: because a model that cannot write `import socket` will write `getattr(__import__, "x")` if it can.
+#: Names an adapter may not call. `getattr` is here because a model that cannot write
+#: `import socket` will write `getattr(x, "system")`; `__import__` is here because it is the same door
+#: with the name already printed on the page — see `FORBIDDEN_NAMES` below, which exists because this
+#: line used to be a lie about itself.
 FORBIDDEN_CALLS: frozenset[str] = frozenset(
     {
+        "__import__",
         "breakpoint",
         "compile",
         "eval",
         "exec",
         "getattr",
         "globals",
-        "inputs",
+        "input",
         "locals",
         "open",
         "setattr",
@@ -76,9 +79,73 @@ FORBIDDEN_CALLS: frozenset[str] = frozenset(
     }
 )
 
-#: Attribute names that let a module reach out through an object it was handed.
+#: …and these may not be *named at all*, bound or read, because binding one is how a name list is
+#: walked around: `f = __import__` then `f("os")`, or `h = open` then `h("…/armarium.sqlite3")`, is
+#: ordinary-looking code whose callee no list can predict.
+#:
+#: This set is the fix for a hole the file's own comment had already documented and not closed: the
+#: header above used to read "`open` and `__import__` are the obvious ones" while `__import__` was in no
+#: set, so `__import__("os").system(...)` and `__builtins__["__imp" "ort__"]("os")` both passed
+#: `check_source` — in the guest *and* in the app, which is where it matters: this source comes from a
+#: model that has just read a stranger's web page, and `app/adapter_loop.py` executes the draft in the
+#: app process as the service user, whose reach includes the database, the object store and the edge
+#: credential, the machine token and the model key sitting in its environment.
+#:
+#: The split against `FORBIDDEN_CALLS` is deliberate and is about false positives, not about capability:
+#: `input`, `vars`, `locals`, `breakpoint` and `compile` are refused as calls only, because they are
+#: ordinary words that honest code uses as variable names (`input = page.text`) and stealing them gets a
+#: drafted scraper nothing. The six plain names below are what you would actually want to steal.
+#: `__name__` is deliberately absent from the dunder part: the shipped reference adapter reads
+#: `type(e).__name__` in its own error path, and a gate that refuses the example it shows the drafter
+#: guarantees a refused draft three rounds later.
+FORBIDDEN_NAMES: frozenset[str] = frozenset(
+    {
+        "__builtin__",
+        "__builtins__",
+        "__import__",  # in both sets on purpose: called, it is a call; bound, it is a handle
+        "__loader__",
+        "__package__",
+        "__spec__",
+        "eval",
+        "exec",
+        "getattr",
+        "globals",
+        "open",
+        "setattr",
+    }
+)
+
+#: Attribute names that let a module reach out through an object it was handed. The `__dunder__` that
+#: matter are the ones that turn *any* object into the interpreter: the class chain
+#: (`__class__`/`__bases__`/`__mro__`/`__subclasses__`) walks to `object` and then to every loaded class,
+#: `__globals__`/`__code__`/`__dict__` read a live namespace, and `__getattribute__`/`__getattr__` are
+#: how a blocked name is fetched without being named. `__reduce__`/`__setstate__` are the same trick
+#: deferred to whatever unpickles this module's output later.
 FORBIDDEN_ATTRS: frozenset[str] = frozenset(
-    {"__class__", "__bases__", "__subclasses__", "__globals__", "__code__", "__mro__", "__dict__"}
+    {
+        "__bases__",
+        "__class__",
+        "__class_getitem__",
+        "__closure__",
+        "__code__",
+        "__dict__",
+        "__func__",
+        "__getattr__",
+        "__getattribute__",
+        "__globals__",
+        "__init_subclass__",
+        "__loader__",
+        "__mro__",
+        "__objclass__",
+        "__reduce__",
+        "__reduce_ex__",
+        "__self__",
+        "__setstate__",
+        "__spec__",
+        "__subclasses__",
+        "__subclasshook__",
+        "__wrapped__",
+    }
 )
 
 #: Every name the contract requires on the adapter class. Missing one is not a style problem: the
@@ -121,6 +188,13 @@ def check_source(source: str) -> list[str]:
     except SyntaxError as e:
         return [f"does not parse: {e.msg} at line {e.lineno}"]
 
+    # A forbidden name written as a call gets the sharper "calls X()" message from the branch below, so
+    # the name branch skips exactly those nodes. It must not skip the name in general: `f = __import__`
+    # and `f = open` bind a forbidden callable to a name no list can predict, and `f(...)` then reads as
+    # ordinary code. Skipping a forbidden name because it also appears as a callee is how a list of
+    # forbidden *calls* becomes a list of forbidden *spellings of the start of a line*.
+    called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -136,6 +210,20 @@ def check_source(source: str) -> list[str]:
                 problems.append(f"calls {fn.id}(), which an adapter may not use")
             if isinstance(fn, ast.Attribute) and fn.attr in FORBIDDEN_ATTRS:
                 problems.append(f"reads {fn.attr}, which reaches around the allowed interface")
+            if isinstance(fn, ast.Subscript):
+                # `d[key](...)` calls whatever a dictionary happens to hold. An adapter has no use for
+                # that (the contract's `transforms` are *data*, applied by `app.text.html_extract`), so
+                # the only thing it can buy is a callable this file never named — which is exactly what
+                # a name-based gate cannot see and must therefore refuse.
+                problems.append(
+                    "calls something it computed (`x[y](...)`) instead of something it named; "
+                    "dispatch with if/elif"
+                )
+        elif isinstance(node, ast.Name) and id(node) not in called and node.id in FORBIDDEN_NAMES:
+            problems.append(
+                f"names {node.id} outside a call: an adapter may not bind a handle to it "
+                "(if this is a variable name, rename the variable)"
+            )
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRS:
             problems.append(f"names {node.attr}, which reaches around the allowed interface")
     return sorted(set(problems))

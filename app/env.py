@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,8 +45,39 @@ def parse_env_file(path: str | Path) -> dict[str, str]:
 
 
 def apply_env_file(path: str | Path = ".env") -> None:
-    """Load .env into os.environ without overriding what is already set."""
-    for k, v in parse_env_file(path).items():
+    """Load .env into os.environ without overriding what is already set.
+
+    A file that is there and cannot be read is said out loud, in these words, rather than raised as an
+    `Errno 13` traceback or skipped as if it were absent. Both halves matter and they are a pair: the
+    service gets its real configuration from systemd's `EnvironmentFile=`, which systemd reads as root and
+    which is usually *not* this file, so a leftover `.env` in the checkout owned by a human and mode 0600
+    (what `cp .env.example .env` makes) is not missing configuration at all — it is a second file nobody
+    meant the service to read. And yet skipping it silently is the worst of the three: the run then dies
+    two lines later on `missing required setting ARMARIUM_DB`, on a box whose configuration is complete,
+    which is this file's own lesson about a signal nobody can believe. The traceback named a permission and
+    a path and no action; this names both fixes.
+    """
+    p = Path(path)
+    try:
+        values = parse_env_file(p)
+    except PermissionError as exc:
+        # Said out loud on stderr and then *carried on*, not raised. A service whose configuration arrived
+        # from systemd's `EnvironmentFile=` (read as root, usually not this file) is fully configured and
+        # has no business refusing to start because of a leftover `.env` in the checkout owned by a human
+        # and mode 0600 — which is what `cp .env.example .env` makes, and what a box that has ever been run
+        # by hand has sitting in it. But it is not silence either: the run that *did* need this file now
+        # fails two lines later with "missing required setting ARMARIUM_DB" beside this warning naming the
+        # file it could not read, instead of a permission traceback about a file nobody meant the service to
+        # read, or a silent fallthrough that reads as a bug in the settings.
+        print(
+            f"warning: {p} exists but this process may not read it ({exc.strerror}), so it was skipped. "
+            "Fine if the configuration came from the environment (systemd's EnvironmentFile= reads as "
+            "root); if a setting is missing after this line, make the file readable by this user or move "
+            "it out of the checkout.",
+            file=sys.stderr,
+        )
+        return
+    for k, v in values.items():
         os.environ.setdefault(k, v)
 
 
@@ -72,6 +104,15 @@ class Config:
     store_prefix: str = "/models"
     panel_env: str = "/opt/panel/.env"
     repo_env: str = "/opt/armarium-repo/.env"
+    #: The **checkout** — the directory, and `deploy/guest/images/manifest.json` inside it is the fact
+    #: `guest_image_address` compares the guest's baked address against. This is the same knob
+    #: `deploy/setup.sh` reads, and it is deliberately not `repo_env`: that one is the deployment's env
+    #: *file*, and `setup.sh --env /etc/armarium/armarium.env` (which the RUNBOOK tells the server to do,
+    #: because a directory full of secrets should not be inside a git checkout) puts it somewhere with no
+    #: manifest in it. Empty means "beside `repo_env`", which is the installed layout where that file is
+    #: the checkout's own `.env`. `deploy/doctor.sh` fills it in from the tree it is running in, so the
+    #: answer always names a checkout that exists on this machine.
+    repo_dir: str = ""
     traefik_dynamic: str = "/opt/panel/traefik/dynamic"
     # Where the markdown library lives. Empty means beside the object store (app.library.layout),
     # which is what production wants: the library is hand-edited and must be in the same place the
@@ -80,6 +121,10 @@ class Config:
     # Where installed adapters are materialised from the object store. The guest gets the same
     # files pushed to it; neither directory is source, and neither is in git.
     adapter_dir: str = ""
+    #: The object store only ever grows (rule 4), so free space is a fact with a deadline rather than a
+    #: curiosity. Below this many GB the doctor fails: a translate job that cannot write is a broken
+    #: deployment, and it is a broken deployment that has already eaten the model's tokens.
+    min_free_gb: int = 20
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -105,9 +150,11 @@ class Config:
             store_prefix=(e.get("ARMARIUM_STORE_PREFIX") or "/models").strip(),
             panel_env=(e.get("ARMARIUM_PANEL_ENV") or "/opt/panel/.env").strip(),
             repo_env=(e.get("ARMARIUM_REPO_ENV") or "/opt/armarium-repo/.env").strip(),
+            repo_dir=(e.get("ARMARIUM_REPO") or "").strip(),
             traefik_dynamic=(e.get("ARMARIUM_TRAEFIK_DYNAMIC") or "/opt/panel/traefik/dynamic").strip(),
             library_root=(e.get("ARMARIUM_LIBRARY") or "").strip(),
             adapter_dir=(e.get("ARMARIUM_ADAPTER_DIR") or "").strip(),
+            min_free_gb=num("ARMARIUM_MIN_FREE_GB", 20),
         )
 
     def missing_for_run(self) -> list[str]:

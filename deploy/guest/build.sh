@@ -575,9 +575,21 @@ LOOP_DEV="$LOOP"; LOOP=""
 # Up to 90 s: the loop device's autoclear waits for the last write of the just-unmounted
 # filesystem to reach the backing file, and on a slow disk that is not instant. Detaching
 # early is what we refuse to do, not what we retry around.
+# `losetup_attached`, not `losetup -j | grep -q .`. This file runs under `set -euo pipefail`, and a
+# pipeline ending in `grep -q` is not a test of the output there: `grep -q` exits the moment it matches,
+# `losetup` is still writing, takes SIGPIPE, and the pipeline's status is 141 — which reads as "nothing
+# attached". The first reader of that answer is the guard below, which exists to refuse converting a disk
+# the kernel may still be writing; a false "detached" is a build that ships a qcow2 whose bytes are not the
+# bytes of the filesystem it just made. One process, asked for its output, is the only honest form of the
+# question.
+losetup_attached() {
+  local out
+  out="$(losetup -j "$1" 2>/dev/null || true)"
+  [ -n "$out" ]
+}
 for _ in $(seq 1 10); do
   losetup -d "$LOOP_DEV" 2>/dev/null
-  losetup -j "$WORK/root.raw" | grep -q . || break
+  losetup_attached "$WORK/root.raw" || break
   sleep 1
 done
 # What we actually refuse to convert is a filesystem that is still MOUNTED, or a file
@@ -588,7 +600,7 @@ done
 # — and the raw file's own page cache is the authoritative copy once the unmount returned,
 # because loop writes through exactly that cache. So: refuse on mount or opener, and say
 # out loud when the only thing left is the deferred detach.
-if losetup -j "$WORK/root.raw" | grep -q .; then
+if losetup_attached "$WORK/root.raw"; then
   # `|| true` inside the substitution: findmnt exits 1 when nothing is mounted, and an
   # assignment takes its status — with set -e that kills the build silently at the exact
   # point where everything is fine

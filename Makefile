@@ -10,7 +10,18 @@ PY_BOOT := python3
 # Same literal-env loader discipline as Servitor: `source` can execute a value that
 # contains $(...), so each line is split on the first = and exported as one quoted word.
 # The file stays optional on a dev box, and docker compose / systemd read the same bytes.
-ENV_LOAD := if [ -f .env ]; then while IFS= read -r line; do case "$$line" in [A-Za-z_]*) n=$${line%%=*}; v=$$(printf '%s' "$$line" | cut -s -d= -f2-); export "$$n=$$v" ;; esac; done < ./.env; fi
+#
+# The file is `$(ENV_FILE)`, not `.env`, because `deploy/setup.sh --env PATH` writes PATH into the unit's
+# `EnvironmentFile=` and every script under deploy/ reads `$ARMARIUM_ENV_FILE`: make is one of the readers
+# of the same fact, and a `make doctor` that opened `.env` while the service reads `/etc/armarium/
+# armarium.env` reports about a deployment that is not running.
+ENV_FILE := $(if $(ARMARIUM_ENV_FILE),$(ARMARIUM_ENV_FILE),.env)
+ENV_LOAD := if [ -f $(ENV_FILE) ]; then while IFS= read -r line; do case "$$line" in [A-Za-z_]*) n=$${line%%=*}; v=$$(printf '%s' "$$line" | cut -s -d= -f2-); export "$$n=$$v" ;; esac; done < $(ENV_FILE); fi
+
+# `test` and `integration` deliberately do NOT load the env file at all. AGENTS rule 18 is that a test
+# must never see a developer's `.env`; exporting it is precisely that, one level above the cwd trick the
+# subprocess tests use to dodge it, and `test/conftest.py` now refuses to run with ARMARIUM_* in the
+# environment so the rule is enforced rather than remembered.
 
 .PHONY: venv check test test-live lint format guest sync update doctor doctor-local deploy
 
@@ -43,11 +54,11 @@ check: venv
 
 ## stub-only suite: unit + pipeline + mocks (no network, no VM, no model)
 test: venv check
-	$(ENV_LOAD); $(PY) -m pytest test/unit test/pipeline test/mocks_test -v
+	$(PY) -m pytest test/unit test/pipeline test/mocks_test -v
 
 ## the same suite plus the API surface over the mock site + mock router
 integration: venv
-	$(ENV_LOAD); $(PY) -m pytest test/integration -v
+	$(PY) -m pytest test/integration -v
 
 ## the last mile: one real chapter translated + reviewed + fixed against the
 ## configured router (https://llm.pietrasik.top/v1). Never part of `make test`.
@@ -84,6 +95,9 @@ update:
 
 doctor:
 	@echo "the doctor is the deploy gate: green before a restart, and after every sync (step 8)"
+	@if [ "$$(id -u)" != 0 ]; then echo "     not root: on the server this is 'sudo make doctor' — the unit, libvirt,"; \
+	  echo "     'ufw status' and .env itself (root:armarium 0640 after setup.sh) all need it. Those checks"; \
+	  echo "     SKIP without root, and a skipped check is not a pass."; fi
 	$(ENV_LOAD); ./deploy/doctor.sh $(DOCTOR_ARGS)
 
 ## first install is documented, not scripted — the operator decisions (VM IP,

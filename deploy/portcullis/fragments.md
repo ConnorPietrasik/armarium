@@ -23,8 +23,15 @@ and a placeholder, not a generator:
 # armarium: the edge credential Traefik injects and the app re-checks on every route (the SSE stream
 # included). The value is Armarium's, sitting in /opt/armarium-repo/.env from the first install —
 # pasting a second random one here produces a site that is up and 401s everything.
-# `check_armarium_edge_key()` (setup/common.sh) is what refuses a mismatch.
-sed -i -e "s|__ARMARIUM_EDGE_KEY__|REPLACE_ME|g" "$REPO_ROOT/.env"
+# `check_armarium_edge_key()` (setup/07-doctor.sh) is what refuses a mismatch.
+# Read the app's value if its checkout is already on this box; if it is not, leave the panel's own
+# sentinel for "not filled in" (`load_env` checks `NAMESILO_API_KEY` against the same word). Both
+# §2's guard and §3's doctor know that word: a placeholder here is a `warn` and a refused sync, which
+# is the truth ("routed from here, key not carried over yet") — whereas an empty value would ship as
+# an empty header and a *second random* value would be reported as drift by a check that cannot tell
+# which of the two files invented it.
+armarium_edge_seed="$(sudo grep -m1 -E '^[[:space:]]*ARMARIUM_EDGE_KEY[[:space:]]*=' /opt/armarium-repo/.env 2>/dev/null | cut -d= -f2- || true)"
+sed -i -e "s|__ARMARIUM_EDGE_KEY__|${armarium_edge_seed:-REPLACE_ME}|g" "$REPO_ROOT/.env"
 ```
 
 `ARMARIUM_SUBMIT_TOKEN` is **not** a panel secret: it is the machine credential between the app and the
@@ -40,7 +47,9 @@ The pietrasik.top host has run the panel for a long time, so the operator adds
 hand, and `check_armarium_edge_key()` below is what proves the two files agree. The sed line is still worth
 adding: it is what keeps a *future* regeneration from shipping the placeholder, and the script's own
 placeholder-survival assert derives its owned set from the sed list, so a `__ARMARIUM_EDGE_KEY__` in
-`.env.example` with no sed line fails that assert.
+`.env.example` with no sed line fails that assert. And when it does run on a box where the app is already
+installed, it copies the app's value rather than asking for one — which is the only way this fragment can
+produce a working site without an operator in the middle.
 
 **Which `.env`, exactly — because the wrong one of these two files is a trap with a delayed fuse.** The
 file every panel script reads is `$REPO_ROOT/.env`: `00-preflight`/`load_env` die without it
@@ -66,19 +75,31 @@ that turns "nobody substituted it" from a 401 mystery into one line of output.
 Write the substitution as three lines, not one, and in this order:
 
 ```sh
-  # armarium: read it guarded, then refuse to ship an empty one. `common.sh` is `set -euo pipefail`, so a
-  # bare "$ARMARIUM_EDGE_KEY" in the middle of `stack_sync_configs` does not print a useful error — it
-  # dies half-way through the sync, with the deployed middleware still holding the literal placeholder
-  # and `up -d` never reached. And sed answers an *unset* variable by writing nothing at all: no
-  # placeholder survives, the leftover grep below passes, and Traefik sends an empty header, which the
-  # app refuses exactly like a wrong one. "Auth is broken" from a browser; nothing on the panel side
-  # says the word key.
+  # armarium: read it guarded, then refuse to ship an empty one or an unfilled one. `common.sh` is
+  # `set -euo pipefail`, so a bare "$ARMARIUM_EDGE_KEY" in the middle of `stack_sync_configs` does not
+  # print a useful error — it dies half-way through the sync, with the deployed middleware still holding
+  # the literal placeholder and `up -d` never reached. And sed answers an *unset* variable by writing
+  # nothing at all: no placeholder survives, the leftover grep below passes, and Traefik sends an empty
+  # header, which the app refuses exactly like a wrong one. "Auth is broken" from a browser; nothing on
+  # the panel side says the word key. `REPLACE_ME` is the third shape and §1 is what writes it, on a
+  # panel that regenerates `.env` before the operator has carried Armarium's value over — the panel's own
+  # sentinel for "not filled in" (`load_env` checks `NAMESILO_API_KEY` against it), so it belongs in this
+  # guard for the same reason the other two do.
+  # Escaped with `sed_escape_replacement` like every other value in this function, and not for style: a
+  # secret may contain `&`, and sed reads an unescaped `&` in a replacement as "the text just matched".
+  # The deployed middleware would then carry `__ARMARIUM_EDGE_KEY__` *inside* the header value while both
+  # `.env` files hold the right string — and `check_armarium_edge_key()` compares the two `.env` files,
+  # never the file this sed writes, so the panel's doctor would report agreement about a header that 401s
+  # every request. This is the one place the substituted bytes exist, so it is the only place they can be
+  # checked.
   armarium_edge_key="${ARMARIUM_EDGE_KEY:-}"
   if grep -q '__ARMARIUM_EDGE_KEY__' "$REPO_ROOT/compose/traefik/dynamic/middlewares.yml" \
-     && { [ -z "$armarium_edge_key" ] || [ "$armarium_edge_key" = '__ARMARIUM_EDGE_KEY__' ]; }; then
-    die "ARMARIUM_EDGE_KEY is empty in \$REPO_ROOT/.env and compose/traefik/dynamic/middlewares.yml defines armarium-edge: copy the value out of /opt/armarium-repo/.env (sudo grep '^ARMARIUM_EDGE_KEY=' /opt/armarium-repo/.env). An empty value ships as an empty header and every armarium request 401s."
+     && { [ -z "$armarium_edge_key" ] || [ "$armarium_edge_key" = '__ARMARIUM_EDGE_KEY__' ] \
+          || [ "$armarium_edge_key" = 'REPLACE_ME' ]; }; then
+    die "ARMARIUM_EDGE_KEY is empty or still a placeholder in \$REPO_ROOT/.env and compose/traefik/dynamic/middlewares.yml defines armarium-edge: copy the value out of /opt/armarium-repo/.env (sudo grep '^ARMARIUM_EDGE_KEY=' /opt/armarium-repo/.env). An empty or placeholder value ships as a header the app refuses, and every armarium request 401s."
   fi
-  -e "s|__ARMARIUM_EDGE_KEY__|${armarium_edge_key}|g" \
+  v_armarium_edge_key="$(sed_escape_replacement "$armarium_edge_key")"
+  -e "s|__ARMARIUM_EDGE_KEY__|${v_armarium_edge_key}|g" \
 ```
 
 The `grep` guard is what stops this becoming the panel's own servitor problem: `load_env()` dies
@@ -107,7 +128,17 @@ under the deployed `traefik/` that the repo tree does not carry. Every fragment 
 therefore a change to the panel **checkout**; anything hand-edited into `/opt/panel` is a change until
 the next `make update`.
 
-## 3. `setup/common.sh` — `check_armarium_edge_key()`
+## 3. `setup/07-doctor.sh` — `check_armarium_edge_key()`
+
+**Which file this function lives in is the whole section, and the obvious answer is wrong.** It reads two
+`.env` files and reports drift, so it looks like a `common.sh` helper next to `stack_sync_configs`. It is
+not: `setup/07-doctor.sh` sources **one** file, `setup/envload.sh` (line 7), and never `common.sh` — the
+panel's own servitor drift check defines `serv_pk_norm()` *inside* `07-doctor.sh` (line 1385, inside the
+servitor section) for exactly that reason. Put `check_armarium_edge_key()` in `common.sh` and the call in
+§4 is `command not found`: 127, which falls through `case 0) … 1) …` to `*)` → **`bad`** → `make update`
+rolls the whole fleet back because a helper was defined in a file the doctor never loads, which is AGENTS
+rule 60's forbidden outcome reached from a direction nobody was watching — the panel reddening itself over
+Armarium's own wiring, with a message naming the edge key.
 
 ```sh
 # armarium: the key Traefik injects must equal the key the app expects. The app does no authentication
@@ -116,17 +147,26 @@ the next `make update`.
 # Both files are root-owned and mode 0600/0640, and `make update` / `make doctor` run as the operator:
 # 07-doctor.sh reads the panel's own .env with `sudo grep` for exactly that reason, and so must this, or
 # both variables come back empty and this reports "not filled in" about a key that is sitting there.
-# The normalisation is the servitor drift check's (`serv_pk_norm`): trim, then strip one pair of matching
-# quotes — the panel's sed, systemd's EnvironmentFile and Armarium's own literal parser all agree on that,
-# so a value quoted on one side and bare on the other is the SAME key, and calling that drift sends an
-# operator off to regenerate a secret that never changed. Neither branch ever prints a value: either side
-# may be the only readable record of the string.
-check_armarium_edge_key() { # 0 agree, 1 unusable/empty, 2 mismatch — the caller decides how loud
+# The normalisation is the servitor drift check's (`serv_pk_norm`, 07-doctor.sh:1385 — the same file, for
+# the same reason): trim, then strip one pair of matching quotes — the panel's sed, systemd's
+# EnvironmentFile and Armarium's own literal parser all agree on that, so a value quoted on one side and
+# bare on the other is the SAME key, and calling that drift sends an operator off to regenerate a secret
+# that never changed. Neither branch ever prints a value: either side may be the only readable record.
+# `07-doctor.sh` is `set -uo pipefail` and deliberately not `-e`, so a nonzero return here is safe to
+# return to a caller; `common.sh` *is* `-e`, which is why §2's inline guard dies instead of returning.
+check_armarium_edge_key() { # 0 agree, 1 unusable/empty/placeholder, 2 mismatch — the caller decides how loud
   local a b
   a="$(sudo grep -m1 -E '^[[:space:]]*ARMARIUM_EDGE_KEY[[:space:]]*=' "$REPO_ROOT/.env" 2>/dev/null | cut -d= -f2- || true)"
   b="$(sudo grep -m1 -E '^[[:space:]]*ARMARIUM_EDGE_KEY[[:space:]]*=' /opt/armarium-repo/.env 2>/dev/null | cut -d= -f2- || true)"
   a="$(armarium_key_norm "$a")"; b="$(armarium_key_norm "$b")"
   [ -n "$a" ] || { echo "armarium: ARMARIUM_EDGE_KEY is not filled in $REPO_ROOT/.env"; return 1; }
+  # A placeholder is 1 and not 2, and the difference is the whole point of the two codes. §1 writes
+  # `REPLACE_ME` into a regenerated `.env`, and "the panel has not been given Armarium's key yet" is the
+  # routed-but-not-installed state this section is explicitly told to `warn` about. Report it as drift
+  # and the first `make update` after the route is merged — before anybody has copied the key, which is
+  # the order the RUNBOOK itself gives — reddens the doctor and rolls the whole fleet back over a
+  # schedule. Rule 60, arriving through the placeholder instead of through the VM.
+  [ "$a" = 'REPLACE_ME' ] && { echo "armarium: $REPO_ROOT/.env still holds the REPLACE_ME placeholder — copy the value out of /opt/armarium-repo/.env"; return 1; }
   [ -n "$b" ] || { echo "armarium: no ARMARIUM_EDGE_KEY in /opt/armarium-repo/.env"; return 1; }
   [ "$a" != "$b" ] || return 0
   echo "armarium: the panel's ARMARIUM_EDGE_KEY and /opt/armarium-repo/.env disagree — every request 401s"
@@ -145,15 +185,15 @@ file that holds it, the way the panel's own scripts do. **Parse it, never `sourc
 allowed to contain `$(...)`, and a shell that sources the file runs the secret (AGENTS rule 42 — the
 same reason `deploy/guest/parse_env.py` exists).
 
-Two callers, and write both. A check with no caller is worse than no check — this repo has one
-(`anomaly.check_identity`) that passed its own unit tests for months with nothing ever calling it — so:
+Two places check this, and they are not the same check — do not collapse them into one call:
 
-- **`stack_sync_configs`, before the sed** — the §2 block, which `die`s when the middleware is merged and
-  the key is empty or still a placeholder. It is the only place that can stop an empty header ever
-  reaching a deployed file.
-- **`setup/07-doctor.sh`, the armarium section** — `bad` on a mismatch (§4), because that is panel-owned
-  config and the fix is in this repo's files; `warn` when Armarium is routed from here but has no
-  checkout yet, because that is a schedule and not a fault.
+- **`stack_sync_configs`, before the sed** — the §2 block, inline in `common.sh`. It does not call this
+  function and cannot (wrong file, above); it re-derives the one fact that matters *there*: is the value
+  about to be substituted empty or still a placeholder. That is the only place that can stop an empty
+  header ever reaching a deployed file, and `die` is right there because `common.sh` is `-e` anyway.
+- **`setup/07-doctor.sh`, the armarium section** — this function, called by §4: `bad` on a mismatch
+  (rc 2), because that is panel-owned config and the fix is in this repo's files; `warn` on rc 1 (routed
+  from here, no value to compare — a schedule, not a fault); `ok` on 0.
 
 `/opt/armarium-repo` is the checkout the panel-do actions below assume; if the app directory ends up
 somewhere else, change it here and in `deploy/setup.sh` — one of the two is how that drift starts.
@@ -181,36 +221,61 @@ division the servitor section draws, which `bad`s on its own key drift and its o
 
 ```sh
 # `section` is the real helper (setup/07-doctor.sh:104) and the verbs under it are ok/warn/skip/bad/hint.
-# `deploy/doctor.sh` has no --json and no machine format: it prints and exits 0 ok / 1 warn / 2 fail.
+# `deploy/doctor.sh` forwards its arguments to `python -m app.doctor` ("$@") and has no machine format: it
+# prints and exits 0 ok / 1 warn / 2 fail.
 section "armarium (translation agent VM)"
 # Gated on the route, the way the servitor section is gated on `servitor_defined`: a project this edge
 # does not route is not this panel's business and must not be able to answer about it.
 armarium_route="$(grep -l 'armarium\.pietrasik\.top' \
-    "$REPO_ROOT"/compose/traefik/dynamic/*.yml /opt/panel/traefik/dynamic/*.yml 2>/dev/null | head -1 || true)"
+    "$REPO_ROOT"/compose/traefik/dynamic/*.yml /opt/panel/traefik/dynamic/*.yml 2>/dev/null | sed -n '1p' || true)"
 if [ -z "$armarium_route" ]; then
   skip "no armarium route in this stack (not installed here)"
 else
-  # Panel-owned facts: allowed to be bad, because the fix lives in this repo's files.
-  check_armarium_edge_key; case $? in
+  # Panel-owned facts first: allowed to be bad, because the fix lives in this repo's files.
+  # `check_armarium_edge_key` is §3's function and is defined in THIS file — 07-doctor.sh sources only
+  # envload.sh, never common.sh, so a helper that lived in common.sh would be "command not found" here.
+  # 127 would fall through `case 0) … 1) …` into the `*)` below: a red doctor of the panel's own making,
+  # and `make update` rolling the whole fleet back over a function filed in the wrong script (rule 60).
+  # The `rc=$?` after the assignment is the whole trick: a simple `var="$(func)"` assignment takes the
+  # command substitution's status, so one call yields both the sentence and the verdict. Do not call the
+  # function twice to get them separately — it reads two root-owned `.env` files per call — and do not
+  # pipe it into `head` to trim the message: this script is `pipefail`, `head` leaves early, the writer
+  # dies of SIGPIPE, and the substitution comes back empty (AGENTS rule 62, and the reason this file
+  # says `sed -n '1p'` two lines above).
+  armarium_key_msg="$(check_armarium_edge_key 2>&1)"
+  armarium_key_rc=$?
+  case "$armarium_key_rc" in
     0) ok "ARMARIUM_EDGE_KEY agrees between the panel and /opt/armarium-repo" ;;
-    1) warn "armarium edge key unusable — $(check_armarium_edge_key 2>&1 | head -1)" ; hint "copy the value from /opt/armarium-repo/.env into the panel checkout's own .env (sudo grep '^ARMARIUM_EDGE_KEY=' /opt/armarium-repo/.env); it is Armarium's key — never generate one here" ;;
-    *) bad "ARMARIUM_EDGE_KEY drift between the panel and the app — every armarium request 401s" ; hint "make the two .env files hold the SAME value, then make update" ;;
+    1) warn "armarium edge key unusable — $armarium_key_msg"
+       hint "copy the value from /opt/armarium-repo/.env into this checkout's own .env (sudo grep '^ARMARIUM_EDGE_KEY=' /opt/armarium-repo/.env); it is Armarium's key — never generate one here" ;;
+    *) bad "ARMARIUM_EDGE_KEY drift between the panel and the app — every armarium request 401s"
+       hint "make the two .env files hold the SAME value, then make update" ;;
   esac
-  if sudo -u panel sudo -n /usr/local/libexec/panel-do --list 2>/dev/null \
-      | grep -q '"name":"armarium-status"'; then
+  # A panel-do binary older than the merge makes the panel's armarium buttons 500 forever, and the only way
+  # to see that from the host is to ask the binary. The same check the servitor section runs for its own
+  # four actions, for the same reason: the actions live in the installed binary, not in the repo.
+  # Written ONCE (an earlier copy pasted this block twice into one `else`, so one stale binary printed two
+  # FAILs), and — unlike the servitor section this was copied from — *not* as `… --list | grep -q …`.
+  # That shape is AGENTS rule 62 wearing the worst possible costume: `grep -q` exits at the match, the
+  # `--list` writer is still writing a few dozen JSON objects, `pipefail` makes the pipeline 141, and the
+  # `if` reads NO MATCH about a registry that has the action. In this script a `bad` is not a message: it
+  # is `update_rollback_or_die` restoring the whole fleet. Capture the list once and test the string.
+  armarium_panel_do="$(sudo -u panel sudo -n /usr/local/libexec/panel-do --list 2>/dev/null || true)"
+  if [[ "$armarium_panel_do" == *'"name":"armarium-status"'* ]]; then
     ok "armarium-* actions present in the panel-do registry"
   else
     bad "panel-do registry missing armarium-status — the panel's armarium actions are dead"
     hint "make panel-do (the installed /usr/local/libexec/panel-do predates the armarium entries)"
   fi
-  # Armarium's own facts: printed, never bad.
+  # Armarium's own facts: printed, never bad. This is the paragraph a rewrite gets wrong — see above.
   if [ ! -x /opt/armarium-repo/deploy/doctor.sh ]; then
     warn "armarium is routed here but /opt/armarium-repo/deploy/doctor.sh is not installed (RUNBOOK steps 1-5)"
   else
-    # --host because this section runs on the server as somebody with sudo; without the host half the
-    # unit, its ReadWritePaths drop-in, the libvirt domain, the two INPUT rules, the forwarded egress
-    # rule and the state-directory ownership are never asked, and those are the ones that matter on a box
-    # in the middle of an update.
+    # `--host` because this section runs on the server as somebody with sudo: without the host half the
+    # unit, its ReadWritePaths drop-in, the libvirt domain, the INPUT rules, the forwarded egress rule and
+    # the state-directory ownership are never asked, and those are the ones that matter on a box in the
+    # middle of an update. The exit code is captured, never allowed to end the section: `armarium doctor`
+    # FAILED is a warn here, whatever it says about the translation VM.
     status=0
     ( cd /opt/armarium-repo && sudo -E ./deploy/doctor.sh --host ) || status=$?
     case "$status" in
@@ -218,16 +283,6 @@ else
       1) warn "armarium doctor warned — see its lines above" ;;
       *) warn "armarium doctor FAILED — see its lines above (not a stack fault: re-run it, or panel → armarium-doctor)" ;;
     esac
-  fi
-  # A panel-do binary older than the merge makes the panel's armarium buttons 500 forever, and the only
-  # way to see that from the host is to ask the binary. Exactly the check the servitor section runs for
-  # its own four actions, for the same reason: the actions live in the installed binary, not in the repo.
-  if sudo -u panel sudo -n /usr/local/libexec/panel-do --list 2>/dev/null \
-      | grep -q '"name":"armarium-status"'; then
-    ok "armarium-* actions present in the panel-do registry"
-  else
-    bad "panel-do registry missing armarium-status — the panel's armarium actions are dead"
-    hint "make panel-do (the installed /usr/local/libexec/panel-do predates the armarium entries)"
   fi
 fi
 ```
@@ -304,11 +359,94 @@ the pipeline uses, so there is no way in that skips the checks. The purge (`app/
 not wired to the panel at all: it is the one act in this system that destroys stored bytes, and rule 47's
 two guards (archived, and nothing in flight) do not want to be pressed by a button.
 
-## 6. The update flag
+## 6. `setup/08-update.sh` — the tail, and the flag that turns it off
 
-The panel's existing "waiting for update" flag around step 7's restart. While it is set, the doctor
-certifies the running state and reports the staged target as a warning, so a restart in progress is not
-read as a broken server.
+The panel's `make update` ends with the servitor tail (`setup/08-update.sh:272`, gated on
+`${SERVITOR_UPDATE:-1}`). Armarium's tail belongs beside it, same shape, same non-gating contract: it runs
+*after* the host gates pass, and nothing it says may roll the fleet back. Note the default is `1` —
+`${SERVITOR_UPDATE:-1}` — so the documented "opt-out with 0" is the truth; write the Armarium one the same
+way or the tail never runs and nobody notices it is absent.
+
+Add the env documentation beside `SERVITOR_UPDATE` in that file's header comment:
+
+```sh
+#   ARMARIUM_UPDATE=1           run the armarium (translation VM) update as a best-effort tail AFTER the
+#                               host gates pass (0 = skip). Non-gating, exactly like the servitor one:
+#                               armarium's failure never rolls the host stack back. Its own rollback is
+#                               `make update` again in /opt/armarium-repo, or a `git checkout` of the
+#                               previous revision plus a restart — the app is a host checkout, not an image,
+#                               so there is no shape swap to undo here.
+```
+
+And the tail, placed after the servitor block and before `update_set_status updated`:
+
+```sh
+if [[ "${ARMARIUM_UPDATE:-1}" == "1" ]]; then
+  # Gated on the route in either tree, the way the servitor tail gates itself: an edge that does not route
+  # armarium has no business updating it, and a panel install that has not merged the fragments must sit
+  # still rather than warn on every tick.
+  armarium_defined=0
+  grep -rqs "armarium\.pietrasik\.top" "$REPO_ROOT/compose/traefik/dynamic/" 2>/dev/null && armarium_defined=1
+  grep -rqs "armarium\.pietrasik\.top" /opt/panel/traefik/dynamic/ 2>/dev/null && armarium_defined=1
+  if (( ! armarium_defined )); then
+    info "armarium: no route in the repo or deployed tree (not installed) — skipping its update"
+  elif [[ ! -x /opt/armarium-repo/deploy/update.sh ]]; then
+    warn "armarium: route defined but /opt/armarium-repo/deploy/update.sh is missing — skipping its update (first install: that repo's RUNBOOK steps 1-5; its doctor section covers the gap)"
+  else
+    # Re-warm sudo before the exec, for the servitor tail's own reason: this point of an update is reached
+    # minutes after the last sudo, the health gate and doctor can outlive the timestamp, and a prompt in a
+    # detached auto-update tick hangs the run with no terminal to answer it in.
+    sudo -v
+    # Every root-executed script in the checkout passes managed_script_check, or the tail skips loudly:
+    # a writable path in the chain makes the root script replaceable. Armarium's list is its four deploy
+    # scripts — update.sh, and the siblings it calls or that share its env contract.
+    managed_ok=1
+    for s in update.sh sync.sh doctor.sh guest/build.sh; do
+      if ! managed_script_check "/opt/armarium-repo/deploy/$s"; then
+        managed_ok=0
+        break
+      fi
+    done
+    if (( ! managed_ok )); then
+      warn "armarium: a managed script in /opt/armarium-repo/deploy (update/sync/doctor/guest-build.sh) failed the managed-script check — a writable path in the checkout chain is a replaceable root script (chmod go-w the offending path, never chown panel) — skipping its update"
+    else
+      info "armarium: restaging the app (venv against constraints.txt, restart, fresh worker heartbeat; non-gating)"
+      # No `UPDATE_DOCTOR` pass-through: unlike servitor's, `deploy/update.sh` always finishes with its own
+      # doctor and has no switch to skip it. Its exit code therefore means three different things, and the
+      # tail says which one happened — 2 is "updated, and the doctor is red", which the RUNBOOK calls the
+      # doctor working, and printing it as a failed update is how an operator stops believing the line.
+      # ARMARIUM_ENV_FILE is forwarded guarded and defaults to empty: Armarium reads
+      # `${ARMARIUM_ENV_FILE:-$REPO/.env}`, so empty means "the checkout's own .env" and a panel that keeps
+      # the app's configuration elsewhere passes it through. Never `$ARMARIUM_ENV_FILE` bare — this script
+      # is `set -u`.
+      set +e
+      sudo ARMARIUM_ENV_FILE="${ARMARIUM_ENV_FILE:-}" /opt/armarium-repo/deploy/update.sh
+      armarium_rc=$?
+      set -e
+      case "$armarium_rc" in
+        0) ok "armarium: updated" ;;
+        1) warn "armarium update failed (rc=1) — the host stack is updated and healthy. It most likely REFUSED to restart the app because agent runs are in flight (that gate is the feature: a restart mid-chapter loses the run); re-run it later, or `sudo make update` in /opt/armarium-repo" ;;
+        2) warn "armarium restaged and restarted, but its own doctor exited 2 — read its lines above (rule 61: an update is not proven until the doctor answers). Ordinary red on a home server: a guest that is switched off, the forwarded egress rule nobody has added, a rotated router key with an un-rebuilt image" ;;
+        *) warn "armarium update exited $armarium_rc — the host stack is updated and healthy; /opt/armarium-repo/deploy/update.sh says what it did" ;;
+      esac
+    fi
+  fi
+fi
+```
+
+**What is deliberately *not* copied from the servitor tail.** Servitor checks `virsh domstate servitor` and
+skips when the VM is `shut off`, because its tail swaps a guest image and that swap ends in `virsh start` —
+an automated tick would wake a VM the operator stopped on purpose. Armarium's tail runs no image swap and
+starts nothing: `deploy/update.sh` restages the venv, restarts one systemd unit, waits for a fresh worker
+heartbeat and runs the doctor. A switched-off guest therefore costs this tail one red doctor line (rc 2,
+`warn`), not a wake-up. If a tail for Armarium ever grows `make guest`, copy the domstate guard *and*
+flip the default to `ARMARIUM_UPDATE=0`: a 40-minute image rebuild started by an unattended tick is a
+different decision from a venv restage, and the RUNBOOK step 6 checklist says so in the same words.
+
+The panel's existing "waiting for update" flag around step 7's restart stays as it is: while it is set, the
+doctor certifies the running state and reports the staged target as a warning, so a restart in progress is
+not read as a broken server. Armarium's tail runs after that gate has passed, which is the only reason a
+`systemd_unit` check that catches the service mid-restart cannot redden anything here.
 
 ## Never, in any of this
 

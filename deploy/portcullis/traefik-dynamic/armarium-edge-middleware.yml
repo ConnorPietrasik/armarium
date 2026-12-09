@@ -4,28 +4,23 @@
 # name, and a second file defining a middleware name that already exists is one of the failures that
 # logs nothing.
 #
-# Pasted at the wrong indentation this is a second `http:` root key in the same file, which is also a
-# failure that logs nothing. So it is shown below exactly as `servitor-edge` sits in that file — four
-# spaces, a sibling of `auth-chain` and `panel-secret` — rather than at column zero:
+
+# Pasted at the wrong indentation this is a second `http:` root key in the same file, or a middleware
+# nested inside somebody else's middleware, and both are failures that log nothing. The panel's real file
+# (`compose/traefik/dynamic/middlewares.yml`) is `http:` at column 0, `middlewares:` at 2, middleware
+# *names* at 4 — which is why the four lines at the bottom of this file start at column 4 and not at 0,
+# and why they are the thing to copy. Measured against the file, not remembered: an earlier copy of this
+# comment showed the whole block two columns deeper than the panel's own, and the sentence above it said
+# "four spaces", so the picture contradicted the instruction and only one of them could be followed.
 #
-#   http:
-#     middlewares:
-#       auth-chain:
-#         chain:
-#           middlewares: [sec-headers, authelia]
-#       panel-secret:
-#         headers:
-#           customRequestHeaders:
-#             X-Panel-Token: __PANEL_TOKEN__
-#       servitor-edge:
-#         headers:
-#           customRequestHeaders:
-#             X-Servitor-Edge-Key: __SERVITOR_EDGE_KEY__
-#       armarium-edge:                                     # <-- add from here
-#         headers:
-#           customRequestHeaders:
-#             X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__
+# In the panel's file it sits among:
+#   sec-headers, authelia, auth-chain, api-gzip, panel-secret, servitor-edge
+# and the sibling to copy is `servitor-edge`, which is the same three lines with another header name.
 #
+# The whole file is valid YAML on its own (a uniformly indented document is legal), so `python -c
+# "import yaml,sys; print(yaml.safe_load(open(sys.argv[1])))"` on it prints the one middleware — the
+# cheapest proof that what you are about to paste is the block and not a comment about it.
+
 # The value is a placeholder substituted by `stack_sync_configs` (panel `setup/common.sh`) from the
 # panel's `.env`, where it was *copied in* — Armarium generates its own edge key (`deploy/setup.sh`, which
 # never overwrites an existing one) and keeps it in its own `.env`, because both sides must hold the same
@@ -40,3 +35,9 @@
 # app also refuses, and the operator reads "auth is broken" instead of "no key was ever filled in").
 # Those two are one `grep` apart and indistinguishable from a browser, which is why
 # `check_armarium_edge_key()` exists rather than a comment.
+
+# --- paste these four lines (column 4, inside `http.middlewares`) ---------------------------------
+    armarium-edge:
+      headers:
+        customRequestHeaders:
+          X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__

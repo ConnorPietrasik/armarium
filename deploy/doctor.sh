@@ -16,19 +16,46 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
+# One name for "which file is the configuration": `ARMARIUM_ENV_FILE`, the variable `deploy/setup.sh
+# --env` writes into the installed unit's `EnvironmentFile=` and that `deploy/guest/build.sh` already
+# reads. A doctor that always opened `$REPO/.env` while the service reads a file elsewhere certifies a
+# deployment that is not running here — and on a box that kept its secrets outside the checkout, that is
+# the only report the operator has.
+ENV_FILE="${ARMARIUM_ENV_FILE:-$REPO/.env}"
 # Literal parse, never `source`: a secret is allowed to contain `$(...)` or a backtick, and nothing here
 # is entitled to run it. Same rule as app/env.py, deploy/setup.sh and the guest's own units.
-if [ -f .env ]; then
+if [ -f "$ENV_FILE" ]; then
+  # `deploy/setup.sh` leaves the env file `root:armarium 0640`, because the service group has to read it
+  # and nobody needs to write it. So on the server this script needs sudo — which it needs anyway for
+  # `ufw status` and `virsh -c qemu:///system`. Say that in one line instead of letting an unreadable
+  # file read as "there is no configuration here" and letting the checks run against the built-in
+  # defaults, which is how a doctor starts reporting about a box nobody configured.
+  if [ ! -r "$ENV_FILE" ]; then
+    echo "cannot read $ENV_FILE (deploy/setup.sh makes it root:armarium 0640): run 'sudo make doctor'"
+    exit 2
+  fi
+  echo "  settings from $ENV_FILE"
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in [A-Za-z_]*) ;; *) continue ;; esac
-    n="${line%%=*}"; v="${line#*=}"
     case "$line" in *=*) ;; *) continue ;; esac
+    n="${line%%=*}"; v="${line#*=}"
     v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
     export "$n=$v"
-  done < ./.env
+  done < "$ENV_FILE"
 fi
 PY="${PYTHON:-$REPO/.venv/bin/python}"
 [ -x "$PY" ] || { echo "no venv at $PY: run 'make venv' first" >&2; exit 2; }
+# Two facts about this tree, said here rather than guessed downstream. `ARMARIUM_REPO_ENV` is the *file*
+# the edge-key comparison reads, and the honest answer is the file this script was told to read; `ARMARIUM_REPO`
+# is the *directory*, which is where `deploy/guest/images/manifest.json` — the only record of the address
+# baked into the guest's disk — actually is. They are not the same place as soon as a server keeps its
+# secrets outside the checkout with `--env /etc/armarium/armarium.env`, which is what the RUNBOOK tells it
+# to do, and deriving one from the other is how `guest_image_address` went looking for a manifest in
+# `/etc/deploy/guest/images/` and left a live guest's address un-checked. Rule 40's own failure, wearing a
+# SKIP: a domain that reports `running` while every dispatch to it times out. Whatever the env file itself
+# says wins, so this is a floor and not an override.
+export ARMARIUM_REPO_ENV="${ARMARIUM_REPO_ENV:-$ENV_FILE}"
+export ARMARIUM_REPO="${ARMARIUM_REPO:-$REPO}"
 
 status=0
 "$PY" -m app.doctor "$@" || status=$?
