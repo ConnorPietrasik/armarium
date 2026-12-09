@@ -16,7 +16,10 @@ not pass one for a missing rule.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import os
+import re
 import sqlite3
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -121,6 +124,16 @@ def check_db_writable(db: DB) -> Check:
 
 
 def check_store(store: Store, *, server: bool, prefix: str = "/models") -> Check:
+    if not store.root.is_dir():
+        # Not a failure and not a pass: the store is the service's to create, and a doctor that creates it
+        # (as root, on the server) leaves directories inside a store the service user owns and cannot
+        # write into. So the question is answered with the fact and the fix.
+        return Check(
+            "blob_store",
+            WARN,
+            f"{store.root} does not exist yet: the service creates it on its first run "
+            "(deploy/setup.sh makes the parent and owns it to the service user)",
+        )
     try:
         probe = store.root / ".doctor-probe"
         probe.write_text("ok", encoding="utf-8")
@@ -179,9 +192,52 @@ def check_edge_key(cfg: Config) -> Check:
     return Check("edge_key", OK, "agrees in both .env files and the process env")
 
 
+def check_submit_address(cfg: Config) -> Check:
+    """The address the guest is told to post its answers to, and whether anything can reach it.
+
+    It is derived from the address this process binds — the only address guaranteed to have a listener —
+    which is right on a laptop and quietly wrong on the server, where Traefik arrives at the docker
+    host-gateway address while the guest arrives over `virbr0`. A wildcard bind is worse still: the URL
+    the guest is handed would be `http://0.0.0.0:8791`, which is the guest's own door. And a loopback
+    bind with a guest configured is the state a fresh install is in before the edge merge, so it is said
+    as a warning with its consequence rather than as a failure: while the app binds loopback, the guest
+    cannot submit anything, and every scrape will fail as "submit failed".
+    """
+    url, problem = cfg.submit_url()
+    if problem:
+        return Check("submit_address", FAIL if cfg.vm_ip else WARN, problem)
+    host = (cfg.submit_host or cfg.bind).strip()
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host in ("localhost", "ip6-localhost")
+    if loopback:
+        return Check(
+            "submit_address",
+            WARN if cfg.vm_ip else SKIP,
+            f"the guest is told to submit to {url}, and 127.0.0.1 inside the guest is the guest itself: "
+            "a guest configured on this box cannot report anything until ARMARIUM_BIND names an address "
+            "it can reach (RUNBOOK step 3's firewall rule has to name the same destination)",
+        )
+    return Check(
+        "submit_address",
+        OK,
+        f"the guest submits to {url}"
+        + ("" if cfg.submit_host else " (derived from ARMARIUM_BIND)")
+        + "; RUNBOOK step 3 must allow this destination from the guest's network",
+    )
+
+
 def check_traefik(cfg: Config) -> Check:
-    """The UI port is the only thing Traefik may route, and no router rule may claim the
-    internal submit namespace/port (the invariant portcullis' doctor also enforces)."""
+    """The UI port is the only thing Traefik may route, no router rule may claim the internal submit
+    namespace/port, and the upstream has to name an address something is listening behind.
+
+    The third clause is the one that bites on a first deploy. The app is a host process and Traefik is a
+    container, so the upstream in `armarium.yml` is the docker host-gateway address — and if `.env` still
+    says `ARMARIUM_BIND` is loopback (which is what `.env.example` ships, and right for a laptop), every
+    request 502s with **nothing in the app's log**, because the connection never arrives. A route that
+    points at `127.0.0.1` is the same trap wearing a different hat: that is Traefik's own loopback.
+    """
     path = f"{cfg.traefik_dynamic}/armarium.yml"
     p = Path(path)
     if not p.exists():
@@ -194,9 +250,58 @@ def check_traefik(cfg: Config) -> Check:
             f"submit port {cfg.submit_port} appears in a router/service: the internal "
             "namespace must stay unrouted",
         )
-    if f":{cfg.port}" not in text:
+    if f":{cfg.port}" not in text and "url:" not in text:
         return Check("traefik_routes", FAIL, f"service does not point at :{cfg.port}")
-    return Check("traefik_routes", OK, f"only :{cfg.port} is routed")
+
+    # The upstream's *address and port*. Quote-agnostic and prefix-agnostic the way `_virsh_ip` is: a
+    # regex that quietly fails to match would turn "where does the route point" into "nobody asked", so
+    # a file with no readable url is said as a WARN rather than passing on the coarse `:{port}` test.
+    m = re.search(r"""url:\s*["']?https?://([^/:\s"']+)(?::(\d+))?""", text)
+    if m is None:
+        return Check(
+            "traefik_routes",
+            WARN,
+            f"only :{cfg.port} is mentioned, but no loadBalancer url could be read out of {path}",
+        )
+    upstream, upstream_port = m.group(1), m.group(2) or ""
+    if "__" in upstream:
+        return Check(
+            "traefik_routes",
+            FAIL,
+            f"the service still holds the placeholder {upstream!r}: `stack_sync_configs` never substituted "
+            "it, so Traefik is dialing a name that cannot resolve — the panel's own leftover-placeholder "
+            "assert is the gate that usually catches this",
+        )
+    if upstream_port and upstream_port != str(cfg.port):
+        return Check(
+            "traefik_routes",
+            FAIL,
+            f"the service dials :{upstream_port} but this app listens on :{cfg.port}",
+        )
+    try:
+        addr = ipaddress.ip_address(upstream)
+    except ValueError:
+        # A name, not an address (a compose service, `host.docker.internal`). Nothing to compare against
+        # `ARMARIUM_BIND`, and guessing would be worse than saying what was seen.
+        return Check("traefik_routes", OK, f"only :{cfg.port} is routed, upstream {upstream} (a name)")
+    if addr.is_loopback:
+        return Check(
+            "traefik_routes",
+            WARN,
+            f"the service dials the loopback address {upstream}:{upstream_port or cfg.port}, which inside "
+            "Traefik's container is the container itself — the app is never reached and every request 502s "
+            "with nothing in its log. Point the route at the docker host-gateway address",
+        )
+    if cfg.bind in Config.WILDCARD_BINDS:
+        return Check("traefik_routes", OK, f"only :{cfg.port} is routed, app on {cfg.bind}")
+    if upstream != cfg.bind:
+        return Check(
+            "traefik_routes",
+            WARN,
+            f"the service dials {upstream}:{upstream_port or cfg.port} but ARMARIUM_BIND is {cfg.bind}: "
+            "one of them is wrong, and the failure is a 502 with an empty app log",
+        )
+    return Check("traefik_routes", OK, f"only :{cfg.port} is routed, upstream {upstream} = ARMARIUM_BIND")
 
 
 def check_vm(vm: VMClient | None) -> Check:
@@ -359,7 +464,31 @@ def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
             f"pushed {host}:{port} but the firewall reports {installed!r}: armarium-nft.path is"
             " not reinstalling the rules",
         )
-    return Check("vm_agent_router", OK, f"{host}:{port} reachable from the agent uid ({installed})")
+    # The two digests, both off the one page: what the box was *told* and what `nft` *installed*. The
+    # host/port checks above cannot see an address change (a CDN moves, the resolver answers differently)
+    # and cannot see a reload that never ran, and this field has been written by the installer since the
+    # confinement was built with the reader missing — the shape rule 49 keeps hitting: a fact recorded, a
+    # table nobody reads.
+    want = str((info.get("agents") or {}).get("router_sha256") or "").strip().lower()
+    got = scrape_contract.installed_router_sha(info)
+    if want and not got:
+        return Check(
+            "vm_agent_router",
+            WARN,
+            f"{host}:{port} was pushed but the guest cannot say its ruleset holds it "
+            f"(firewall reports {installed!r}): armarium-nft-reload has not installed it, or the image "
+            "predates the digest and needs a rebuild",
+        )
+    if want and got and want != got:
+        return Check(
+            "vm_agent_router",
+            WARN,
+            f"guest ruleset holds router exception {got[:12]}, the pushed file says {want[:12]} "
+            f"({host}:{port}) — the exception the agents need is not the one in the kernel: check "
+            "`systemctl status armarium-nft.path armarium-nft-reload.service` in the guest",
+        )
+    both = f"{host}:{port}" + (f", digest {got[:12]}" if want and got else "")
+    return Check("vm_agent_router", OK, f"{both} reachable from the agent uid ({installed})")
 
 
 def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
@@ -374,7 +503,11 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
         return Check("adapter_registry", WARN, "no object store: no adapter can be installed")
     try:
         rows = adapters_runtime.active_rows(db)
-        out = adapters_runtime.materialize(db, store, cfg.adapter_dir)
+        # The read-only half, into a registry that dies with this check: the doctor is asked what the
+        # table can load, not asked to rebuild the service's files as root.
+        out = adapters_runtime.materialize(
+            db, store, cfg.adapter_dir, adapters_runtime.Registry(), write=False
+        )
     except Exception as e:  # a broken registry must be loud here, not at scrape time
         return Check("adapter_registry", FAIL, f"{type(e).__name__}: {e}")
     active = {str(r["site_id"]) for r in rows if str(r["state"]) == "active"}
@@ -409,6 +542,33 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
     return Check("adapter_registry", OK, f"{len(out['loaded'])} installed: {loaded}")
 
 
+def open_reported_db(cfg: Config) -> tuple[DB, Check | None]:
+    """Open the database the doctor is asked about, and never create it.
+
+    The doctor is a question about state the service owns, and on the server it is run as root
+    (`ufw status` needs it) while the unit runs as `armarium`. Opening a missing SQLite path read-write
+    *creates* the file — root-owned, in a directory the service user owns, at the exact moment the
+    RUNBOOK tells the operator to run the doctor and then start the unit. The service then starts,
+    binds both ports, answers `/healthz`, and cannot write its own queue.
+
+    So a file that is there is opened; a file that is not there is reported, and the checks that want a
+    database run against an empty one in memory. WARN and not FAIL because "the service has not run
+    yet" is the state a fresh install is supposed to be in when the doctor is run for the first time.
+    """
+    path = (cfg.db_path or "").strip()
+    if not path:
+        return DB.open(":memory:"), None
+    if not os.path.exists(path):
+        return DB.open(":memory:"), Check(
+            "database_present",
+            WARN,
+            f"{path} does not exist: nothing has run against it yet. Start the unit "
+            "(systemctl start armarium) and run this again — the service creates it as its own user, "
+            "and this program deliberately will not create it for him",
+        )
+    return DB.open(path), None
+
+
 def run(
     cfg: Config,
     *,
@@ -429,9 +589,13 @@ def run(
     `virsh` than run it."""
     rep = Report()
     if db is None:
-        db = DB.open(cfg.db_path) if cfg.db_path else DB.open(":memory:")
+        db, missing = open_reported_db(cfg)
+        if missing is not None:
+            rep.add_check(missing)
     if store is None:
-        store = Store.open(cfg.store_root) if cfg.store_root else Store.open("/tmp/armarium-store")
+        # `create=False`: the doctor asks about the store, it does not lay it down. See `open_reported_db`
+        # for the same argument about the database, one directory away.
+        store = Store.open(cfg.store_root or "/tmp/armarium-store", create=False)
 
     rep.add_check(check_healthz(db))
     rep.add_check(check_db_writable(db))
@@ -448,6 +612,7 @@ def run(
     if vm is None and cfg.vm_ip:
         vm = VMClient(cfg.vm_ip, cfg.vm_port, cfg.submit_token)
     rep.add_check(check_submit_token(cfg, vm=vm))
+    rep.add_check(check_submit_address(cfg))
     rep.add_check(check_vm(vm))
     for c in check_vm_firewall(vm):
         rep.add_check(c)

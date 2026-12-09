@@ -1,11 +1,14 @@
 """The host half of the doctor: what the app cannot see from inside its own process.
 
 `app.doctor` certifies what a process holding the database can certify — the store is writable, the
-adapters are materialised, the guest answers, the router answers. Four things sit outside that, and all
-four have made a deployment look healthy while it did nothing:
+adapters are materialised, the guest answers, the router answers. Five things sit outside that, and all
+five have made a deployment look healthy while it did nothing:
 
   * the unit. `is-active armarium` is the only way to know the thing is *running*; `/healthz` proves a
     process exists, and a process with two listeners and a dead queue loop answers it forever.
+  * what the unit grants. `ProtectSystem=strict` with a store path that never made it into
+    `ReadWritePaths=` is a service that starts, serves the UI and fails its first write — and the
+    drop-in is generated from `.env` at install time, so editing `.env` is enough to break it.
   * the guest domain. A rebuilt image and a stale registered definition boot into a root that no longer
     exists; `virsh dominfo` says `shut off` and the queue waits on a box that is not there.
   * the host firewall. With UFW at `INPUT DROP` the guest pings the host and every TCP connect to it
@@ -23,6 +26,7 @@ must not be able to pass one.
 
 from __future__ import annotations
 
+import json
 import os
 import pwd
 import re
@@ -59,6 +63,8 @@ GUEST_DOMAIN = "armarium-guest"
 GUEST_NETWORK = "default"
 GUEST_IFACE = "virbr0"
 SERVICE_USER = "armarium"
+#: the host unit that starts the guest after a reboot (libvirt's own autostart fires before virbr0 is up)
+BOOT_UNIT = "armarium-vm-boot"
 
 
 def shell_runner(argv: Sequence[str]) -> tuple[int, str]:
@@ -151,6 +157,58 @@ def check_guest_domain(run: Runner, domain: str = GUEST_DOMAIN) -> Check:
     )
 
 
+def check_guest_image_address(cfg: Config, *, domain: str = GUEST_DOMAIN) -> Check:
+    """Does the built image agree with the address the app is about to send jobs to?
+
+    The guest's address is not learned, it is **baked**: `build.sh` renders `10-armarium.network.in`
+    from `ARMARIUM_VM_IP` and writes it into the image, because a box on an isolated bridge has no DHCP
+    server to ask. So an image built for one address and an `.env` that has since moved gives a guest
+    that owns no address the app is dialling - and `guest_domain` above reports `running`, which is
+    true, while every dispatch to it times out. This is the one place the two facts meet.
+
+    The manifest sits in a checkout, and the doctor uses the one `.env` names (`cfg.repo_env`, which on
+    the server is the deployment) rather than the tree it happens to be running out of: a check that
+    silently read whatever image was lying around the developer's machine would answer different
+    questions on different boxes, which is the failure rule 18 exists to prevent. On a dev box that is
+    not the installed layout, set `ARMARIUM_REPO_ENV=$PWD/.env` and the check comes alive.
+    """
+    env = (cfg.vm_ip or "").strip()
+    if not env:
+        return Check("guest_image_address", SKIP, "ARMARIUM_VM_IP is not configured")
+    repo_dir = os.path.dirname(cfg.repo_env or "")
+    manifest = os.path.join(repo_dir, "deploy", "guest", "images", "manifest.json") if repo_dir else ""
+    if not manifest or not os.path.isfile(manifest):
+        return Check(
+            "guest_image_address",
+            SKIP,
+            f"no image manifest at {manifest or '(no ARMARIUM_REPO_ENV)'}: build the guest (`make guest`) "
+            "and point ARMARIUM_REPO_ENV at the checkout it was built from, or this stays unchecked",
+        )
+    try:
+        with open(manifest, encoding="utf-8") as fh:
+            built = json.load(fh)
+    except (OSError, ValueError) as e:
+        return Check("guest_image_address", WARN, f"{manifest} cannot be read: {e}")
+    baked = str((built.get("guest") or {}).get("addr") or "").strip()
+    if not baked:
+        return Check(
+            "guest_image_address",
+            SKIP,
+            f"the manifest for {built.get('image_version') or 'the active image'} records no address "
+            "(built before this was recorded): rebuild to get the check",
+        )
+    if baked != env:
+        return Check(
+            "guest_image_address",
+            FAIL,
+            f"the image bakes {baked} ({manifest}), {cfg.repo_env} says {env}: {domain} answers to "
+            "neither or the wrong one. Rebuild (ARMARIUM_VM_IP must be right at build time) or fix .env",
+        )
+    return Check(
+        "guest_image_address", OK, f"the image bakes {baked} ({manifest}), which is what the app dials"
+    )
+
+
 def check_guest_network(run: Runner, network: str = GUEST_NETWORK) -> Check:
     """libvirt's default network, up and autostarted. Without it virbr0 has no address, the guest gets no
     lease and no resolver, and the queue stalls on a box that looks healthy."""
@@ -179,7 +237,9 @@ def check_guest_network(run: Runner, network: str = GUEST_NETWORK) -> Check:
     return Check("guest_network", OK, detail)
 
 
-def _rule_present(lines: list[str], port: int | str, iface: str, proto: str = "") -> bool:
+def _rule_present(
+    lines: list[str], port: int | str, iface: str, proto: str = "", dest: str = ""
+) -> bool:
     """A line that allows *something to this port on this interface*, in whichever order ufw prints them.
 
     Deliberately tolerant of column order and of `53/tcp` versus a bare `53` (which is both protocols),
@@ -187,15 +247,78 @@ def _rule_present(lines: list[str], port: int | str, iface: str, proto: str = ""
     The question is only ever "is there a rule for this port, on virbr0, for this protocol" — and the
     protocol part is answered honestly: a line for `53/tcp` does not satisfy a query for `53/udp`, which
     is the mistake that leaves guest DNS dead while the rule for it looks present.
+
+    `dest` is answered the same way when it is given: the guest's packets are addressed to the address the
+    app told it to come back to (`Config.submit_url()`), so a rule scoped to a *different* destination is
+    not this rule, however correct it looks in `ufw status numbered`. A wildcard bind leaves it empty and
+    any destination will do.
     """
     token = re.compile(rf"(?:^|[\s,]){re.escape(str(port))}(?:/(?:{re.escape(proto)}|any))?(?:$|[\s,])")
     for line in lines:
         low = line.lower()
         if "allow in" not in low or iface not in low:
             continue
+        if dest and dest.lower() not in low:
+            continue
         if token.search(low.split("allow in", 1)[0].strip()):
             return True
     return False
+
+
+def _fwd_rule_present(lines: list[str], ip: str) -> bool:
+    """Is there a FORWARD (`route allow`) rule whose source is this address?
+
+    Only the `ALLOW FWD` lines are searched: the edge subnet appears in ingress rules too, so a
+    whole-output grep says "egress rule present" about a rule that has nothing to do with the guest. ufw
+    renders a `/32` source as the bare address, so the match is anchored on field boundaries.
+    """
+    if not ip:
+        return False
+    want = re.compile(rf"(^|[\s,]){re.escape(ip)}([\s,]|$)")
+    return any("allow fwd" in line.lower() and want.search(line) for line in lines)
+
+
+def check_vm_egress_rule(run: Runner, *, vm_ip: str = "", iface: str = GUEST_IFACE) -> Check:
+    """Can the guest reach the internet at all? The one rule with no check was the expensive gap.
+
+    The guest is not a container, so docker's FORWARD rules never see its traffic and the host's
+    `DEFAULT_FORWARD_POLICY` does. On the box that policy is DROP, and UFW applies it as the *policy* of
+    its own FORWARD chain at the same nft hook priority as libvirt's accept-and-masquerade chains, so a
+    `route allow` rule can be present in `ufw status numbered` and still lose to the policy by load order
+    — which is what a real guest paid for: the agent reported `Request timed out` with zero tokens while
+    its own table showed the router exception installed and correct.
+
+    Either half satisfies it: a rule for this address, or a FORWARD policy that already allows routed
+    traffic (`ufw default allow routed`). Reporting only the first would fail a host that needs no rule.
+    """
+    code, out = run(["ufw", "status"])
+    if code == -1 or "status: active" not in out.lower():
+        return Check(
+            "vm_egress_rule",
+            SKIP,
+            "cannot read `ufw status` here (it needs root, and a skipped check is not a pass)"
+            if code != -1
+            else out,
+        )
+    if not vm_ip:
+        return Check("vm_egress_rule", SKIP, "ARMARIUM_VM_IP is not configured: no guest address to look for")
+    _, verbose = run(["ufw", "status", "verbose"])
+    if "allow (routed)" in verbose.lower():
+        return Check(
+            "vm_egress_rule",
+            OK,
+            f"the FORWARD policy already allows routed traffic, so {vm_ip} needs no rule of its own",
+        )
+    if _fwd_rule_present(out.splitlines(), vm_ip):
+        return Check("vm_egress_rule", OK, f"route rule present for {vm_ip}/32")
+    return Check(
+        "vm_egress_rule",
+        FAIL,
+        f"nothing lets {vm_ip} out: the host forwards nothing and no `ALLOW FWD` rule names it, so every "
+        f"site the guest asks times out. sudo ufw route allow from {vm_ip}/32 comment 'armarium VM egress' "
+        f"— and if that rule is already there and nothing changes, the policy is what wins it: "
+        f"sudo ufw default allow routed (RUNBOOK step 3; prove it from inside the guest with curl, not here)",
+    )
 
 
 def check_ufw(
@@ -204,13 +327,17 @@ def check_ufw(
     iface: str = GUEST_IFACE,
     submit_port: int = 0,
     network: str = GUEST_NETWORK,
+    submit_dest: str = "",
 ) -> list[Check]:
-    """The two rules the guest needs from the host, checked against what the firewall actually says.
+    """The two rules the guest needs *from the host*, checked against what the firewall actually says.
 
     Guest DNS is a packet *to* the host resolver and the guest's results are a TCP connect *to* the submit
     port; both are delivered to the host, so both need `allow in on <iface>`, never `route allow` (which
     lands in FORWARD, matches nothing, and leaves every fetch to die on its own timeout — two different
     sites failing identically and looking slow is what that mistake looks like from the Operations page).
+
+    The third rule the guest needs goes the other way — out — and is `check_vm_egress_rule`, kept apart
+    from these two precisely because it is a FORWARD rule and these two must not be.
     """
     code, out = run(["ufw", "status"])
     if code == -1:
@@ -240,22 +367,131 @@ def check_ufw(
         )
         for proto in ("tcp", "udp")
     ]
-    submit_ok = bool(submit_port) and _rule_present(lines, submit_port, iface, "tcp")
+    submit_ok = bool(submit_port) and _rule_present(lines, submit_port, iface, "tcp", submit_dest)
+    submit_where = where + (f" {submit_dest}" if submit_dest else "")
     submit = Check(
         "ufw_submit_port",
         OK if submit_ok else FAIL,
         (
-            f"rule present: tcp {where} port {submit_port}"
+            f"rule present: tcp {submit_where} port {submit_port}"
             if submit_ok
-            else f"no rule for the submit port ({submit_port or 'unknown'}) {where}: the guest can reach nothing back"
+            else f"no rule for the submit port ({submit_port or 'unknown'}){submit_where}: the guest can "
+            "reach nothing back. The destination is the address the app binds (or ARMARIUM_SUBMIT_HOST), "
+            "because that is the address it tells the guest to come back to"
         ),
     )
     return [*dns, submit]
 
 
+def check_unit_state_paths(run: Runner, cfg: Config, *, unit: str = UNIT) -> Check:
+    """Does the installed unit actually grant write access to the paths `.env` names?
+
+    The unit ships `ProtectSystem=strict`, which makes the whole filesystem read-only except what
+    `ReadWritePaths=` lists, and systemd cannot interpolate an `EnvironmentFile` value into a path — so
+    `deploy/setup.sh` generates `armarium.service.d/state.conf` from `.env` at install time. Edit `.env`
+    to move the store and restart the service without re-running setup, and the app starts, binds both
+    ports, answers `/healthz`, shows a green Operations page and cannot write one byte: rule 37's failure
+    one layer down, and `check_state_dirs` cannot see it because the directory is owned correctly.
+
+    The comparison is prefix-based because `ReadWritePaths` covers everything under the path it names, and
+    the database needs its own *directory* (WAL writes `-wal` and `-shm` beside it).
+    """
+    code, state = run(["systemctl", "is-active", unit])
+    if code == -1:
+        return Check("unit_state_paths", SKIP, state)
+    if state.splitlines()[:1] != ["active"]:
+        return Check("unit_state_paths", SKIP, f"{unit}.service is {state or 'unknown'}: nothing to read")
+    code, out = run(["systemctl", "show", unit, "--property=ReadWritePaths", "--property=ProtectSystem"])
+    if code != 0:
+        return Check("unit_state_paths", SKIP, f"systemctl could not read {unit}.service: {out[:120]}")
+    # Parsed as `Key=value` rather than with `--value`: asking for two properties and trusting systemd to
+    # print them in the order they were asked for is a bet on an undocumented detail, and getting it wrong
+    # reads the sandbox setting as a path list.
+    props: dict[str, str] = {}
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    granted, protect = props.get("ReadWritePaths", ""), props.get("ProtectSystem", "")
+    if protect != "strict":
+        return Check(
+            "unit_state_paths",
+            OK,
+            f"ProtectSystem={protect}: the filesystem is not fenced off, so the drop-in is not load bearing",
+        )
+    if not cfg.db_path or not cfg.store_root:
+        return Check("unit_state_paths", SKIP, "ARMARIUM_DB / ARMARIUM_STORE not configured")
+    # Space-separated is what `systemctl show` prints; a state path with a space in it is not something
+    # this deployment supports anywhere else either (the drop-in is one `ReadWritePaths=` line).
+    roots = [p for p in granted.split() if p]
+    want = {
+        "database directory": os.path.dirname(cfg.db_path),
+        "object store": cfg.store_root,
+        "adapter registry": cfg.adapter_dir or "",
+        "cast library": cfg.library_root or "",
+    }
+    missing = [
+        f"{label} {path}"
+        for label, path in want.items()
+        if path and not any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
+    ]
+    if missing:
+        return Check(
+            "unit_state_paths",
+            FAIL,
+            f"{unit}.service cannot write {'; '.join(missing)} — the drop-in says {granted or '(nothing)'}: "
+            f"re-run deploy/setup.sh, which regenerates {unit}.service.d/state.conf from .env",
+        )
+    return Check("unit_state_paths", OK, f"{len(want)} state path(s) granted by {unit}.service.d")
+
+
+def check_vm_boot_unit(run: Runner, unit: str = BOOT_UNIT) -> Check:
+    """Does the scraper VM come back by itself after the host reboots?
+
+    libvirt's `autostart` fires while libvirtd is still initialising, before the virtual network exists,
+    and the domain then sits `shut off` for the rest of the boot. The queue fills, the Operations page
+    shows a busy system, and the only thing that says why is a `virsh domstate` nobody thought to run —
+    the same green-while-dead shape as a worker loop that died inside a live process.
+
+    `deploy/setup.sh` installs and enables this unit, so "disabled" here means the box was set up by hand
+    or the unit was never installed: a decision that only shows up the first time the server reboots.
+    """
+    code, out = run(["systemctl", "is-enabled", unit])
+    if code == -1:
+        return Check("vm_boot_unit", SKIP, out)
+    said = out.lower()
+    if any(k in said for k in ("not-found", "no such file", "could not be found", "does not exist")):
+        return Check(
+            "vm_boot_unit",
+            FAIL,
+            f"{unit}.service is not installed: after a host reboot the guest stays `shut off` and nothing "
+            "in the app says so. `deploy/setup.sh` installs and enables it",
+        )
+    word = out.splitlines()[0].strip() if out else ""
+    if word in ("enabled", "enabled-runtime", "static", "alias", "linked", "indirect"):
+        return Check("vm_boot_unit", OK, f"{unit}.service is {word}")
+    if word == "masked":
+        return Check(
+            "vm_boot_unit",
+            FAIL,
+            f"{unit}.service is masked, so it cannot start at boot: `systemctl unmask {unit}` — and find "
+            "out who masked it",
+        )
+    return Check(
+        "vm_boot_unit",
+        FAIL,
+        f"{unit}.service is {word or 'unknown'}: the guest will not start itself after a reboot — "
+        f"`systemctl enable {unit}`",
+    )
+
+
 def check_state_dirs(cfg: Config, *, user: str = SERVICE_USER) -> Check:
     """Can the service user write what it owns? Root-owned state and an unprivileged unit is the pair that
-    produces a running service whose every job fails on the first write."""
+    produces a running service whose every job fails on the first write.
+
+    Every path `.env` names, plus the database file itself when it exists: the directories can all be
+    right and the file inside one still belong to root.
+    """
     if not cfg.db_path or not cfg.store_root:
         return Check("state_ownership", SKIP, "ARMARIUM_DB / ARMARIUM_STORE not configured")
     try:
@@ -264,7 +500,13 @@ def check_state_dirs(cfg: Config, *, user: str = SERVICE_USER) -> Check:
         return Check(
             "state_ownership", WARN, f"no such user {user!r}: the unit names a user that does not exist here"
         )
+    # The database *file* is on this list and not only its directory. `deploy/doctor.sh` says run it as
+    # root (ufw needs it) while the unit runs as `armarium`, so anything that opens a missing database
+    # read-write creates it root-owned in a directory the service owns — and the service then starts,
+    # binds both ports, and fails its first write. The directories being right is not the fact; the file
+    # the service opens is.
     dirs = [
+        cfg.db_path if os.path.exists(cfg.db_path) else "",
         os.path.dirname(cfg.db_path),
         cfg.store_root,
         cfg.adapter_dir or "",
@@ -287,7 +529,7 @@ def check_state_dirs(cfg: Config, *, user: str = SERVICE_USER) -> Check:
             wrong.append(f"{d} is world-writable")
     if wrong:
         return Check("state_ownership", FAIL if len(wrong) == len(dirs) else WARN, "; ".join(wrong))
-    return Check("state_ownership", OK, f"{len(checked)} director(ies) owned by {user}")
+    return Check("state_ownership", OK, f"{len(checked)} state path(s) owned by {user}")
 
 
 def host_checks(
@@ -305,7 +547,20 @@ def host_checks(
     return [
         check_systemd_unit(run, unit),
         check_guest_domain(run, domain),
+        check_guest_image_address(cfg, domain=domain),
         check_guest_network(run, network),
-        *check_ufw(run, iface=iface, submit_port=cfg.submit_port, network=network),
+        # `submit_dest` is the address the app tells the guest to come back to: a rule scoped to the
+        # bridge gateway does not cover an app bound to the docker host-gateway address, and the guest's
+        # packets are addressed to the former while its *source* is the bridge. Both halves must line up.
+        *check_ufw(
+            run,
+            iface=iface,
+            submit_port=cfg.submit_port,
+            network=network,
+            submit_dest=cfg.submit_url()[0].split("://", 1)[-1].rsplit(":", 1)[0],
+        ),
+        check_vm_egress_rule(run, vm_ip=cfg.vm_ip, iface=iface),
+        check_unit_state_paths(run, cfg, unit=unit),
+        check_vm_boot_unit(run),
         check_state_dirs(cfg, user=service_user),
     ]
