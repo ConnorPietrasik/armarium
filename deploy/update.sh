@@ -39,6 +39,27 @@ if [ "$RUNNING" != "0" ]; then
   exit 1
 fi
 say() { if [ "$DRY" = "1" ]; then echo "would: $*"; else echo "doing: $*"; fi; }
+# Which code is this update actually installing? Without `--ref` the script performs no git operation at
+# all — it restages the working tree as it stands — and it never fetches, because the deploy is a checkout
+# the operator moves on purpose (the same rule portcullis's own update follows: it never pulls). Both facts
+# are invisible from the output, and "doing: systemctl restart" followed by "worker heartbeat is fresh" is
+# exactly how an update that installed nothing gets reported as finished. So say what is checked out, and
+# say what was not fetched.
+git_at() { git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo "not a git checkout"; }
+git_where() {
+  local ref
+  ref="$(git -C "$REPO" symbolic-ref --short HEAD 2>/dev/null || true)"
+  [ -n "$ref" ] && printf '%s' "$ref" || printf 'detached'
+}
+git_remote() { git -C "$REPO" remote get-url origin 2>/dev/null || printf 'no remote configured'; }
+echo "  checkout: $(git_at) ($(git_where)) from $(git_remote)"
+if [ -z "$REF" ]; then
+  # No backticks in a double-quoted string here, on purpose: `$( )` is how this repo writes a command it
+  # means, and a backtick pair inside "..." runs a command as whoever is running the script (root) and
+  # pastes its output into the message. That is AGENTS rule 6a's bug, one line further along.
+  echo "  no --ref: restaging $(git_at) exactly as it stands. This script does not fetch, so if you"
+  echo "  expected new code, move the checkout first (git fetch, then git checkout <ref>) or pass --ref."
+fi
 if [ -n "$REF" ]; then
   git rev-parse --verify "$REF" >/dev/null || { echo "$REF is not a revision in this checkout" >&2; exit 2; }
   say "git checkout $REF"
@@ -92,6 +113,7 @@ raise SystemExit(1)
 PYHB
   then
     echo "  worker heartbeat is fresh"
+    echo "  update done: $(git_at) ($(git_where)) is running, venv restaged against constraints.txt"
   else
     echo "$UNIT answers /healthz but the worker heartbeat is missing or old: journalctl -u $UNIT" >&2
     exec "$REPO/deploy/doctor.sh"

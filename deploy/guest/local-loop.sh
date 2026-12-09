@@ -20,6 +20,10 @@ PY="${ARMARIUM_PY:-$REPO/.venv/bin/python}"
 ENV_FILE="${ARMARIUM_ENV_FILE:-$REPO/.env}"
 [[ -r $ENV_FILE ]] || { echo "no $ENV_FILE (copy .env.example)" >&2; exit 1; }
 eval "$("$PY" "$HERE/parse_env.py" "$ENV_FILE")"
+# Remembered before the throwaway database below replaces it: step 8 asks this file which router and
+# which model the app will really use, so the agent run proves the endpoint this box is configured for
+# instead of one the operator has to retype correctly on a command line.
+REAL_DB="${ARMARIUM_DB:-}"
 
 VM_IP="${ARMARIUM_VM_IP:?ARMARIUM_VM_IP}"
 HOST_ADDR="${ARMARIUM_HOST_ADDR:-${ARMARIUM_BIND:-127.0.0.1}}"
@@ -344,16 +348,57 @@ fi
 note "8. the agent runtime, in the guest (the box the translation agents run in)"
 # The cheap half is `pi --version`. The half worth proving is an agent run: as the unprivileged
 # agent user, reading a chapter with its tools, reaching the router through a firewall whose
-# only internet path is the proxy plus the one exception pushed here. Opt-in because it costs a
-# model call:
-#   ARMARIUM_ROUTER_BASE_URL=https://router.example/v1 ARMARIUM_PI_MODEL=some-model ./local-loop.sh
+# only internet path is the proxy plus the one exception pushed here.
+#
+# It is still opt-in, because it spends a model call. What is NOT allowed any more is for the run to
+# skip this and then print the same verdict as a run that proved it: AGENTS' Deployment section tells the
+# operator to prove a rebuild with `ARMARIUM_PI_MODEL=<model> deploy/guest/local-loop.sh`, and with only
+# that variable set the old guard skipped on `ARMARIUM_ROUTER_BASE_URL` being empty — so the invocation
+# the deployment notes document did not run the thing the deployment notes say it runs, and the last line
+# of the output still read like a pass. Rules 56 and 57 are this repo's two previous encounters with a
+# proof that skipped and looked fine.
 ROUTER_BASE="${ARMARIUM_ROUTER_BASE_URL:-}"
 ROUTER_MODEL="${ARMARIUM_PI_MODEL:-}"
-if [[ -z $ROUTER_BASE ]]; then
-  echo "    skipped: no ARMARIUM_ROUTER_BASE_URL, so no router exception was pushed and no agent"
-  echo "    was run. The doctor's vm_agent_router will report the missing exception, which is the"
-  echo "    point of it being a check and not an assumption."
+PI_PROVED=0
+if [[ -n $ROUTER_MODEL || ${ARMARIUM_PI_RUN:-0} == 1 ]]; then
+  # Fill whatever the operator did not name from the provider row of their own database — the same row
+  # `app.llm.Provider` reads, and the translator role's model, since that is the role a chapter runs as.
+  if [[ -z $ROUTER_BASE || -z $ROUTER_MODEL ]]; then
+    cfg="$("$PY" - "$REAL_DB" <<'PYCFG'
+import json
+import os
+import sqlite3
+import sys
+
+path = sys.argv[1]
+if not path or not os.path.exists(path):
+    raise SystemExit(0)
+db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+db.row_factory = sqlite3.Row
+row = db.execute("select value_json from settings where key = 'provider'").fetchone()
+if not row:
+    raise SystemExit(0)
+s = json.loads(row["value_json"])
+role = (s.get("roles") or {}).get("translator") or {}
+print(f"{s.get('base_url') or ''}\t{role.get('model') or s.get('model') or ''}")
+PYCFG
+)"
+    ROUTER_BASE="${ROUTER_BASE:-${cfg%%$'\t'*}}"
+    ROUTER_MODEL="${ROUTER_MODEL:-${cfg##*$'\t'}}"
+    [[ -n $ROUTER_BASE && -n $ROUTER_MODEL ]] \
+      && echo "    router and model taken from $REAL_DB (export ARMARIUM_ROUTER_BASE_URL / ARMARIUM_PI_MODEL to override)"
+  fi
+fi
+if [[ -z $ROUTER_BASE || -z $ROUTER_MODEL ]]; then
+  echo "    SKIPPED, and the verdict below says so: no agent ran, so nothing here proves this box can"
+  echo "    translate a chapter — not that pi starts as the agent uid, not that its tools read the chapter,"
+  echo "    not that the pushed router exception carries an HTTPS model call."
+  echo "    to prove it (one small model call):  ARMARIUM_PI_RUN=1 $0"
+  echo "    or name them yourself:              ARMARIUM_ROUTER_BASE_URL=... ARMARIUM_PI_MODEL=... $0"
+  echo "    The doctor's vm_agent_router/vm_agent_model_key report the firewall and the key, which is the"
+  echo "    point of them being checks and not assumptions; neither runs a chapter."
 else
+  PI_PROVED=1
   ROUTER_HOST="$("$PY" -c "from urllib.parse import urlsplit as u; print(u('$ROUTER_BASE').hostname)")"
   ROUTER_PORT="$("$PY" -c "from urllib.parse import urlsplit as u; p=u('$ROUTER_BASE').port; print(p or (443 if u('$ROUTER_BASE').scheme=='https' else 80))")"
   ROUTER_IPS="$("$PY" -c "import socket; print(','.join(sorted({i[4][0] for i in socket.getaddrinfo('$ROUTER_HOST', None, socket.AF_INET)})))")"
@@ -417,3 +462,12 @@ fi
 note "verdict"
 echo "    the app dispatched, the guest fetched through its own proxy, and the chapters"
 echo "    landed in the app's database with their raw bytes beside them."
+if [[ $PI_PROVED == 1 ]]; then
+  echo "    and one translator turn ran in the box against $ROUTER_BASE as $ROUTER_MODEL: pi started as"
+  echo "    the agent uid, read the chapter with its tools, and wrote a file through the pushed exception."
+  echo "    The whole loop (scrape + agent) is closed. A chapter end to end is make test-live."
+else
+  echo "    NOT PROVED HERE: the agent path. This run closed the scrape loop only — no pi run, no model"
+  echo "    call, no router exception. See step 8 for the one command that does prove it, and run it"
+  echo "    before you call a rebuilt guest deployed (AGENTS: boot the guest and run it)."
+fi
