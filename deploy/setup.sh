@@ -254,6 +254,14 @@ fi
 # delivered to the host, and a FORWARD rule matches nothing while looking exactly right in
 # `ufw status numbered`.
 HOST_IF="virbr0"
+# Pinned, not defaulted: a bare `virsh` reads whatever URI the caller's environment says, and for anybody
+# who is not root that is the *session* URI, which has no networks and no domains in it. AGENTS rule 40
+# learned this from the doctor and the same trap was sitting here — `./deploy/setup.sh --dry-run` as a
+# normal user (which `need_root` above invites: a dry run is meant to be reviewable before the box is
+# touched) printed "no virbr0 to read — apply RUNBOOK step 3 by hand" on a box whose default network is
+# defined, active and autostarted. The boot unit defines the guest on the system URI as root, so the
+# system URI is the only one worth asking.
+VIRSH_SYS="virsh -c qemu:///system"
 if command -v virsh >/dev/null; then
   # Arch ships libvirt with no default network defined-and-started, and `virsh net-autostart` is not the
   # install default: a reboot later, virbr0 has no address, the guest gets no lease, and the queue stalls
@@ -267,34 +275,38 @@ if command -v virsh >/dev/null; then
   # fails, and this script runs under `set -e`, so the fresh box — the only one this block exists for —
   # died on its own repair instead of performing it.
   run systemctl enable --now libvirtd
-  if ! virsh net-info default 2>/dev/null | grep -qi 'Active:.*yes'; then
-    run virsh net-define /etc/libvirt/qemu/networks/default.xml || true
-    run virsh net-start default
-    run virsh net-autostart default
+  if ! $VIRSH_SYS net-info default 2>/dev/null | grep -qi 'Active:.*yes'; then
+    run $VIRSH_SYS net-define /etc/libvirt/qemu/networks/default.xml || true
+    run $VIRSH_SYS net-start default
+    run $VIRSH_SYS net-autostart default
   else
     echo "  libvirt default network active"
   fi
-  HOST_IP="$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 | cut -d/ -f1 || true)"
-  GUEST_NET="$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 || true)"
+  NET_XML="$($VIRSH_SYS net-dumpxml default 2>/dev/null || true)"
+  HOST_IP="$(printf '%s\n' "$NET_XML" | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 | cut -d/ -f1 || true)"
+  GUEST_NET="$(printf '%s\n' "$NET_XML" | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 || true)"
 else HOST_IP=""; GUEST_NET=""; fi
 if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
   need_root "firewall rules"
-  # `ufw status` prints the interface in the To column, *before* the action
-  # (`53/udp on 192.168.122.1 on virbr0  ALLOW IN  192.168.122.0/24`), so the single grep this script
-  # used to write (`<port>.*ALLOW IN.*<iface>`) never matched a rule that was actually there and every
-  # re-run offered to add it again. Three conditions on one line, in any column order — the judgement
-  # `app/doctor_host._rule_present` already owns, including "a bare port is both protocols".
+  # One read of the firewall for all three questions, and the judgement is not written here: it is
+  # `deploy/ufw_rule.sh`, which `test/unit/test_doctor_host.py` feeds the same captured `ufw status` output
+  # it feeds `app/doctor_host._rule_present`, because a grep in a shell script and a matcher in the doctor
+  # drifting apart is how a re-run of this script offers to add a rule that is already there. What both
+  # had to learn, measured 2026-12-09 on a box with the rules installed and the guest scraping: plain
+  # `ufw status` renders an ingress rule as a bare `ALLOW` and only `verbose`/`numbered` render `ALLOW IN`,
+  # so the grep this replaced (`… ALLOW IN …`, plus an earlier `<port>.*ALLOW IN.*<iface>`) matched no
+  # ingress rule in the output it was given — it re-offered both rules on every run, and `ufw_guest_dns`
+  # FAILED on a working box. It also had to learn that `ALLOW FWD` is the `route allow` rule — FORWARD,
+  # which delivers nothing to the host — and that a rule's trailing `# comment` is somebody's prose.
+  UFW_STATUS="$(ufw status)"
   ufw_has_in_rule() { # ufw_has_in_rule <port> <proto> [destination]
-    local lines
-    lines="$(ufw status | grep -F "ALLOW IN" | grep -F "on ${HOST_IF}" \
-      | grep -E "(^|[^0-9])${1}(/${2}|/any)?([^0-9]|$)")"
-    [ -n "$lines" ] || return 1
     # A rule for a *different* destination is not this rule. Bind the app somewhere else and the old
     # line stays in `ufw status numbered`, looking correct, matching nothing the guest now sends.
     if [ -n "${3:-}" ]; then
-      grep -qF -- "$3" <<<"$lines" || return 1
+      "$SELF/ufw_rule.sh" --port "$1" --proto "$2" --iface "$HOST_IF" --dest "$3" <<<"$UFW_STATUS"
+    else
+      "$SELF/ufw_rule.sh" --port "$1" --proto "$2" --iface "$HOST_IF" <<<"$UFW_STATUS"
     fi
-    return 0
   }
   for proto in tcp udp; do
     if ! ufw_has_in_rule 53 "$proto"; then
@@ -332,7 +344,15 @@ if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
   # whether it is true as `vm_egress_rule`.
   echo "  NOT added, by hand (RUNBOOK step 3): sudo ufw route allow from ${ARMARIUM_VM_IP}/32 comment 'armarium VM egress'"
 else
-  echo "  no virbr0 to read (libvirt net 'default' not defined?) — apply RUNBOOK step 3 by hand" >&2
+  # Two different silences, and the operator cannot tell them apart from here: a network nobody defined
+  # (which this block would have defined) and a system URI this user is not allowed to read — the second
+  # one is what `--dry-run` as a normal user hits, and it reads exactly like the first.
+  if [ "$DRY" = "1" ] && [ "$(id -u)" != "0" ] && command -v virsh >/dev/null; then
+    echo "  no virbr0 read: a dry run as $(id -un) may not be allowed to read qemu:///system. The three"
+    echo "  rules below need root and need virbr0; step 3 has them verbatim for the real run." >&2
+  else
+    echo "  no virbr0 to read (libvirt net 'default' not defined?) — apply RUNBOOK step 3 by hand" >&2
+  fi
 fi
 
 # --- the app itself ---------------------------------------------------------------------
@@ -374,16 +394,32 @@ if [ -f "$ENV_FILE" ]; then
 fi
 UNIT_SRC="$REPO/deploy/systemd/$SERVICE"
 [ -f "$UNIT_SRC" ] || { echo "  $UNIT_SRC is missing; the unit cannot be installed from nowhere" >&2; exit 2; }
-PREFIX="$(cd "$(dirname "$ENV_FILE")" && pwd)"   # the checkout, which is where .env lives
+# Two different directories, and conflating them is a unit that cannot start. The *prefix* is the
+# checkout: `WorkingDirectory=`, `ExecStart=` and `ReadWritePaths=` all describe the code and its venv.
+# The env file is the configuration, and `--env PATH` exists precisely so a box can keep its secrets
+# somewhere other than the checkout — so it must NOT become the prefix. Deriving the prefix from
+# `dirname "$ENV_FILE"` (which this line used to do) meant `setup.sh --env /etc/armarium/armarium.env`
+# installed a unit with `WorkingDirectory=/etc/armarium`, `ExecStart=/etc/armarium/.venv/bin/python` and
+# `EnvironmentFile=/etc/armarium/.env`: a service that fails at start, on a box where everything above it
+# in this script printed `doing:`.
+PREFIX="$REPO"
+ENV_ABS="$(cd "$(dirname "$ENV_FILE")" && pwd)/$(basename "$ENV_FILE")"
 if [ "$DRY" = "1" ]; then
-  echo "  would: install /etc/systemd/system/$SERVICE from $UNIT_SRC, prefix $PREFIX"
+  echo "  would: install /etc/systemd/system/$SERVICE from $UNIT_SRC, prefix $PREFIX, env $ENV_ABS"
 else
-  python3 - "$UNIT_SRC" "/etc/systemd/system/$SERVICE" "$PREFIX" <<'PYUNIT'
+  python3 - "$UNIT_SRC" "/etc/systemd/system/$SERVICE" "$PREFIX" "$ENV_ABS" <<'PYUNIT'
 import sys
 
-src, dst, prefix = sys.argv[1:4]
-text = open(src, encoding="utf-8").read().replace("/opt/armarium-repo", prefix)
-open(dst, "w", encoding="utf-8").write(text)
+src, dst, prefix, env_abs = sys.argv[1:5]
+out = []
+for line in open(src, encoding="utf-8").read().splitlines():
+    # The marker is the checkout; the env file is wherever this run was told to read it from, and the
+    # unit must say so literally because systemd expands nothing.
+    if line.startswith("EnvironmentFile="):
+        out.append(f"EnvironmentFile={env_abs}")
+    else:
+        out.append(line.replace("/opt/armarium-repo", prefix))
+open(dst, "w", encoding="utf-8").write("\n".join(out) + "\n")
 PYUNIT
   chmod 0644 "/etc/systemd/system/$SERVICE"
 fi
@@ -412,8 +448,8 @@ if [ "$IMAGE" = "1" ] && command -v virsh >/dev/null; then
   need_root "image build and domain definition"
   if [ "$DRY" = "1" ]; then echo "  would: build the guest image (long; root + network) unless --no-image"; else
     run "$REPO_DEPLOY/guest/build.sh"
-    run virsh define "$REPO/deploy/guest/domain.xml"
-    run virsh start armarium-guest || echo "  domain did not start: check deploy/guest/README.md (rule 26: a rebuilt image is not the running guest)"
+    run $VIRSH_SYS define "$REPO/deploy/guest/domain.xml"
+    run $VIRSH_SYS start armarium-guest || echo "  domain did not start: check deploy/guest/README.md (rule 26: a rebuilt image is not the running guest)"
   fi
   if [ -f /etc/systemd/system/armarium-vm-boot.service ]; then echo "  boot unit installed"; else
     run install -m 0644 "$REPO/deploy/guest/armarium-vm-boot.service" /etc/systemd/system/
@@ -432,5 +468,8 @@ echo "     the value to carry over, read it rather than copying it out of a scro
 echo "       sudo grep '^ARMARIUM_EDGE_KEY=' $ENV_OUT"
 echo "     (not printed here on purpose: this script's output ends up in terminals and pasted transcripts,"
 echo "      and an edge credential in either is a way past Authelia)"
-echo "   no first novel: add one through the UI; that is the run that drafts the site's adapter."
+echo "   no first novel: put the site's host on the site allowlist first. The Operations page is the only"
+echo "     door for that today (no CLI yet), and an empty allowlist denies in BOTH boxes - adding a novel"
+echo "     deliberately does not extend it. Then add the novel in the UI: that is the run that drafts the"
+echo "     site's adapter."
 echo "   then: deploy/doctor.sh (green is the gate for deploy/update.sh)"
