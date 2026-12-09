@@ -442,7 +442,9 @@ def check_shell_syntax(rep: Report) -> None:
                 ["bash", "-n", str(path)], capture_output=True, text=True, timeout=30, check=False
             )
         except (OSError, subprocess.TimeoutExpired) as e:  # no bash here is a skipped gate, not a failure
-            rep.ok("shell syntax", f"bash unavailable ({e.__class__.__name__}): {checked} script(s) unchecked")
+            rep.ok(
+                "shell syntax", f"bash unavailable ({e.__class__.__name__}): {checked} script(s) unchecked"
+            )
             return
         if proc.returncode != 0:
             broken.append(f"{path.relative_to(ROOT)}: {proc.stderr.strip().splitlines()[-1:]}")
@@ -453,8 +455,19 @@ def check_shell_syntax(rep: Report) -> None:
 
 
 def check_internal_namespace(rep: Report) -> None:
-    """Traefik must route only the UI port. Anything in deploy/ that mentions the submit
-    port is a router claiming the internal namespace."""
+    """Two facts about the panel-bound Traefik files, both of which the panel punishes hard.
+
+    1. Traefik must route only the UI port: anything in deploy/ that names the submit port is a router
+       claiming the internal namespace.
+    2. A `__X__` token is *owned* by the panel: its doctor asserts the set of tokens under
+       `compose/traefik/` equals the set its own `stack_sync_configs` seds fill, and that every
+       token-carrying file is one of the three that sed rewrites (`traefik.yml`,
+       `dynamic/middlewares.yml`, `searxng/settings.yml`). The route file is not one of those three, so
+       a `__ARMARIUM_HOST__` left in it turns the panel's doctor red and rolls back a stack update that
+       had nothing else wrong with it. The route file therefore substitutes by hand and marks the hole
+       `REPLACE_ME_*`, which the panel's checks do not read as a token; the only `__X__` this repo may
+       ship is the edge key, and only in the middleware block that is pasted into a sed target.
+    """
     deploy = ROOT / "deploy"
     if not deploy.exists():
         rep.note("no deploy/ directory yet (the runbook carries the wiring)")
@@ -469,6 +482,41 @@ def check_internal_namespace(rep: Report) -> None:
         rep.fail("traefik", f"submit port appears outside a comment in {', '.join(offenders)}")
     else:
         rep.ok("traefik", "no router in deploy/ claims the internal submit port")
+
+    token = re.compile(r"__[A-Z_]+__")
+    # The panel owns a token by having a sed line that fills it. These three exist on the panel today
+    # (`PANEL_TOKEN`, `SERVITOR_EDGE_KEY`) or are the one this merge adds, and the only file allowed to
+    # carry them is the middleware block, because it is pasted into `middlewares.yml` — a sed target.
+    panel_owned = {"__PANEL_TOKEN__", "__SERVITOR_EDGE_KEY__", "__ARMARIUM_EDGE_KEY__"}
+    sed_target_files = {"armarium-edge-middleware.yml"}
+    stray: list[str] = []
+    edge_named = False
+    portcullis = deploy / "portcullis"
+    for path in sorted(portcullis.rglob("*.y*ml")) if portcullis.exists() else []:
+        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for hit in token.findall(line):
+                if path.name in sed_target_files and hit in panel_owned:
+                    edge_named = edge_named or hit == "__ARMARIUM_EDGE_KEY__"
+                    continue
+                stray.append(f"{path.relative_to(ROOT)}:{line_no} {hit}")
+    if stray:
+        rep.fail(
+            "traefik placeholders",
+            "a `__X__` token the panel's sed does not own sits in a file that lands outside its sed "
+            f"targets: {'; '.join(stray)} — the panel's doctor fails the whole stack update on it",
+        )
+    elif not edge_named:
+        rep.fail(
+            "traefik placeholders",
+            "no __ARMARIUM_EDGE_KEY__ token in deploy/portcullis: the middleware block must carry the "
+            "panel's own token name or nothing substitutes it",
+        )
+    else:
+        rep.ok(
+            "traefik placeholders",
+            "only panel-owned tokens, only in the middleware block (a sed target); the route file "
+            "substitutes by hand",
+        )
 
 
 def check_syntax(rep: Report) -> None:
@@ -738,11 +786,151 @@ def check_ui_api_wiring(rep: Report) -> None:
     rep.ok("ui wiring", f"{len(used)} API path(s) the SPA asks for are all declared by app/api")
 
 
+def check_heredoc_expansion(rep: Report) -> None:
+    """No backtick inside a heredoc the shell expands.
+
+    A `#` comment in a shell script is inert, so the hundred-odd backticks in `deploy/` are fine. A `#`
+    comment inside the body of an **unquoted** heredoc is not a comment in a shell script: it is a comment
+    in the *file being written*, and the shell expands the whole body first. So a backtick pair there runs
+    a command as whoever is running the script — root, in `build.sh` — and substitutes its output.
+
+    Measured, not theorised: the line that did it here was prose about the app's agent-concurrency
+    setting inside the heredoc that writes `/etc/armarium/guest.env`. The build printed
+    `agent_concurrency: command not found`, wrote a config file with a hole punched in the middle of that
+    sentence, and carried on to `done:` because the *value* on the next line was untouched. The next one
+    that lands in a value line corrupts the file and says nothing at all.
+
+    Quote the delimiter when the body is prose (`<<'ENV'`); write `$( )` when a command is what you mean.
+    """
+    opener = re.compile(r"""<<-?\s*(?P<q>['"]?)(?P<tag>[A-Za-z_]\w*)(?P=q)""")
+    bodies = 0
+    bad: list[str] = []
+    deploy = ROOT / "deploy"
+    for path in sorted(deploy.rglob("*.sh")) if deploy.exists() else []:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        rel = path.relative_to(ROOT)
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            i += 1
+            if line.lstrip().startswith("#"):  # a comment *about* a heredoc does not start one
+                continue
+            m = opener.search(line)
+            if not m:
+                continue
+            tag, quoted, body = m.group("tag"), m.group("q"), []
+            while i < len(lines) and lines[i].strip() != tag:
+                body.append(i + 1)
+                i += 1
+            if i >= len(lines):
+                continue  # unterminated: nothing here is safe to interpret
+            i += 1
+            if quoted:
+                continue
+            bodies += 1
+            bad += [f"{rel}:{n}" for n in body if "`" in lines[n - 1]]
+    if bad:
+        rep.fail(
+            "heredoc expansion",
+            f"backtick(s) inside a heredoc the shell expands, which execute instead of being written: "
+            f"{', '.join(bad)} — quote the delimiter or use $( )",
+        )
+    else:
+        rep.ok("heredoc expansion", f"{bodies} expanded heredoc(s), no backtick inside any of them")
+
+
+def _quoted_backticks(code: str) -> bool:
+    """Does this shell line carry a backtick that the shell would expand?
+
+    Tracks single/double quoting and backslash escapes character by character: inside `'...'` a backtick
+    is a literal, inside `"..."` it is a command, and outside quotes at all it is a command too. An
+    escaped backtick (\\`) is a literal in every context. This is the whole reason the gate below can
+    say "comments are fine" without also saying "so is the sentence in the `echo`".
+    """
+    quote = ""
+    i = 0
+    while i < len(code):
+        c = code[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = ""
+            elif c == "`" and quote == '"':
+                return True
+        elif c in "'\"":
+            quote = c
+        elif c == "`":
+            return True
+        i += 1
+    return False
+
+
+def check_shell_expansion(rep: Report) -> None:
+    """No backtick in shell code — only in shell comments.
+
+    The sister gate above covers a backtick inside a heredoc. This one covers the same mistake one line
+    further along, in the ordinary kind of line every deploy script has: a sentence inside a double-quoted
+    string, with the name of a command in backticks, because that is how prose is written in this repo's
+    markdown and the same hand writes both.
+
+    `echo "this script does not " + backtick + git fetch + backtick + ", so move the checkout first"`
+    does not print a sentence
+    about `git fetch`. It runs `git fetch` as whoever is running the script — root, on the server — and
+    prints whatever it wrote. Which is exactly what nearly happened in `deploy/update.sh`, on the branch
+    of the script that runs on every deploy, in the sentence whose job was to explain that the script does
+    not fetch. Nothing downstream could notice: the message still read like a message.
+
+    So: a backtick in a `#` comment is inert and welcome; a backtick inside `'...'` is a literal; anything
+    else is a command, and `$( )` is what this repo writes when it means one.
+    """
+    bad: list[str] = []
+    scanned = 0
+    deploy = ROOT / "deploy"
+    for path in sorted(deploy.rglob("*.sh")) if deploy.exists() else []:
+        rel = str(path.relative_to(ROOT))
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            code = stripped
+            # A trailing `# comment` is inert in a real shell line (unlike inside an expanded heredoc,
+            # which is the other gate's problem), so it cannot hold a command either.
+            cut, quote = len(code), ""
+            for i, c in enumerate(code):
+                if c == "\\" and quote != "'":
+                    continue
+                if quote:
+                    if c == quote:
+                        quote = ""
+                elif c in "'\"":
+                    quote = c
+                elif c == "#" and (i == 0 or code[i - 1] in " \t"):
+                    cut = i
+                    break
+            code = code[:cut]
+            scanned += 1
+            if _quoted_backticks(code):
+                bad.append(f"{rel}:{n}")
+    if bad:
+        rep.fail(
+            "shell expansion",
+            "backtick(s) in shell code, which run as whoever runs the script instead of being printed: "
+            + ", ".join(bad)
+            + " — put the word in a comment or in 'single quotes', and write $( ) when a command is meant",
+        )
+    else:
+        rep.ok("shell expansion", f"{scanned} shell line(s) carry no expandable backtick")
+
+
 def main() -> int:
     rep = Report()
     print("contract gates")
     check_syntax(rep)
     check_embedded_python(rep)
+    check_heredoc_expansion(rep)
+    check_shell_expansion(rep)
     check_env_names(rep)
     check_pinned_env(rep)
     check_no_hardcoded_wiring(rep)
