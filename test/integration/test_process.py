@@ -172,6 +172,30 @@ def test_refuses_a_public_bind_without_the_edge_key(tmp_path):
     assert code != 0 and "loopback" in out.lower(), out
 
 
+def test_refuses_a_wildcard_bind_when_a_guest_is_configured(tmp_path):
+    """The guest is told to submit to the address this process binds, and `0.0.0.0` cannot travel.
+
+    Typing `http://0.0.0.0:8791` inside the guest reaches the guest's own door, so a box bound to
+    everything dispatches work that can never come back: every scrape and every chapter fails as
+    "submit failed: connection refused" on a host whose listener is up, whose `/healthz` answers, and
+    whose doctor says the guest is healthy. Starting anyway would be starting to fail later, somewhere
+    else, with a setting two machines away from the message.
+    """
+    port, submit = two_ports()
+    proc = spawn(
+        tmp_path,
+        "ui",
+        port,
+        submit,
+        ARMARIUM_BIND="0.0.0.0",
+        ARMARIUM_EDGE_KEY="process-edge-key",
+        ARMARIUM_VM_IP="192.168.122.91",
+    )
+    code = proc.wait(timeout=30)
+    out = proc.stdout.read()
+    assert code != 0 and "ARMARIUM_SUBMIT_HOST" in out, out
+    assert "submit" in out.lower(), out
+
 def test_refuses_to_start_without_db_and_store(tmp_path):
     env = env_for(tmp_path, free_port())
     env.pop("ARMARIUM_DB"), env.pop("ARMARIUM_STORE")

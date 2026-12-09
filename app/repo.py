@@ -176,11 +176,27 @@ def get_novel(db: DB, novel_id: int) -> sqlite3.Row | None:
 
 
 def set_novel_state(
-    db: DB, novel_id: int, state: str, *, error: str | None = None, progress: str | None = None
+    db: DB,
+    novel_id: int,
+    state: str,
+    *,
+    error: str | None = None,
+    progress: str | None = None,
+    clear_error: bool = False,
 ) -> None:
+    """Move the novel's row to `state`, optionally stamping a reason and a progress line.
+
+    `error=None` means "say nothing about the reason", which under `coalesce` *keeps* whatever is
+    already there - the thing a caller on a success path most often does not mean. Passing
+    `clear_error=True` is how a caller says "this novel is no longer in a bad way, forget the reason".
+    It is a separate flag rather than the meaning of `None` because a caller that has just computed
+    `error=reason or None` must keep meaning "leave it alone", and because the anomaly module owns its
+    own notes (`anomaly.clear`) and nothing here should be able to reach past that.
+    """
     db.write(
-        "update novels set state = ?, error = coalesce(?, error), progress = coalesce(?, progress) where id = ?",
-        (state, error, progress, novel_id),
+        "update novels set state = ?, error = case when ? then null else coalesce(?, error) end, "
+        "progress = coalesce(?, progress) where id = ?",
+        (state, 1 if clear_error else 0, error, progress, novel_id),
     )
 
 
@@ -564,6 +580,28 @@ def agent_runs(db: DB, novel_id: int | None = None, *, limit: int = 50) -> list[
     args.append(limit)
     out = []
     for row in db.conn.execute(sql, args):
+        d = dict(row)
+        for key in ("files_json", "problems_json", "directives_json"):
+            d[key[: -len("_json")]] = json.loads(d.pop(key) or "[]")
+        out.append(d)
+    return out
+
+
+def chapter_agent_runs(db: DB, chapter_id: int, *, limit: int = 40) -> list[dict]:
+    """Every run this chapter has had, newest first, JSON columns parsed — the rows themselves.
+
+    The chapter page has always shown what a chapter *ended up as* (its candidates) and never the runs
+    that produced it, which is the half `specs.md` asks to be able to see — what the agent was given,
+    what it answered, what the database ended up holding — and the half every promise in this repo
+    rests on: "the refusal is named in `problems_json`" is not a promise while nothing can display
+    `problems_json`. `agent_runs` had no reader at all before this one.
+    """
+    rows = db.conn.execute(
+        "select * from agent_runs where chapter_id = ? order by dispatched_at desc limit ?",
+        (chapter_id, limit),
+    ).fetchall()
+    out = []
+    for row in rows:
         d = dict(row)
         for key in ("files_json", "problems_json", "directives_json"):
             d[key[: -len("_json")]] = json.loads(d.pop(key) or "[]")

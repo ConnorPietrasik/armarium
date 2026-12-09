@@ -55,7 +55,17 @@ def build(cfg: Config):
     store = Store.open(cfg.store_root)
     vm = VMClient(cfg.vm_ip, cfg.vm_port, cfg.submit_token) if cfg.vm_ip else None
     guard = EdgeGuard(cfg.edge_key or None)
-    submit_url = f"http://{cfg.bind}:{cfg.submit_port}"
+    # Where the guest must come back to. Fatal when a guest is configured, because the alternative is a
+    # box that boots, serves the UI, dispatches work and then refuses every answer with a connection
+    # refused three networks away from the setting that caused it.
+    submit_url, submit_problem = cfg.submit_url()
+    if submit_problem:
+        if cfg.vm_ip:
+            raise SystemExit(
+                f"cannot tell the scraper VM where to submit: {submit_problem}. It is set to come back "
+                f"to the address this process binds, and {cfg.bind} cannot travel in a URL."
+            )
+        print(f"WARNING: {submit_problem}", file=sys.stderr, flush=True)
     return (
         db,
         store,

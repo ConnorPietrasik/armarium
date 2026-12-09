@@ -5,7 +5,7 @@ Stdlib only, because the whole suite has to run with no network, no VM, no model
 What it fakes is an OpenAI-compatible **router**, and it fakes only what the app can still ask of
 one now that every chapter role is a `pi` run in the scraper VM: `GET /v1/models` (with
 `max_model_len`, which is where the app learns a window) and `POST /v1/chat/completions`, which the
-preflight probe and the anomaly continuity probe are the only callers of.
+preflight probe is the only caller of.
 
 It keys on the **model**, never on a role name. That is not a simplification, it is the wire: an
 OpenAI router is told a model and a prompt and has no idea that one prompt came from the reviewer and
@@ -40,8 +40,7 @@ from test.mocks.http import QuietServer
 #: or wrong key is a real 401 path, not a skipped assertion.
 MOCK_KEY = "mock-llm-key"
 #: what an unscripted call answers. Short, non-empty and plain: the preflight probe needs a
-#: completion, and `anomaly.continuity_probe` wants one word, so a test that cares about the
-#: verdict scripts one instead of trusting this.
+#: completion, and anything that cares about an answer scripts one instead of trusting this.
 DEFAULT_ANSWER = "stub answer"
 
 

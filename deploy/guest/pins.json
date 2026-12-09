@@ -1,5 +1,6 @@
 {
-  "image_version": "0.2.6",
+  "image_version": "0.2.7",
+  "image_version_note": "0.2.6 is the image that was built and proved on 2026-12-08. 0.2.7 is what the checkout now describes (agent 1.6.0: the `pi` spawn env is an allowlist, and old failed runs are swept from tmpfs), so the image must be rebuilt before deploying — `deploy/guest/local-loop.sh` names the box's own agent version if it is behind.",
   "arch_bootstrap": {
     "url": "https://archive.archlinux.org/iso/2026.11.01/archlinux-bootstrap-2026.11.01-x86_64.tar.zst",
     "sha256": "655bc99849b80859173fa39338a6c910185e952173f6a1a61526cfa34ab8339c",

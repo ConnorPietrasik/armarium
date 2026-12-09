@@ -15,7 +15,9 @@ The app doesn’t require any authentication - it’s fronted with authelia.
 
 ## Shape
 
-The key decision here is to separate it into a scraper VM and the app container doing everything else. The agents run in the VM (specs.md: "The agent should probably be Pi agent inside a VM") - the app dispatches work to it and ingests what comes back, and keeps only the model calls it makes about the model itself (preflight and the doctor's router probe). This sentence used to read "including LLM calls", which contradicted everything below it; the implementation was built to the wrong half, which is why `agent-config/` does not exist and the guest has no router exception.
+The key decision here is to separate it into a scraper VM and the app process doing everything else. The agents run in the VM (specs.md: "The agent should probably be Pi agent inside a VM") - the app dispatches work to it and ingests what comes back, and keeps only the model calls it makes about the model itself (preflight and the doctor's router probe). An earlier draft of this sentence read "including LLM calls", which contradicted everything below it; the implementation was built to the wrong half, which is how a guest with no `agent-config/` and no route to the model came to report itself healthy while every translate job was doomed. Both halves exist now: `agent-config/` ships read-only into the image, and the app pushes literal router addresses into a firewall exception the guest cannot install for itself (AGENTS rule 17).
+
+The app is a host process under systemd (`deploy/systemd/armarium.service`, `User=armarium`, running out of `/opt/armarium-repo`), not a container — the shape Servitor deploys in. Where this document says "app container" below, read "the app's own box": the isolation it is arguing for is between the app and the VM, and it does not depend on the app being containerised.
 
 The reason is that scraped web pages are untrusted input for the scraper agent and it’s also the only part of the system which will need to access the internet.
 
@@ -110,6 +112,8 @@ create table settings (key, value_json, updated_at);
 create table adapters (id, site_id, adapter_version, hosts_json, state, source, pi_session_id, model, created_at, diff_path);
 create table library_index (novel_id, term, target, kind, literal, aliases_json, slug, gender, role, locked, first_seen, last_seen, mentions, sha256, path, updated_at);
 create table agent_runs (job_id, role, novel_id, chapter_id, revision_id, library_digest, job_path, events_path, state, queue_job_id, translation_id, files_json, problems_json, directives_json, reason, tokens_in, tokens_out, reasoning_tokens, dispatched_at, finished_at);
+-- This table is read by the chapter page (`GET /api/chapters/{id}/runs`): it is the record of what each
+-- agent was shown and answered, which is what an operator looks at when a chapter will not converge.
 create table meta (key, value);
 ```
 
@@ -126,9 +130,10 @@ Revisions and translations are immutable. “Current” is a column on the chapt
 
 The root filesystem of my server is nearly full so nothing large can go on it. All the big things go under /models/armarium:
 
-* /models/armarium/images/ - guest build output (qcow2 root disk + kernel/initrd - GBs)
-* /models/armarium/disks/armarium-state.raw - guest state disk (raw + mkfs.ext4 -L armarium-state without needing loop devices, exactly like Servitor’s guest)
-* /models/armarium/store/ - the app’s SQLite DB and blob store (bind-mounted into the app container)
+* /models/armarium/images/ - guest build output (qcow2 root disk + kernel/initrd - GBs). `build.sh` writes them into `deploy/guest/images/` in the checkout and keeps the newest two plus anything a domain still names, because every published image is a plaintext copy of both baked secrets
+* /models/armarium/store/ - the app's SQLite DB (which is also the queue), the content-addressed object store, the materialised adapter directory and the cast files. Owned by `armarium`; created by the service itself, never by a root-run script or the doctor
+
+There is **no guest state disk** (Servitor has one, and this list used to claim one): the guest's only writable path is `/var/lib/armarium`, mounted tmpfs, and nothing in it is worth a disk — the allowlist, the router exception, the adapters and the learned pacing are all re-pushed by the app (AGENTS rule 17).
 
 Text is small (a few thousand chapters will be a few hundred megabytes) but cover art and browser profiles are fat.
 
@@ -297,9 +302,11 @@ Traditional Chinese vs Simplified Chinese: the raw text will be preserved as-is,
 
 Detect when the site glitches, skips chapters, publishes out of order or is suddenly a different novel.
 
-Duplicate content hashes, chapter numbers which are not monotonically increasing, word counts wildly off (paywalling truncates), “missing text” markers, novel title or author changing, character name sets diverging and finally ask the cheap model about continuity for suspicious chapters.
+Duplicate content hashes, chapter numbers which are not monotonically increasing, word counts wildly off (paywalling truncates), “missing text” markers, novel title or author changing, character name sets diverging. All deterministic, all on the bytes: nothing here asks a model whether the text looks wrong, in a pipeline whose model is the thing that has to read the text next. (A probe that asked a cheap model whether a chapter followed the last one used to be described here; it had no caller, and the only place a scrape result becomes state is the submit listener, which is not allowed to touch the model at all.)
 
-When something looks off we park the chapter and flag the novel.
+The identity comparison runs **before** the submit’s own title and author overwrite the row — that is the only moment the site’s claim and the stored book are in the same room, and without it a swapped or renamed novel renames itself on the library card with no event. A title is allowed to grow (sites append 完结 when a book finishes); an author changing is a real change.
+
+When something looks off we park the chapter and flag the novel. A flag is not permanent: a later visit that finds nothing forgets the anomaly’s own note (and only that note — an adapter failure or a blocked site keeps its reason until the thing that owns it says otherwise), because a badge that never comes off is a badge nobody reads.
 
 ## Accuracy over readability — contract
 
@@ -331,61 +338,25 @@ Static React SPA served by the app (same port). Progress will go over SSE (requi
 
 ## Portcullis integration
 
-Checklist (do VM definition and start before the rest - portcullis doctor reads route file->domain and make update gates and rolls back automatically):
+The merge procedure has exactly one owner: **`deploy/portcullis/RUNBOOK.md` step 6**, with the artifacts
+to merge (`traefik-dynamic/armarium.yml`, `traefik-dynamic/armarium-edge-middleware.yml`,
+`authelia-rule.yml`, `fragments.md`) beside it. This section used to carry its own copy of that checklist
+and its own copy of the Traefik YAML, and the copy was wrong in three ways at once — it routed
+`http://armarium:8790` (a container name; the app is a host process bound to the docker host-gateway
+address), it said the app and the VM share the docker edge segment (they talk over `virbr0`), and it
+listed a compose service the deployment does not have. A second definition of a procedure is a second
+thing to get wrong, so it is gone.
 
-1. Define scraper VM and start it
-2. Add service to compose/docker-compose.yml (labels panel.manage=Armarium, panel.category=Reading), searxng-like structure (healthcheck, user nonroot) and bind mount of /models/armarium/store (note that the container will run as non-root uid just like searxng block and /models/armarium/store won’t be owned or writable by that uid by default since root creates the subdirectory of /models)
-    * App container and VM are on edge segment, so no additional host route or firewall line needed for their traffic
-3. compose/traefik/dynamic/armarium.yml:
-```yaml
-http:
-  routers:
-    armarium:
-      rule: "Host(`armarium.pietrasik.top`)"
-      entrypoints:
-        - websecure
-      service: armarium
-      middlewares:
-        - auth-chain@file
-        - armarium-edge@file
-  services:
-    armarium:
-      loadBalancer:
-        servers:
-          - url: http://armarium:8790
-        responseForwarding:
-          flushInterval: 100ms
-        passHostHeader: true
-        # SSE streams must not get a proxy response timeout.
-        # (Don’t add any unknown loadBalancer key: they get silently ignored in Traefik v3.)
-```
-No Traefik route for the scraper VM as it only communicates with the app container
+What belongs in a design document is the invariants the merge must not break, and they are unchanged:
 
-4. compose/traefik/dynamic/middlewares.yml: armarium-edge middleware, injects X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__ (and into .env.example)
-5. setup/01-secrets.sh: generate the new secret. setup/common.sh: sed for __ARMARIUM_EDGE_KEY__ (and the grep for leftovers)
-6. setup/common.sh: check_armarium_edge_key() like the one for servitor
-7. Authelia rules (two, above the *.pietrasik.top wildcard rule):
-```yaml
-- domain: armarium.pietrasik.top
-  policy: two_factor
-  subject: ['group:admins']
-- domain: armarium.pietrasik.top
-  policy: deny
-```
-8. 
-```
-sudo ufw route allow from <ARMARIUM_VM_IP>/32 comment 'armarium VM egress'
-```
-9. panel-do: new actions armarium-status, armarium-vm-restart, armarium-sync, armarium-doctor. Add them as a block in ACTIONS section of panel-do/main.go (+ registry entries); mirror servitorRepoPath/servitorDeployKey consts (/opt/armarium-repo, /root/.arm/deploy_key), checkManagedScript() before every exec. Healthz probe = one documented exception.
-10. setup/07-doctor.sh: new section (tri-state) + cross-check ARMARIUM_EDGE_KEY in both .env files
-11. tools/panel-hosts.sh - automatic
-12. armarium-vm-boot.service (after docker)
-13. setup/08-update.sh - add ARMARIUM_UPDATE=0 at the bottom like SERVITOR_UPDATE
+* one route, to the UI/API port only. Nothing may ever route `ARMARIUM_SUBMIT_PORT`, and the panel's doctor fails on any Traefik rule that claims it (`test/check_contract.py` checks the same thing inside this repo).
+* the route carries `auth-chain@file` (Authelia, `two_factor` for `subject: ['group:admins']` with its `deny` beneath, as a pair above the `*.pietrasik.top` wildcard) and `armarium-edge@file`, which injects `X-Armarium-Edge-Key`. The app re-checks that header and the `Remote-Groups: admins` header on every route including the SSE stream, because "no authentication" means no *session*, not no credential: anything that can reach the port can otherwise read the library.
+* `ARMARIUM_EDGE_KEY` is one string held in two files, and Armarium is the one that generates it. The panel fills the placeholder with Armarium's value; it does not invent its own (fragments §1).
+* the guest has no route through Traefik at all. Its only way to the app is the unrouted submit listener, over `virbr0`, with the machine token in both directions — which needs two host INPUT rules on the bridge (DNS and the submit port) and is why `ufw_guest_dns` and `ufw_submit_port` are doctor checks.
 
-The armarium repo: mirror servitor’s deploy/portcullis/{INSTALL.md,RUNBOOK.md,traefik-dynamic,panel-do/armarium_actions.go}
-
-* README.md and AGENTS.md diagram lines
-* HARDENING.md checklist item
+The armarium repo: mirror servitor's `deploy/portcullis/{RUNBOOK.md,traefik-dynamic,panel-do}` (the
+`INSTALL.md` it points at is Servitor's filename for the same content; here it is `RUNBOOK.md`), plus the
+README/AGENTS diagram lines and the `HARDENING.md` checklist item.
 
 ## Secrets and env vars
 
@@ -448,9 +419,10 @@ The following checks pass:
 | doctor | panel → armarium-doctor |
 | add a novel | paste URL into the UI |
 | retry a failed chapter | button on chapter page |
+| see what an agent was shown, answered and refused for | “show the runs” on the chapter page → `GET /api/chapters/{id}/runs` for the `agent_runs` rows themselves, then `GET /api/agent-runs/{job_id}/artifact?name=…` for the job directory it was handed (`job.json`), pi’s own event stream (`events.jsonl`) and any answer kept under `model_output/` instead of stored. The client names an artifact and never a path: the route resolves the name against that run’s own row and refuses anything outside the store |
 | rename a name everywhere | “Rename…” on the card → `POST /api/novels/{id}/library/rename`, which re-renders stored chapters and says what it touched |
 | rotate keys | edit both .env files, make update, then armarium-sync |
-| update VM guest image | sudo make update (in /opt/armarium-repo; needs sudo because target runs as root). Servitor pattern: float versions, rebuild when guest userland outgrows its freshness floor, doctor-gated swap with automatic rollback. Optional hook as best-effort tail of portcullis’ make update (skip with ARMARIUM_UPDATE=0) |
+| rebuild the guest image | `sudo -E unshare -m deploy/guest/build.sh` (RUNBOOK step 1), then `virsh undefine/define/start` (AGENTS rule 26), then `make sync`. Any change under `app/guest/`, `adapters/`, `agent-config/` or `deploy/guest/` needs this — `make update` restarts the guest but never rebuilds it |
 
 ## Tests
 

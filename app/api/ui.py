@@ -32,12 +32,63 @@ from app.library import rename as library_rename
 from app.library.layout import Library, LibraryPath, root_beside
 from app.library.layout import at as library_at
 from app.llm import LLM, Provider
+from app.pipeline import anomaly
 from app.store import Store
 from app.vm_client import VMClient, VMError
 
 CHUNK = 4096
 # The two library files that are not one-entry-per-file, and so are edited as plain text.
 LIBRARY_TEXT_FILES = ("style.md", "open-questions.md")
+#: How much of a run's artifact one read returns. An event stream for a long chapter is a few hundred
+#: kilobytes of JSONL; the number is here so the browser does not fetch a megabyte on a dial-up link,
+#: and the truncation says so in the text rather than ending mid-sentence.
+ARTIFACT_MAX_CHARS = 400_000
+
+
+def _inside_store(root: Path, path: str) -> bool:
+    """Is `path` a file inside the store? Symlinks resolved, so `..` and a link out both fail."""
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        return False
+    return resolved.is_file() and root in resolved.parents
+
+
+def _run_artifacts(run: dict, store_root: Path) -> list[dict]:
+    """What one run left in the store, as `{name, path, bytes, present}`.
+
+    Three kinds, all of them paths the app wrote: the job directory the guest was given (which is the
+    answer to "what did the agent see", including the names it was told and the previous chapters),
+    pi's event stream (its own account of every tool call), and the files a refused answer was kept
+    under — `app/agent_result.py` writes those as `"draft.md:/store/model_output/…"`, so the name the
+    operator recognises is the name on the link. `store_root` is passed in rather than reached for:
+    this is a module-level function, and the store it must check against belongs to the app instance.
+    """
+    root = store_root.resolve()
+    out: list[dict] = []
+
+    def add(name: str, path: str) -> None:
+        if not path:
+            return
+        p = Path(path)
+        out.append(
+            {
+                "name": name,
+                "path": path,
+                "present": _inside_store(root, path),
+                "bytes": p.stat().st_size if p.is_file() else 0,
+            }
+        )
+
+    add("job.json", str(run.get("job_path") or ""))
+    add("events.jsonl", str(run.get("events_path") or ""))
+    for entry in run.get("files") or []:
+        rel, sep, path = str(entry).rpartition(":")
+        if sep and path:
+            add(rel or path, path)
+        else:  # an entry that is only a name: kept in the row, nothing to open
+            add(str(entry), "")
+    return out
 
 
 def _no_cache(inner):
@@ -122,7 +173,17 @@ def create_ui_app(
         rows = db.conn.execute(
             "select * from novels where archived = ? order by id desc", (1 if want else 0,)
         ).fetchall()
-        return [dict(r) | {"progress": repo.novel_progress(db, int(r["id"]))} for r in rows]
+        return [
+            # `alert` is what the card may say about `error`, and it is not the card's job to guess:
+            # a site's own index tripping `missing_numbers` is a flag, an adapter that failed to install
+            # is a failure, and a list where both are red says nothing to anybody.
+            {
+                **dict(r),
+                "progress": repo.novel_progress(db, int(r["id"])),
+                "alert": anomaly.classify(r["error"]),
+            }
+            for r in rows
+        ]
 
     @app.get("/api/novels/{novel_id}")
     async def novel(novel_id: int):
@@ -133,6 +194,7 @@ def create_ui_app(
         return {
             **dict(row),
             "progress": repo.novel_progress(db, novel_id),
+            "alert": anomaly.classify(row["error"]),
             "chapters": chapters,
             "events": [dict(e) for e in db.recent_events(50, novel_id)],
         }
@@ -307,6 +369,54 @@ def create_ui_app(
                 )
             ]
         return out
+
+    @app.get("/api/chapters/{chapter_id}/runs")
+    def chapter_runs(chapter_id: int):
+        """The runs behind a chapter — `specs.md`: "what agent was ran against it, what was the input,
+        what it outputted and what the database ended up holding".
+
+        Every other view of a chapter shows what it ended up as. This shows the attempts: the state each
+        run is in, what it was told to answer with, the problems it was refused for, what it cost, and
+        which stored objects hold the job it was given, its event stream and any answer that was kept
+        instead of stored. `agent_runs` used to have no reader at all, which made every rule of the form
+        "the refusal is named in `problems_json`" a promise with nobody able to collect it.
+        """
+        if repo.get_chapter(db, chapter_id) is None:
+            return JSONResponse({"error": "no such chapter"}, status_code=404)
+        runs = repo.chapter_agent_runs(db, chapter_id)
+        for r in runs:
+            r["artifacts"] = _run_artifacts(r, store.root)
+        return {"chapter_id": chapter_id, "runs": runs}
+
+    @app.get("/api/agent-runs/{job_id}/artifact", response_class=PlainTextResponse)
+    def agent_run_artifact(job_id: str, name: str):
+        """One artifact of one run, as text: the job the guest was handed, pi's own event stream, or an
+        answer that was kept under `model_output/` because it could not be read.
+
+        The client names an artifact; it never names a path. The path is looked up in this run's own row
+        and must resolve inside the store — the service user can read the database, the store and its own
+        environment, so a route that opened a client's path would be a way to read all three, from behind
+        the edge credential, on a page an agent wrote code next to.
+        """
+        run = repo.get_agent_run(db, job_id)
+        if run is None:
+            return PlainTextResponse("no such run", status_code=404)
+        wanted = next((a for a in _run_artifacts(run, store.root) if a["name"] == name), None)
+        if wanted is None:
+            names = ", ".join(a["name"] for a in _run_artifacts(run, store.root)) or "none"
+            return PlainTextResponse(f"this run has no artifact {name!r}; it has {names}", status_code=404)
+        if not wanted["present"]:
+            return PlainTextResponse(
+                f"{wanted['path']} is not in the store (purged with the novel, or never written)",
+                status_code=410,
+            )
+        try:
+            text = store.read_text(wanted["path"])
+        except OSError as e:
+            return PlainTextResponse(f"{wanted['path']}: {e}", status_code=500)
+        if len(text) > ARTIFACT_MAX_CHARS:
+            text = text[:ARTIFACT_MAX_CHARS] + f"\n\n[... {len(text) - ARTIFACT_MAX_CHARS} characters not shown]"
+        return PlainTextResponse(text)
 
     @app.get("/api/translations/{translation_id}/names")
     def translation_names(translation_id: int):

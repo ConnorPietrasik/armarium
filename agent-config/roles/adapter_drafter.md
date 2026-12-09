@@ -79,6 +79,13 @@ missing, write the adapter without it and put the request in the report.
 7. **Deterministic and self-contained.** No clock, no randomness, no environment variables, no
    global state. The checker runs your module twice against the same pages and expects the same
    answer; so does every later re-scrape.
+8. **Do not set `needs_browser = True`.** This build fetches with plain HTTP — there is no browser
+   in the box and nothing to render a page with — so the flag is not a request for one, it is a
+   statement that every chapter would come back empty, and the checker refuses the draft outright.
+   If the pages you were given show that the text only exists after JavaScript runs, that is the
+   finding: write it in `report.md`, say which page proves it, and leave the flag false. A parked
+   novel that says "this site needs the browser tier, which does not exist yet" is the right
+   answer; a redraft round spent discovering it is a round that cost the site its request bound.
 
 ## When the evidence is not enough
 

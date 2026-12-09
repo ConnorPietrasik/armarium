@@ -17,7 +17,9 @@ Write `findings.md`. Nothing else. You cannot edit the adapter, and you are not 
 The automated run loads the module and executes it over these pages. It refuses a file that
 imports anything off the allowlist, one whose `probe()` finds no title or no chapter list, one
 whose chapters come back with HTML markup in them, one that declares a politeness tier of zero,
-and one that asks for URLs nobody showed it. If `checks.json` has blocking findings, say so once
+one that asks for URLs nobody showed it, and one that sets `needs_browser` — this build has no
+browser, so that flag means every chapter arrives empty. If `checks.json` has blocking findings,
+say so once
 and stop: there is no point reviewing a draft that does not execute.
 
 What it cannot see is the thing you are here for: **text that reads fine and is not the chapter.**

@@ -641,11 +641,11 @@ done
 printf '%s\n' "${SHIPPED_PAIRS[@]}" >"$WORK/shipped.tsv"
 
 python3 - "$IMAGES/manifest.json" "$IMAGE" "$VERSION" "$ROOT_UUID" "$WORK/pkglist.txt" "$WORK/shipped.tsv" "$REPO" \
-  "$RAM_MB" "$VCPUS" "$DISK_GB" "$NODE_BUILT" "$PI_BUILT" "$PI_PKG" "$PI_VERSION" <<'PY'
+  "$RAM_MB" "$VCPUS" "$DISK_GB" "$NODE_BUILT" "$PI_BUILT" "$PI_PKG" "$PI_VERSION" "$ARMARIUM_VM_IP" "$GUEST_GW" <<'PY'
 import datetime, hashlib, json, pathlib, sys
-# argv[0] is "-": fourteen values, so the slice runs to 15. Truncating the slice at 14 is an
-# "not enough values to unpack" that only appears once the fifteenth argument exists.
-out, image, version, uuid, pkglist, shipped, repo, ram, vcpus, disk, node, pi, pi_pkg, pi_ver = sys.argv[1:15]
+# argv[0] is "-": sixteen values, so the slice runs to 17. Truncating the slice is an
+# "not enough values to unpack" that only appears once the next argument exists.
+out, image, version, uuid, pkglist, shipped, repo, ram, vcpus, disk, node, pi, pi_pkg, pi_ver, guest_ip, guest_gw = sys.argv[1:17]
 files = {}
 for line in pathlib.Path(shipped).read_text().splitlines():
     guest, _, source = line.partition("\t")
@@ -663,6 +663,11 @@ pathlib.Path(out).write_text(json.dumps({
     # Which profile was built matters as much as what was installed: pins say one thing and the
     # laptop that passed an override built another, and the run that failed was the small one.
     "sizes": {"ram_mb": int(ram), "vcpus": int(vcpus), "disk_gb": int(disk)},
+    # The address is *baked*, not learned: 10-armarium.network.in is rendered from ARMARIUM_VM_IP and
+    # written into the image, so changing it in .env without a rebuild gives a guest that owns no address
+    # the app asks it for - a domain that reports `running` with nobody home, and every dispatch timing
+    # out. Recording it here is what lets the doctor put the two facts next to each other.
+    "guest": {"addr": guest_ip, "gateway": guest_gw},
     "agent_runtime": {"node": node, "pi": pi, "package": pi_pkg, "pinned": pi_ver},
     "shipped": files,
     "note": "what was actually installed, and the digest of every file copied in verbatim. "

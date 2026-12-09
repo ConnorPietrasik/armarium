@@ -73,15 +73,20 @@ def _novel_dir(root: Path, kind: str, novel_id: int) -> Path:
 @dataclass
 class Store:
     root: Path
+    #: a Store that exists to be *written* creates its kind directories; one that exists to be asked a
+    #: question (the doctor) must not, or a root-run doctor lays down root-owned directories inside a
+    #: store the service user owns and every put after it fails on the mkdir.
+    create: bool = True
 
     def __post_init__(self) -> None:
         self.root = Path(self.root)
-        for k in KINDS:
-            (self.root / k).mkdir(parents=True, exist_ok=True)
+        if self.create:
+            for k in KINDS:
+                (self.root / k).mkdir(parents=True, exist_ok=True)
 
     @classmethod
-    def open(cls, root: str | Path) -> Store:
-        return cls(Path(root))
+    def open(cls, root: str | Path, *, create: bool = True) -> Store:
+        return cls(Path(root), create)
 
     @staticmethod
     def digest(data: bytes) -> str:

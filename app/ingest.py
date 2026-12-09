@@ -112,8 +112,24 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
     if novel is None:
         raise IngestError(f"novel {novel_id} does not exist")
 
+    anomalies_seen: list[dict] = []
+
     if payload.meta:
         status = payload.meta.get("status")
+        # Ask before telling. The probe just re-read the site's own claim about which book this is, and
+        # `set_novel_meta` below overwrites the stored title with it - so without this comparison a site
+        # that swapped the novel, renamed it, or served an interstitial page instead silently renames the
+        # book on the library card, with no event and nothing for a person to look at. `specs.md` names
+        # "suddenly giving a totally different novel" as one of the three things to catch, and this is the
+        # only point in a visit where the answer is already in hand. The write still happens: a site that
+        # really did rename its book should be reflected, and the flag is what makes it visible.
+        drift = anomaly.check_identity(
+            {"title": novel["title"], "author": novel["author"]},
+            {"title": payload.meta.get("title"), "author": payload.meta.get("author")},
+        )
+        if drift:
+            anomaly.flag_novel(db, novel_id, drift)
+            anomalies_seen += [a.as_dict() for a in drift]
         repo.set_novel_meta(
             db,
             novel_id,
@@ -143,7 +159,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         )
 
     created = updated = parked = stored = 0
-    anomalies_seen: list[dict] = []
     for entry in payload.chapters:
         number = entry.get("number")
         kind = str(entry.get("kind") or "chapter")
@@ -254,6 +269,13 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         progress=f"{total} chapters stored, {done} done, {pending} queued"
         + (f", {parked} parked" if parked else ""),
     )
+    # Nothing this visit complained about, and the row still carries a complaint from an earlier one.
+    # A scrape is the only evidence that an anomaly is over, and without this the badge on the library
+    # card never comes off: `missing_numbers` on a site that lists bonus chapters, or a title the site
+    # later grew a 完结 suffix on, would be reported as a broken book through the rest of its life.
+    if not anomalies_seen:
+        anomaly.clear(db, novel_id)
+
     db.write("update novels set last_poll = ? where id = ?", (repo.now(), novel_id))
     db.event(
         "scrape",

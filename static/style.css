@@ -77,7 +77,7 @@ a { color: var(--accent); }
   border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
 }
 .chip.final, .chip.ok, .chip.ready { color: var(--ok); border-color: #2c4a33; }
-.chip.stalled, .chip.running, .chip.probing { color: var(--warn); border-color: #4a4029; }
+.chip.stalled, .chip.running, .chip.probing, .chip.flag { color: var(--warn); border-color: #4a4029; }
 .chip.rejected, .chip.blocked, .chip.failed, .chip.parked { color: var(--fail); border-color: #4a2c2c; }
 .chip.extracted, .chip.translating, .chip.scraping { color: #79a7d0; border-color: #2b3a4a; }
 
@@ -141,6 +141,8 @@ pre.raw {
 .state-ok { color: var(--ok); } .state-warn { color: var(--warn); }
 .state-fail { color: var(--fail); } .state-skip { color: var(--skip); }
 .err { color: var(--fail); }
+/* The site's fault, not ours: an anomaly flagged and not yet cleared by a later visit. */
+.warn { color: var(--warn); }
 .kv { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px; font-size: 13.5px; }
 .kv div:nth-child(odd) { color: var(--muted); }
 
@@ -148,3 +150,9 @@ pre.raw {
    "Re-queue failed work" because the two are not recoverable in the same way. */
 button.danger { color: var(--fail); border-color: #4a2c2c; }
 button.danger:hover { background: #2a1717; border-color: #6d3b3b; }
+
+/* The run inspector: one <details> per agent run, opened only when something went wrong. */
+details.run { border-top: 1px solid var(--line, #333); padding: 6px 0; }
+details.run summary { cursor: pointer; }
+details.run .kv { margin: 6px 0; }
+.runs .mini { margin-right: 6px; }

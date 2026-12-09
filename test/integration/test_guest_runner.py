@@ -20,6 +20,7 @@ import os
 import shutil
 import stat
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 
 import httpx
@@ -33,6 +34,25 @@ from app.guest.agent import Guest
 from test.integration.conftest import Listener
 
 KEY = "sk-test-key-not-a-real-one"
+
+
+class FakePiEnv(Mapping):
+    """The two names the fake `pi` reads, seen live out of `os.environ`.
+
+    The runner's spawn env is an allowlist (`PI_ENV_NAMES`), so a test can no longer reach into a run by
+    setting a variable in its own process — which is exactly what the allowlist is for. This is the seam:
+    it forwards `FAKE_PI_*` and nothing else, so the assertions below still see the recording while the
+    machine token stays where the agent cannot read it.
+    """
+
+    def __iter__(self):
+        return iter([k for k in os.environ if k.startswith("FAKE_PI_")])
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+    def __getitem__(self, key: str) -> str:
+        return os.environ[key]
 
 
 @pytest.fixture
@@ -67,20 +87,25 @@ def config(tmp_path) -> Path:
 
 @pytest.fixture
 def recorded(tmp_path) -> dict:
-    """Where the fake `pi` writes its account of the invocation, and how the test reads it back."""
+    """Where the fake `pi` writes its account of the invocation, and how the test reads it back.
+
+    It rides the environment because the fake stands in for a *binary*, and `FakePiEnv` is what carries
+    it across the runner's env allowlist.
+    """
     path = tmp_path / "pi-invocation.json"
+    os.environ["FAKE_PI_RECORD"] = str(path)
     out: dict = {"path": path}
     out["read"] = lambda: (
         json.loads(path.read_text(encoding="utf-8"))
         if path.exists()
         else pytest.fail("pi never ran: nothing was recorded")
     )
-    return out
+    yield out
+    os.environ.pop("FAKE_PI_RECORD", None)
 
 
 @pytest.fixture
-def guest(tmp_path, pi, config, recorded, monkeypatch) -> Guest:
-    monkeypatch.setenv("FAKE_PI_RECORD", str(recorded["path"]))
+def guest(tmp_path, pi, config, recorded) -> Guest:
     g = Guest(
         token="machine-token",
         proxy=None,
@@ -88,6 +113,7 @@ def guest(tmp_path, pi, config, recorded, monkeypatch) -> Guest:
         pi_bin=str(pi),
         config_root=config,
         api_key=KEY,
+        pi_env_extra=FakePiEnv(),
     )
     server = guest_agent._Server(("127.0.0.1", 0), g)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -604,3 +630,68 @@ def test_the_floor_is_above_what_pi_would_default_to(guest, submit_to, recorded)
     declared = json.loads(seen["models"])["providers"]["armarium"]["models"][0]
     assert declared["maxTokens"] > 16384 and declared["contextWindow"] >= 131072, declared
     assert "--thinking" not in seen["argv"], seen["argv"]
+
+
+def test_the_agent_is_spawned_with_an_allowlist_and_not_the_boxs_environment(guest, submit_to, recorded):
+    """`/etc/armarium/guest.env` puts the machine token in this process's environment.
+
+    The agent must not inherit it: a `pi` run is model-controlled code reading hostile text, its tool
+    list has `read` in it, and `/proc/self/environ` is one open() away. The token is the credential that
+    may post into the app's machine listener, and the agent has no use for it — this process posts the
+    answer home after the run, not the model. The key is the one secret that does arrive, because a run
+    without it answers nothing.
+    """
+    os.environ["ARMARIUM_SUBMIT_TOKEN"] = "machine-token"
+    try:
+        _behaviour()
+        guest.run_agent(_payload(submit_to=submit_to))
+    finally:
+        os.environ.pop("ARMARIUM_SUBMIT_TOKEN", None)
+    env = recorded["read"]()["env"]
+    assert "ARMARIUM_SUBMIT_TOKEN" not in env, env
+    assert "ARMARIUM_PANEL_ENV" not in env and "HOME" in env
+    assert "PATH" in env, "no PATH and pi's own tools cannot run grep, find or ls"
+    assert "PYTHONPATH" in env, "the agent writes scripts against the tree this image installed"
+
+
+def test_a_long_night_of_failures_does_not_eat_the_guests_ram(guest):
+    """Kept evidence is tmpfs, so it is RAM, and RAM is what the next run needs.
+
+    The newest `KEEP_FAILED_RUNS` per directory stay (a failure you cannot read is a failure you cannot
+    fix) and older ones go. `protect_s` is the run's own bound times two: a second run in flight is not
+    debris, and deleting another run's working directory mid-run is a worse bug than the disk pressure
+    this exists to relieve.
+    """
+    old, fresh = guest.jobs_dir / "old0123456789", guest.jobs_dir / "new0123456789"
+    for n in range(guest_agent.KEEP_FAILED_RUNS + 2):
+        d = guest.jobs_dir / f"job{n:012d}"
+        d.mkdir(parents=True)
+        (d / "chapter.md").write_text("x", encoding="utf-8")
+        os.utime(d, (1_600_000_000 + n, 1_600_000_000 + n))
+    stale_events = guest.state_dir / "events.aaa000000001.1600000000"
+    for n in range(guest_agent.KEEP_FAILED_RUNS + 1):
+        d = guest.state_dir / f"events.aaa000000001.{1_600_000_000 + n}"
+        d.mkdir(parents=True)
+        os.utime(d, (1_600_000_000 + n, 1_600_000_000 + n))
+    fresh.mkdir()
+    old.mkdir()
+    os.utime(old, (1_600_000_000, 1_600_000_000))
+
+    assert guest._prune_kept_runs(0.0) >= 2
+    assert fresh.is_dir(), "this run's own directory is not debris"
+    assert not old.is_dir(), "a day-old kept failure is, once the newest three are accounted for"
+    assert not stale_events.is_dir(), "the oldest event stream of four is the one that goes"
+    assert sum(1 for p in guest.jobs_dir.iterdir() if p.is_dir()) == guest_agent.KEEP_FAILED_RUNS, (
+        "the bucket holds at most KEEP_FAILED_RUNS, newest first — fresh directory included"
+    )
+    assert sum(1 for p in guest.state_dir.iterdir() if p.name.startswith("events.")) == (
+        guest_agent.KEEP_FAILED_RUNS
+    ), "every bucket is bounded, not just the one this bug was found in"
+
+    for p in guest.jobs_dir.glob("job*"):
+        os.utime(p, None)  # make what is left look recent
+    before = list(guest.jobs_dir.glob("job*"))
+    guest._prune_kept_runs(86_400.0)
+    assert list(guest.jobs_dir.glob("job*")) == before, (
+        "inside the protection window nothing is swept, however many there are"
+    )

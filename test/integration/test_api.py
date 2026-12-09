@@ -78,6 +78,8 @@ ROUTES = [
     ("get", "/api/chapters/1"),
     ("get", "/api/translations/1"),
     ("get", "/api/chapters/1/raw"),
+    ("get", "/api/chapters/1/runs"),
+    ("get", "/api/agent-runs/abc/artifact?name=job.json"),
     ("get", "/api/novels/1/notes"),
     ("get", "/api/queue"),
     ("post", "/api/chapters/1/retry"),
@@ -528,3 +530,96 @@ def test_role_models_round_trip_through_settings(ui_client, seeded):
     roles = ui_client.get("/api/settings").json()["provider"]["roles"]
     assert roles["translator"]["model"] == "Qwen4-35B"
     assert roles["reviewer"]["model"] == "Qwen3.8-27B"
+
+
+# --- the run inspector -------------------------------------------------------
+
+
+def _one_run(seeded) -> str:
+    """One refused translator run, with the three objects it left in the store."""
+    db, store = seeded["db"], seeded["store"]
+    novel_id, chapter_id = seeded["novel_id"], seeded["chapter_id"]
+    _, job_path = store.put_text("agent_jobs", novel_id, '{"role": "translator", "files": {}}')
+    _, events_path = store.put_text("agent_events", novel_id, '{"type":"tool_call","name":"read"}\n')
+    _, kept_path = store.put_text("model_output", novel_id, "# Chapter 1\n\nXizhi looked up.\n")
+    repo.record_agent_dispatch(
+        db,
+        job_id="run-inspect-1",
+        role="translator",
+        novel_id=novel_id,
+        chapter_id=chapter_id,
+        revision_id=None,
+        library_digest="deadbeef",
+        job_path=job_path,
+    )
+    repo.finish_agent_run(
+        db,
+        "run-inspect-1",
+        state="refused",
+        reason="no JSON object in model output",
+        events_path=events_path,
+        files=[f"draft.md:{kept_path}"],
+        problems=[{"kind": "parse", "detail": "the answer opened an object and never closed it"}],
+        directives=["> note: the last paragraph is cut off"],
+    )
+    return "run-inspect-1"
+
+
+def test_a_chapter_shows_the_runs_behind_it(seeded, ui_client):
+    """`specs.md`: what agent ran, what the input and output were, what the DB ended up holding.
+
+    The rows, not a summary of them: the state, the cost, the reason, the problems the refusal was
+    filed under. This is the screen an operator reaches when a chapter will not converge, and until
+    now it did not exist — `agent_runs` had no reader, so every "the reason is named in the row" was
+    true of a row nobody could open.
+    """
+    _one_run(seeded)
+    out = ui_client.get(f"/api/chapters/{seeded['chapter_id']}/runs", headers=HEADERS).json()
+    assert len(out["runs"]) == 1
+    run = out["runs"][0]
+    assert run["role"] == "translator" and run["state"] == "refused"
+    assert run["reason"] == "no JSON object in model output"
+    assert run["problems"][0]["kind"] == "parse", "the problems a refusal was filed under are the point"
+    assert run["directives"], "the draft's own `> note:` lines travel to the operator"
+    assert {a["name"] for a in run["artifacts"]} == {"job.json", "events.jsonl", "draft.md"}
+
+
+def test_the_job_and_the_answer_of_a_run_can_be_read_back(seeded, ui_client):
+    job_id = _one_run(seeded)
+    job = ui_client.get(f"/api/agent-runs/{job_id}/artifact?name=job.json", headers=HEADERS)
+    assert job.status_code == 200 and '"role": "translator"' in job.text
+    kept = ui_client.get(f"/api/agent-runs/{job_id}/artifact?name=draft.md", headers=HEADERS)
+    assert kept.status_code == 200 and "Xizhi looked up" in kept.text, (
+        "an answer that could not be parsed is kept precisely so it can be read here"
+    )
+    events = ui_client.get(f"/api/agent-runs/{job_id}/artifact?name=events.jsonl", headers=HEADERS)
+    assert events.status_code == 200 and "tool_call" in events.text
+
+
+def test_an_artifact_is_named_and_never_pathed(seeded, ui_client):
+    """The client names an artifact; the path comes out of the run's own row and must be in the store.
+
+    The service user can read its own database, its store and its environment, and this route sits
+    behind the edge credential — so a version of it that opened a caller's path would be a file reader
+    for anyone who got past Authelia.
+    """
+    job_id = _one_run(seeded)
+    for attempt in ("../../etc/passwd", "/etc/passwd", "draft.md:/etc/passwd", "nope.json"):
+        r = ui_client.get(f"/api/agent-runs/{job_id}/artifact?name={attempt}", headers=HEADERS)
+        assert r.status_code == 404, f"{attempt} answered {r.status_code}"
+        assert "it has" in r.text, "the refusal names what the run does have, or it is a dead end"
+    assert ui_client.get("/api/agent-runs/no-such-run/artifact?name=job.json", headers=HEADERS).status_code == 404
+
+
+def test_an_object_that_is_gone_says_so(seeded, ui_client):
+    """A purged novel's run rows are deleted with it, but a store move is not: 410, not a stack trace."""
+    job_id = _one_run(seeded)
+    run = repo.get_agent_run(seeded["db"], job_id)
+    from pathlib import Path
+
+    Path(run["events_path"]).unlink()
+    names = {a["name"]: a for a in ui_client.get(
+        f"/api/chapters/{seeded['chapter_id']}/runs", headers=HEADERS).json()["runs"][0]["artifacts"]}
+    assert names["events.jsonl"]["present"] is False and names["job.json"]["present"] is True
+    r = ui_client.get(f"/api/agent-runs/{job_id}/artifact?name=events.jsonl", headers=HEADERS)
+    assert r.status_code == 410 and "not in the store" in r.text

@@ -102,15 +102,24 @@ def materialize(
     store: Store,
     adapter_dir: str | Path | None = None,
     registry: Registry = REGISTRY,
+    *,
+    write: bool = True,
 ) -> dict[str, Any]:
     """Write every active adapter into the registry directory and load the directory.
 
     A file the registry refuses is left on disk and reported: one adapter that a new pi release
     disagrees with must not take down the sites that work.
+
+    `write=False` is the read-only half of the same code, for the one caller that must not write: the
+    doctor runs as root on the server (`ufw status` needs it) and this directory belongs to the service
+    user, so a doctor that wrote it would leave adapter files root-owned 0644 that the app's own
+    `write_text` cannot overwrite — a check that breaks the thing it checks. It loads into the registry
+    it is handed (the doctor passes a throwaway one) and touches no file.
     """
     out = {"loaded": [], "refused": {}, "written": 0}
     target = directory(adapter_dir)
-    target.mkdir(parents=True, exist_ok=True)
+    if write:
+        target.mkdir(parents=True, exist_ok=True)
     want: dict[str, str] = {}
     known: set[str] = set()
     for row in repo.adapter_rows(db):
@@ -119,9 +128,9 @@ def materialize(
         if str(row["state"]) != "active" or site_id in want or not path:
             continue
         want[site_id] = path
-        source = store.read_text(path)
-        (target / f"{site_id}.py").write_text(source, encoding="utf-8")
-        out["written"] += 1
+        if write:
+            (target / f"{site_id}.py").write_text(store.read_text(path), encoding="utf-8")
+            out["written"] += 1
     # Retire what the table no longer calls active, and nothing else. Clearing the whole registry
     # would be one process deciding that another process's loaded adapters are stale, which is how a
     # doctor request would quietly unload the work of the run that is in flight.

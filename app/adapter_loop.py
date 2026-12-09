@@ -707,7 +707,13 @@ def probe_and_queue(db: DB, vm: VMClient | None, *, novel_id: int, url: str, sit
     repo.set_novel_adapter(db, novel_id, site_id)
     if vm is None:
         jobs_enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": site_id})
-        repo.set_novel_state(db, novel_id, "queued", error=None, progress="adapter installed, no VM to probe")
+        repo.set_novel_state(
+            db,
+            novel_id,
+            "queued",
+            clear_error=True,
+            progress="adapter installed, no VM to probe",
+        )
         db.event("adapter", f"{site_id} active; novel queued without a probe", novel_id=novel_id)
         return {"ok": True, "probed": False, "site_id": site_id}
     try:

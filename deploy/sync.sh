@@ -17,6 +17,9 @@ PY="${PYTHON:-$REPO/.venv/bin/python}"
 for name in ARMARIUM_VM_IP ARMARIUM_SUBMIT_TOKEN ARMARIUM_DB ARMARIUM_STORE; do
   [ -n "${!name:-}" ] || { echo "$name is unset: this box does not know where its guest or its state are" >&2; exit 2; }
 done
+# Read as root, and SQLite creates what it opens — see the same guard in deploy/update.sh.
+[ -f "$ARMARIUM_DB" ] || { echo "$ARMARIUM_DB does not exist: the service has never run here, and the" \
+  "database is its file to create (systemctl start armarium), not this script's as root" >&2; exit 2; }
 DRY=0
 [ "${1:-}" = "--dry-run" ] && DRY=1
 

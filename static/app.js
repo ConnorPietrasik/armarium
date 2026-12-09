@@ -96,9 +96,22 @@ async function library() {
       out.textContent = "probing through the scraper VM…";
       try {
         const r = await api("/api/novels", { body: { url } });
-        out.textContent = r.probe_error
-          ? `added (#${r.novel_id}) but the probe failed: ${r.probe_error}`
-          : `added #${r.novel_id}: ${r.probe ? r.probe.chapters + " chapters, bulk queued" : "recorded"}`;
+        // The three things that can be true about a first novel are not the same sentence, and on a
+        // fresh install two of them are the whole story: nothing can read the site yet (an agent is
+        // drafting an adapter), and the host is not on the allowlist, so the guest's proxy will refuse
+        // the work that is now queued. "recorded" said neither, and the operator found out later, in
+        // the novel's own log.
+        const bits = [`added #${r.novel_id}`];
+        if (r.probe_error) bits.push(`the probe failed: ${r.probe_error}`);
+        else if (r.probe) bits.push(`${r.probe.chapters} chapter(s), bulk fetch queued`);
+        else if (r.adapter && r.adapter.state === "drafting")
+          bits.push(`nothing can read ${r.adapter.host} yet — an adapter is being drafted as `
+            + `${r.adapter.site_id}, and this novel waits for a second model to accept it`);
+        else bits.push("recorded, not probed");
+        const denied = r.allowlist && r.allowlist.allowed === false;
+        if (denied) bits.push(r.allowlist.hint);
+        out.textContent = bits.join(" — ");
+        out.className = denied ? "small state-fail" : "muted small";
         $("#add-url").value = "";
         setTimeout(() => route(), 900);
       } catch (e) { out.textContent = e.message; }
@@ -132,7 +145,14 @@ async function library() {
           h("div", { style: "display:flex;gap:6px;align-items:center;margin-bottom:6px" },
             chip(n.state),
             n.archived ? h("span", { class: "chip" }, "archived") : null,
-            n.error ? h("span", { class: "err small", title: n.error }, "error") : null),
+            // A flag is the site's fault and usually benign (a bonus chapter number, a title that grew a
+            // 完结 suffix); a failure is ours. Same column, two colours, because a badge that is always
+            // red is a badge nobody reads.
+            n.alert === "flag"
+              ? h("span", { class: "chip flag small", title: n.error }, "flag")
+              : n.alert
+                ? h("span", { class: "err small", title: n.error }, "error")
+                : null),
           progress(n),
           h("div", { class: "muted small", style: "margin-top:4px" },
             `${(n.tokens_in || 0) + (n.tokens_out || 0)} tokens counted`,
@@ -218,7 +238,7 @@ async function novel(id, tab = "chapters") {
       }, "Delete from disk") : null),
     h("div", { class: "muted" }, n.author, " · ", n.status, " · ", h("a", { href: n.url }, "source")),
     n.archived ? h("p", { class: "chip" }, "archived — off the shelf: not polled, no work runs for it, still readable") : null,
-    n.error ? h("p", { class: "err" }, n.error) : null,
+    n.error ? h("p", { class: n.alert === "flag" ? "warn" : "err" }, n.error) : null,
     h("div", { style: "margin:10px 0;max-width:520px" }, progress(n)),
     n.synopsis ? h("p", { class: "muted", style: "max-width:70ch" }, n.synopsis) : null,
     h("div", { class: "kv", style: "margin:12px 0" },
@@ -561,6 +581,11 @@ async function reader(chapterId) {
               },
             }, "make current")))))),
 
+    h("div", { class: "panel runs-panel" },
+      h("h2", { style: "margin-top:0" }, "agent runs"),
+      h("button", { class: "mini", onclick: (ev) => showRuns(ev, chapterId) }, "show the runs"),
+      h("div", { class: "runs" })),
+
     h("div", { class: "panel" },
       h("button", {
         class: "mini",
@@ -598,6 +623,59 @@ async function showRaw(ev, chapterId) {
     h("pre", { class: "raw" }, typeof text === "string" ? text : JSON.stringify(text)));
 }
 
+async function showRuns(ev, chapterId) {
+  // What `specs.md` asks for and nothing else on this page answers: the run itself — its state, what
+  // it cost, why it was refused, and the stored objects that hold the job it was handed and the answer
+  // it gave. Fetched on click because a chapter page is read a hundred times and its run history is
+  // opened when something has gone wrong.
+  const panel = ev.target.closest(".panel");
+  const box = panel.querySelector(".runs");
+  ev.target.disabled = true;
+  let runs = [];
+  try {
+    runs = (await api(`/api/chapters/${chapterId}/runs`)).runs || [];
+  } catch (e) {
+    box.replaceChildren(h("div", { class: "err small" }, e.message));
+    return;
+  }
+  if (!runs.length) {
+    box.replaceChildren(h("div", { class: "muted small" },
+      "no agent run recorded for this chapter — nothing has ever been dispatched for it"));
+    return;
+  }
+  box.replaceChildren(...runs.map((r) => h("details", { class: "run" },
+    h("summary", {}, `${r.role} · ${r.state} · ${when(r.dispatched_at)}`),
+    h("div", { class: "kv small" },
+      h("div", {}, "tokens"), h("div", {}, `${r.tokens_in} in / ${r.tokens_out} out`
+        + (r.reasoning_tokens ? ` (${r.reasoning_tokens} thinking)` : "")),
+      h("div", {}, "run"), h("div", {}, String(r.job_id).slice(0, 12)),
+      h("div", {}, "finished"), h("div", {}, when(r.finished_at))),
+    r.reason ? h("div", { class: "err small" }, r.reason) : null,
+    (r.problems || []).length
+      ? h("ul", { class: "small" }, (r.problems || []).map((p) =>
+          h("li", {}, typeof p === "string" ? p : `${p.kind}: ${p.detail}`)))
+      : null,
+    (r.files || []).length
+      ? h("div", { class: "muted small" }, "returned: " + (r.files || []).map((f) => String(f)).join(", "))
+      : null,
+    h("div", { class: "small" }, (r.artifacts || []).length
+      ? r.artifacts.map((a) => a.present
+        ? h("button", { class: "mini", onclick: (e) => showArtifact(e, r.job_id, a) }, a.name)
+        : h("span", { class: "muted small", title: a.path }, ` ${a.name} (not in the store) `))
+      : h("span", { class: "muted small" }, "nothing kept in the store for this run")),
+    h("div", { class: "artifact" }))));
+}
+
+async function showArtifact(ev, jobId, a) {
+  // The name travels, never the path: the route resolves it against this run's own row and refuses a
+  // name the row does not have, so there is no way to ask this endpoint for a file by path.
+  const host = ev.target.closest("details").querySelector(".artifact");
+  if (host.textContent) { host.replaceChildren(); return; }
+  const text = await api(
+    `/api/agent-runs/${encodeURIComponent(jobId)}/artifact?name=${encodeURIComponent(a.name)}`);
+  host.replaceChildren(h("pre", { class: "raw" }, typeof text === "string" ? text : JSON.stringify(text)));
+}
+
 /* --- operations ------------------------------------------------------------ */
 
 async function ops() {
@@ -617,15 +695,18 @@ async function ops() {
     base_url: h("input", { value: prov.base_url || "", size: 30 }),
     model: h("input", { value: prov.model || "", size: 18 }),
     api_key_env: h("input", { value: prov.api_key_env || "ARMARIUM_LLM_API_KEY", size: 22 }),
-    fix_rounds: h("input", { value: settings.fix_rounds ?? 2, size: 4, type: "number" }),
+    fix_rounds: h("input", { value: settings.fix_rounds ?? 4, size: 4, type: "number" }),
     politeness_tier: h("select", {}, ["safe", "grey", "black"].map((t) => {
       const o = h("option", { value: t }, t);
       if ((settings.politeness_tier || "safe") === t) o.selected = true;
       return o;
     })),
-    // One ask per site per this many seconds. 3600 is the shipped bound; 0 is "do not pace", which a
-    // suite against a mock site has to be able to say out loud rather than inherit by accident.
-    site_gap: h("input", { value: settings.site_request_gap_s ?? 3600, size: 6, type: "number" }),
+    // One ask per site per this many seconds. 240 s (plus ±25 % jitter drawn once, at contact time) is
+    // the shipped bound; 0 is "do not pace", which a suite against a mock site has to be able to say out
+    // loud rather than inherit by accident. These fallbacks are the numbers in `app/db.py`'s
+    // DEFAULT_SETTINGS and nowhere else — the settings row always carries them, so the fallback is only
+    // ever shown when the operator has deleted the row, and a stale copy here is a number that lies.
+    site_gap: h("input", { value: settings.site_request_gap_s ?? 240, size: 6, type: "number" }),
     // Pages one visit may fetch. It bounds requests, never chapters stored: a whole-novel file that
     // already downloaded is kept whole whatever this says.
     scrape_batch: h("input", { value: settings.scrape_batch ?? 25, size: 6, type: "number" }),

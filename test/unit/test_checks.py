@@ -60,6 +60,62 @@ def test_a_different_novel_is_detected():
     assert [a.kind for a in found] == ["title_changed"]
 
 
+def test_a_title_that_grew_is_the_same_book():
+    """Appending 完结 / (Completed) / a volume marker to the same title is not a swapped novel.
+
+    The strict `!=` this replaced fired on every book that finished, which is the commonest innocent
+    change a site makes to its own title - and a flag that fires on the commonest innocent thing is a
+    flag the operator learns to skip.
+    """
+    assert anomaly.check_identity({"title": "例书"}, {"title": "例书（完结）"}) == []
+    assert anomaly.check_identity({"title": "例书 第一卷"}, {"title": "例书"}) == []
+    assert [a.kind for a in anomaly.check_identity({"title": "例书"}, {"title": "别的书"})] == [
+        "title_changed"
+    ]
+
+
+def test_an_author_change_is_strict():
+    """Titles acquire suffixes; authors do not."""
+    found = anomaly.check_identity({"author": "甲"}, {"author": "乙"})
+    assert [a.kind for a in found] == ["author_changed"]
+    assert anomaly.check_identity({"title": None, "author": None}, {"title": "例书"}) == [], (
+        "the first probe of a novel nobody has a title for is not a change"
+    )
+
+
+def test_classify_says_what_the_column_holds():
+    assert anomaly.classify(None) is None and anomaly.classify("") is None
+    assert anomaly.classify("flagged: title_changed: …") == "flag"
+    assert anomaly.classify("anomaly: short_chapter: …") == "park"
+    assert anomaly.classify("adapter pipeline: the drafter returned nothing") == "failure"
+    assert anomaly.classify("novel site refused: blocked") == "failure", (
+        "anything this module did not write is somebody else's reason to clear"
+    )
+
+
+def test_clear_forgets_only_what_anomaly_wrote(db):
+    from app import repo
+
+    nid = repo.create_novel(db, "http://127.0.0.1/x", title="例书")
+
+    anomaly.flag_novel(db, nid, [anomaly.Anomaly("missing_numbers", "numbers absent: [7]", anomaly.FLAG)])
+    assert anomaly.classify(repo.get_novel(db, nid)["error"]) == "flag"
+    assert anomaly.clear(db, nid) is True
+    assert repo.get_novel(db, nid)["error"] is None
+    assert anomaly.clear(db, nid) is False, "nothing to forget, and it says so"
+
+    repo.set_novel_state(db, nid, "blocked", error="the site blocked us")
+    assert anomaly.clear(db, nid) is False, "a blocked site is a human's to unblock"
+    assert "blocked us" in repo.get_novel(db, nid)["error"]
+
+    anomaly.flag_novel(db, nid, [anomaly.Anomaly("missing_numbers", "numbers absent: [7]", anomaly.FLAG)])
+    assert "blocked us" in repo.get_novel(db, nid)["error"], (
+        "a site quirk must not paper over the reason a novel is waiting for a person"
+    )
+    logged = "\n".join(str(r["message"]) for r in db.recent_events(20, nid))
+    assert "missing_numbers" in logged, "and it is still in the log the UI reads"
+
+
 def test_diverging_name_set_flags_a_wrong_chapter():
     names = [f"名字{i}" for i in range(10)]
     assert anomaly.check_name_coverage("完全无关的内容", names)[0].kind == "name_set_diverged"

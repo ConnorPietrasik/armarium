@@ -263,6 +263,10 @@ if command -v virsh >/dev/null; then
     echo "  dnsmasq is missing: libvirt's default network cannot start without it, and the guest has no" >&2
     echo "  resolver at all (systemd-resolved listens on loopback only, which a VM cannot reach)." >&2
   fi
+  # Started before anything is asked of it. `virsh net-start` against a daemon that is not running
+  # fails, and this script runs under `set -e`, so the fresh box — the only one this block exists for —
+  # died on its own repair instead of performing it.
+  run systemctl enable --now libvirtd
   if ! virsh net-info default 2>/dev/null | grep -qi 'Active:.*yes'; then
     run virsh net-define /etc/libvirt/qemu/networks/default.xml || true
     run virsh net-start default
@@ -270,22 +274,63 @@ if command -v virsh >/dev/null; then
   else
     echo "  libvirt default network active"
   fi
-  run systemctl enable --now libvirtd
   HOST_IP="$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 | cut -d/ -f1 || true)"
   GUEST_NET="$(virsh net-dumpxml default 2>/dev/null | sed -n 's:.*<ip address="\([^"]*\)".*:\1:p' | head -1 || true)"
 else HOST_IP=""; GUEST_NET=""; fi
 if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
   need_root "firewall rules"
+  # `ufw status` prints the interface in the To column, *before* the action
+  # (`53/udp on 192.168.122.1 on virbr0  ALLOW IN  192.168.122.0/24`), so the single grep this script
+  # used to write (`<port>.*ALLOW IN.*<iface>`) never matched a rule that was actually there and every
+  # re-run offered to add it again. Three conditions on one line, in any column order — the judgement
+  # `app/doctor_host._rule_present` already owns, including "a bare port is both protocols".
+  ufw_has_in_rule() { # ufw_has_in_rule <port> <proto> [destination]
+    local lines
+    lines="$(ufw status | grep -F "ALLOW IN" | grep -F "on ${HOST_IF}" \
+      | grep -E "(^|[^0-9])${1}(/${2}|/any)?([^0-9]|$)")"
+    [ -n "$lines" ] || return 1
+    # A rule for a *different* destination is not this rule. Bind the app somewhere else and the old
+    # line stays in `ufw status numbered`, looking correct, matching nothing the guest now sends.
+    if [ -n "${3:-}" ]; then
+      grep -qF -- "$3" <<<"$lines" || return 1
+    fi
+    return 0
+  }
   for proto in tcp udp; do
-    if ! ufw status | grep -q "53/${proto}.*ALLOW IN.*${HOST_IF}"; then
+    if ! ufw_has_in_rule 53 "$proto"; then
       run ufw allow in on "$HOST_IF" to "$HOST_IP" port 53 proto "$proto" from "$GUEST_NET" \
         comment 'armarium: guest DNS through the host resolver'
     else echo "  DNS/${proto} rule present"; fi
   done
-  if ! ufw status | grep -q "${ARMARIUM_SUBMIT_PORT}.*ALLOW IN.*${HOST_IF}"; then
-    run ufw allow in on "$HOST_IF" to "$HOST_IP" port "$ARMARIUM_SUBMIT_PORT" proto tcp from "$GUEST_NET" \
-      comment 'armarium: scraper VM submits results home'
-  else echo "  submit-port rule present"; fi
+  # The submit rule's destination is *not* the bridge gateway by default: it is the address the app
+  # tells the guest to come back to, which `Config.submit_url()` derives as `ARMARIUM_SUBMIT_HOST` or,
+  # when that is empty, `ARMARIUM_BIND`. On a laptop those are the same address; on the server the app
+  # may bind the docker host-gateway address so Traefik can reach it, and a rule hardcoded to
+  # 192.168.122.1 then looks exactly right in `ufw status numbered` while matching nothing the guest
+  # sends — every scrape dying on "submit failed" with the listener healthy.
+  SUBMIT_HOST="${ARMARIUM_SUBMIT_HOST:-}"
+  [ -n "$SUBMIT_HOST" ] || SUBMIT_HOST="${ARMARIUM_BIND:-$HOST_IP}"
+  case "$SUBMIT_HOST" in ""|0.0.0.0|"::"|"*") SUBMIT_HOST="" ;; esac
+  submit_rule=(ufw allow in on "$HOST_IF")
+  if [ -n "$SUBMIT_HOST" ]; then
+    submit_rule+=(to "$SUBMIT_HOST")
+  else
+    echo "  ARMARIUM_BIND is a wildcard: the submit rule is written for any destination on $HOST_IF"
+  fi
+  submit_rule+=(port "$ARMARIUM_SUBMIT_PORT" proto tcp from "$GUEST_NET")
+  if ! ufw_has_in_rule "$ARMARIUM_SUBMIT_PORT" tcp "$SUBMIT_HOST"; then
+    run "${submit_rule[@]}" comment 'armarium: scraper VM submits results home'
+    if [ -n "$SUBMIT_HOST" ]; then
+      echo "  (a submit rule naming some other destination is stale, not a second way in:"
+      echo "   sudo ufw status numbered, then sudo ufw delete <n>)"
+    fi
+  else echo "  submit-port rule present for ${SUBMIT_HOST:-any destination on $HOST_IF}"; fi
+  # The third rule the guest needs goes the other way — out — and is deliberately not added here: it is
+  # a FORWARD rule, and where `DEFAULT_FORWARD_POLICY` is DROP that policy sits at the same nft priority
+  # as the rule and can win it by load order, so the fix may be `ufw default allow routed` rather than a
+  # new rule. That is a decision about this host, RUNBOOK step 3 writes it down, and `app.doctor` answers
+  # whether it is true as `vm_egress_rule`.
+  echo "  NOT added, by hand (RUNBOOK step 3): sudo ufw route allow from ${ARMARIUM_VM_IP}/32 comment 'armarium VM egress'"
 else
   echo "  no virbr0 to read (libvirt net 'default' not defined?) — apply RUNBOOK step 3 by hand" >&2
 fi
@@ -383,5 +428,9 @@ echo "== done. Not done on purpose:"
 echo "   * the service is enabled but not started: deploy/doctor.sh first, then systemctl start armarium"
 echo "   * no edge route: deploy/portcullis/ (fragments.md) has to be merged into the panel first, and"
 echo "     ARMARIUM_EDGE_KEY has to be the same value on both sides. Until then the app is loopback-only."
+echo "     the value to carry over, read it rather than copying it out of a scrollback:"
+echo "       sudo grep '^ARMARIUM_EDGE_KEY=' $ENV_OUT"
+echo "     (not printed here on purpose: this script's output ends up in terminals and pasted transcripts,"
+echo "      and an edge credential in either is a way past Authelia)"
 echo "   no first novel: add one through the UI; that is the run that drafts the site's adapter."
 echo "   then: deploy/doctor.sh (green is the gate for deploy/update.sh)"

@@ -1,14 +1,38 @@
-# armarium-edge — append the `armarium-edge:` key under `http.middlewares` in the panel's own middlewares
-# file (`/opt/panel/traefik/dynamic/`, edited in the panel repo). Do not drop this file in beside it if a
-# middlewares file already exists: Traefik merges dynamic files by name, and a second definition of the
-# same middleware name is one of the failures that logs nothing.
+# armarium-edge — one key under `http.middlewares` in the panel's own middlewares file
+# (`compose/traefik/dynamic/middlewares.yml` in the panel repo, deployed to
+# `/opt/panel/traefik/dynamic/`). Do not drop this file in beside it: Traefik merges dynamic files by
+# name, and a second file defining a middleware name that already exists is one of the failures that
+# logs nothing.
 #
-# The header value is a placeholder substituted by the panel's setup from its .env. Two ways this goes
-# wrong silently, so both are guarded on the panel side (see ../fragments.md): the sed does not run
-# (Traefik then sends the literal placeholder and every request 401s with a reason that names neither
-# the key nor the middleware), or it runs with an empty key (Traefik sends an empty header, which the
-# app also refuses, and the operator reads "auth is broken" instead of "no key was generated").
-armarium-edge:
-  headers:
-    customRequestHeaders:
-      X-Armarium-Edge-Key: "__ARMARIUM_EDGE_KEY__"
+# Pasted at the wrong indentation this is a second `http:` root key in the same file, which is also a
+# failure that logs nothing. So it is shown below exactly as `servitor-edge` sits in that file — four
+# spaces, a sibling of `auth-chain` and `panel-secret` — rather than at column zero:
+#
+#   http:
+#     middlewares:
+#       auth-chain:
+#         chain:
+#           middlewares: [sec-headers, authelia]
+#       panel-secret:
+#         headers:
+#           customRequestHeaders:
+#             X-Panel-Token: __PANEL_TOKEN__
+#       servitor-edge:
+#         headers:
+#           customRequestHeaders:
+#             X-Servitor-Edge-Key: __SERVITOR_EDGE_KEY__
+#       armarium-edge:                                     # <-- add from here
+#         headers:
+#           customRequestHeaders:
+#             X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__
+#
+# The value is a placeholder substituted by `stack_sync_configs` (panel `setup/common.sh`) from the
+# panel's `.env`, where it was *copied in* — Armarium generates its own edge key (`deploy/setup.sh`)
+# and prints it, because both sides must hold the same string. See ../fragments.md §1 and §3.
+#
+# Two ways this goes wrong silently, and both are guarded on the panel side: the sed does not run
+# (Traefik then sends the literal placeholder, and every request 401s with a reason that names neither
+# the key nor the middleware), or it runs with an empty value (Traefik sends an empty header, which the
+# app also refuses, and the operator reads "auth is broken" instead of "no key was ever filled in").
+# Those two are one `grep` apart and indistinguishable from a browser, which is why
+# `check_armarium_edge_key()` exists rather than a comment.

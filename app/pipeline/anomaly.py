@@ -29,6 +29,15 @@ WATERMARK_SPIKE_RATIO = 3.0
 PARK = "park"  # park this chapter (state -> rejected), flag the novel
 FLAG = "flag"  # novel-level signal only
 
+#: The two sentences this module writes into `novels.error`, and the only two it is allowed to
+#: forget. They are data, not cosmetics: `novels.error` is one column shared by three systems - the
+#: adapter pipeline, the blocked-site path and this module - and a clean scrape visit can only tell
+#: "the site flagged something two hundred chapters ago" apart from "the adapter pipeline failed this
+#: novel an hour ago" by who wrote it. Clearing the wrong one hides a failure nobody else recorded.
+#: `classify` is the one reader of these prefixes; do not compare against them by hand elsewhere.
+PARK_PREFIX = "anomaly: "
+FLAG_PREFIX = "flagged: "
+
 
 @dataclass(frozen=True)
 class Anomaly:
@@ -92,11 +101,31 @@ def check_order(pairs: Sequence[tuple[int | None, str]]) -> list[Anomaly]:
 
 
 def check_identity(expected: dict, got: dict) -> list[Anomaly]:
-    out = []
-    for field in ("title", "author"):
-        e, g = (expected.get(field) or "").strip(), (got.get(field) or "").strip()
-        if e and g and e != g:
-            out.append(Anomaly(f"{field}_changed", f"{field} changed: {e!r} -> {g!r}", FLAG))
+    """The site's own claim about *which book this is*, against what the row already says.
+
+    `specs.md` names three ways a site lies - a skipped chapter, chapters out of order, "suddenly
+    giving a totally different novel" - and this is the check for the third. It is the only one of the
+    three that can fire on the first visit: `check_name_coverage` needs six known names before it may
+    judge anything, so a swap during the opening bulk crawl - exactly when a swap costs the most - is
+    invisible to it.
+
+    A title is allowed to **grow**. Sites append 完结 / (Completed) / a volume marker to the same book,
+    and a check that lights up every time a book finishes is a flag nobody reads twice, which is worse
+    than no flag. A title that becomes something the old one is not contained in is a different book,
+    an SEO rewrite, or a probe that parsed an interstitial page instead of the novel page - all three
+    are worth a person looking at, and none of them is worth parking a chapter over, so both verdicts
+    here are FLAG.
+
+    Author is a strict comparison: it acquires no suffixes, and 甲 -> 乙 means the page is not the
+    page it was.
+    """
+    out: list[Anomaly] = []
+    e_t, g_t = (expected.get("title") or "").strip(), (got.get("title") or "").strip()
+    if e_t and g_t and e_t != g_t and e_t not in g_t and g_t not in e_t:
+        out.append(Anomaly("title_changed", f"title changed: {e_t!r} -> {g_t!r}", FLAG))
+    e_a, g_a = (expected.get("author") or "").strip(), (got.get("author") or "").strip()
+    if e_a and g_a and e_a != g_a:
+        out.append(Anomaly("author_changed", f"author changed: {e_a!r} -> {g_a!r}", FLAG))
     return out
 
 
@@ -148,23 +177,42 @@ def check_chapter(
     ]
 
 
-CONTINUITY_PROMPT = (
-    "These are consecutive chapter openings from one scraped novel. Answer with one word,"
-    " CONTINUOUS or BROKEN, then one short clause why. Broke means: a different story,"
-    " a repeated chapter, or a chapter that clearly does not follow.\n\n"
-)
+def classify(error: str | None) -> str | None:
+    """What a stored `novels.error` is: `park`, `flag`, `failure`, or None for nothing at all.
+
+    One owner because two readers need the same answer and must not disagree: the library card shows a
+    quiet "flag" chip for a site quirk and a red "error" chip for a failure (a book whose index has
+    bonus chapter numbers is not an *error*, and once every novel on the shelf is red the colour means
+    nothing), and `clear` refuses to forget anything it did not write.
+    """
+    text = (error or "").strip()
+    if not text:
+        return None
+    if text.startswith(PARK_PREFIX):
+        return "park"
+    if text.startswith(FLAG_PREFIX):
+        return "flag"
+    return "failure"
 
 
-def continuity_probe(llm, openings: Sequence[str]) -> dict:
-    """Last-resort check for a suspicious chapter, on the cheap model seat. Advisory:
-    its answer is recorded as an event, it never silently rewrites state."""
-    body = CONTINUITY_PROMPT + "\n\n".join(f"--- {i + 1}\n{o[:400]}" for i, o in enumerate(openings))
-    try:
-        c = llm.chat([{"role": "user", "content": body}], max_tokens=48)
-    except Exception as e:  # a dead model seat must not block anomaly parking
-        return {"ok": False, "reason": str(e)}
-    verdict = "BROKEN" if "BROKEN" in c.text.upper() else "CONTINUOUS"
-    return {"ok": True, "verdict": verdict, "text": c.text.strip()[:300]}
+def clear(db: DB, novel_id: int) -> bool:
+    """Forget an anomaly note a later visit has moved past; report whether anything was forgotten.
+
+    Without this the column is a one-way flag and the badge on the library card is permanent: a scrape
+    that flagged a site's own index once (`missing_numbers`, which a site with bonus chapters trips
+    every time) would be reported as broken forever, through two hundred clean chapters and a finished
+    book. That is the failure this repo has already been taught twice about a signal nobody can
+    believe, and here the signal is on the screen `specs.md` asks for - the list of novels and their
+    translation status.
+
+    Only a note this module wrote is ever cleared, so an adapter-pipeline failure or a blocked site
+    keeps its reason until the thing that owns it says otherwise.
+    """
+    row = db.conn.execute("select error from novels where id = ?", (novel_id,)).fetchone()
+    if row is None or classify(row["error"]) not in ("park", "flag"):
+        return False
+    db.write("update novels set error = null where id = ?", (novel_id,))
+    return True
 
 
 def park(
@@ -179,13 +227,24 @@ def park(
     db.event("anomaly", detail, novel_id=novel_id, chapter_id=chapter_id)
     row = db.conn.execute("select state from novels where id = ?", (novel_id,)).fetchone()
     if row and row["state"] not in ("blocked",):
-        db.conn.execute("update novels set error = ? where id = ?", (f"anomaly: {detail[:400]}", novel_id))
+        db.conn.execute(
+            "update novels set error = ? where id = ?", (f"{PARK_PREFIX}{detail[:400]}", novel_id)
+        )
 
 
 def flag_novel(db: DB, novel_id: int, anomalies: Sequence[Anomaly]) -> None:
     """Novel-level signal: nothing is parked, but the library row says why. The reader
-    still gets chapters; the list shows the warning."""
+    still gets chapters; the list shows the warning.
+
+    The events are always written; the note on the row is not. `park` already refuses to write over a
+    blocked novel's reason and this follows it: "the site blocked us, waiting for a person" is a fact
+    somebody has to act on, while "its index has a gap at 7" is a site quirk, and letting the quirk
+    paper over the thing that needs a human is how a blocked novel starts looking merely flagged.
+    """
     detail = "; ".join(f"{a.kind}: {a.detail}" for a in anomalies) or "unspecified signal"
     for a in anomalies:
         db.event("anomaly", f"{a.kind}: {a.detail}", novel_id=novel_id)
-    db.conn.execute("update novels set error = ? where id = ?", (f"flagged: {detail[:400]}", novel_id))
+    row = db.conn.execute("select state from novels where id = ?", (novel_id,)).fetchone()
+    if row is None or row["state"] == "blocked":
+        return
+    db.conn.execute("update novels set error = ? where id = ?", (f"{FLAG_PREFIX}{detail[:400]}", novel_id))

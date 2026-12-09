@@ -54,6 +54,12 @@ class Config:
     bind: str = "127.0.0.1"
     port: int = 8790
     submit_port: int = 8791
+    #: The address the guest is told to post answers back to. Empty means "the address this process
+    #: binds", which is right on a laptop (one address, one guest) and wrong on the server, where the
+    #: app binds the address Traefik's container can reach while the guest arrives over the libvirt
+    #: bridge. It can never be a wildcard: `http://0.0.0.0:8791` from inside the guest is the guest's
+    #: own door, so `main.build` refuses to derive such a URL rather than sending every submit there.
+    submit_host: str = ""
     db_path: str = ""
     store_root: str = ""
     edge_key: str = ""
@@ -87,6 +93,7 @@ class Config:
             bind=(e.get("ARMARIUM_BIND") or "127.0.0.1").strip(),
             port=num("ARMARIUM_PORT", DEFAULT_UI_PORT),
             submit_port=num("ARMARIUM_SUBMIT_PORT", DEFAULT_SUBMIT_PORT),
+            submit_host=(e.get("ARMARIUM_SUBMIT_HOST") or "").strip(),
             db_path=(e.get("ARMARIUM_DB") or "").strip(),
             store_root=(e.get("ARMARIUM_STORE") or "").strip(),
             edge_key=(e.get("ARMARIUM_EDGE_KEY") or "").strip(),
@@ -110,6 +117,37 @@ class Config:
         if not self.store_root:
             out.append("ARMARIUM_STORE")
         return out
+
+    #: what counts as "every address on this machine", which cannot go into a URL
+    WILDCARD_BINDS = ("0.0.0.0", "::", "*")
+
+    def submit_url(self) -> tuple[str, str]:
+        """The URL the guest is told to post finished work to, and the reason it cannot be built.
+
+        Derived from the address this process binds, because that is the only address guaranteed to have
+        a listener on it — which is also why it cannot be a wildcard. `http://0.0.0.0:8791` typed inside
+        the guest is the guest's own door: with `ARMARIUM_BIND=0.0.0.0` (the obvious thing to write on a
+        box that has to be reachable from two bridges at once) every scrape and every chapter would come
+        back as "submit failed: connection refused", on a host where the listener is up and healthy and
+        nothing else in the report is red.
+
+        The second value is the problem in one sentence, empty when there is none. On the server the two
+        audiences really are different — Traefik reaches the docker host-gateway address, the guest
+        arrives over `virbr0` — so `ARMARIUM_SUBMIT_HOST` names the one the guest must use, and the
+        firewall rule in RUNBOOK step 3 has to be written for that destination.
+        """
+        host = (self.submit_host or self.bind or "").strip()
+        if not host:
+            return "", "no address to submit to: set ARMARIUM_BIND or ARMARIUM_SUBMIT_HOST"
+        if host in self.WILDCARD_BINDS:
+            return "", (
+                f"the submit address would be {host}, which inside the guest is the guest itself: name "
+                "the address the guest can reach in ARMARIUM_SUBMIT_HOST (the libvirt bridge gateway, "
+                "or whatever address the RUNBOOK step 3 rule allows from 192.168.122.0/24)"
+            )
+        if host.count(":") > 1 and not host.startswith("["):
+            host = f"[{host}]"  # an IPv6 literal needs brackets before a port
+        return f"http://{host}:{self.submit_port}", ""
 
 
 @dataclass

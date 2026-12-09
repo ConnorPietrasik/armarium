@@ -78,6 +78,11 @@ def main() -> int:
         "cwd": str(work),
         "home": os.environ.get("HOME") or "",
         "key_in_env": os.environ.get("ARMARIUM_LLM_API_KEY") or "",
+        # Every name the run was spawned with, values never recorded. The runner's spawn env is an
+        # allowlist, and the one thing worth asserting about an allowlist is what is *not* in it: this
+        # box's environment holds the machine token, and a `pi` run is model-controlled code with a
+        # `read` tool, which is all anything needs to open /proc/self/environ.
+        "env": sorted(os.environ),
         # What the agent can see with `ls` and `find`. An event stream in this list is the bug the
         # smoke test paid to find: an agent that reads its own log reports on itself.
         "tree": sorted(p.relative_to(work).as_posix() for p in work.rglob("*")),

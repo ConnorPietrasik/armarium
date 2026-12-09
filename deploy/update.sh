@@ -21,6 +21,11 @@ while [ $# -gt 0 ]; do case "$1" in
   --unit) UNIT="$2"; shift 2;; --ref) REF="$2"; shift 2;; --dry-run) DRY=1; shift;;
   *) echo "unknown argument: $1" >&2; exit 2;; esac; done
 [ -n "${ARMARIUM_DB:-}" ] || { echo "ARMARIUM_DB unset: refusing to update a box whose state this is not" >&2; exit 2; }
+# And it has to exist. This script reads the queue as root, and SQLite creates what it opens: against a
+# database the service has never started, that is a root-owned file in a directory `armarium` owns, and
+# the unit then boots, binds both ports and cannot write its own queue. Creating it is the service's job.
+[ -f "$ARMARIUM_DB" ] || { echo "$ARMARIUM_DB does not exist: the service has never run here. Start it" \
+  "(systemctl start armarium) — it creates its own database, and this script must not do it as root" >&2; exit 2; }
 
 RUNNING=$("$PY" - <<'PY'
 import os, sqlite3
