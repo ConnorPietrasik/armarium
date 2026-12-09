@@ -599,6 +599,81 @@ def test_the_run_asks_for_the_models_own_room(guest, submit_to, recorded):
     assert declared.get("reasoning") is True, "pi's default is `false`, which is a lie about this model"
 
 
+def test_the_models_json_names_no_thinking_level(guest, submit_to, recorded):
+    """The shipped template must not send `reasoning_effort`, and must not try to translate level names.
+
+    Measured on one router with two models, 2026-12-09: `Qwen4-35B` answered `reasoning_effort: medium`
+    with 400 `is not a level this model's chat template takes. It takes 'low', 'high' and 'xhigh'`, and
+    `Qwen3.8-27B` — same endpoint, one role over — answered `high` with `It takes 'low', 'medium' and
+    'xhigh'`. Each model's chat template names its own levels, so a `thinkingLevelMap` here would be true
+    for one role and a 400 for another; the only config that works for both is not sending the field.
+    """
+    _behaviour()
+    guest.run_agent(_payload(submit_to=submit_to))
+    provider = json.loads(recorded["read"]()["models"])["providers"]["armarium"]
+    assert provider.get("compat", {}).get("supportsReasoningEffort") is False, provider
+    assert "thinkingLevelMap" not in provider["models"][0], (
+        "a level map is per-model truth written into a per-provider file: the next role's model answers 400"
+    )
+
+
+#: pi's own stream for a call the endpoint refused, transcribed from a live run (image 0.2.9, 2026-12-09).
+#: `pi` exits 0 after this, which is the whole reason the app needs the sentence: nothing above it fails.
+_REFUSAL = {
+    "role": "assistant",
+    "content": [],
+    "api": "openai-completions",
+    "provider": "armarium",
+    "model": "thorough",
+    "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "reasoning": 0,
+        "totalTokens": 0,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+    },
+    "stopReason": "error",
+    "timestamp": 1700000001000,
+    "errorMessage": (
+        "400: {\"message\":\"reasoning_effort: 'medium' is not a level this model's chat template "
+        "takes. It takes 'low', 'high' and 'xhigh'\",\"type\":\"invalid_request_error\","
+        "\"code\":\"unsupported_value\"}"
+    ),
+    "durationMs": 72,
+    "thinkingLevel": "medium",
+}
+_REFUSAL_STREAM = [
+    {"type": "session", "version": 3, "id": "fake", "timestamp": 1700000000000, "cwd": "/tmp"},
+    {"type": "agent_start"},
+    {"type": "turn_start"},
+    {"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending"}},
+    {"type": "message_end", "message": _REFUSAL},
+    {"type": "turn_end", "message": _REFUSAL, "toolResults": []},
+    {"type": "agent_end", "messages": [_REFUSAL], "willRetry": False},
+    {"type": "agent_settled", "aborted": False},
+]
+
+
+def test_an_endpoint_that_refused_the_call_sends_the_sentence_home(guest, submit_to, posted):
+    """"no draft.md came back" is not a diagnosis, and it is what a 400 from the router looks like.
+
+    The run wrote nothing, so the app would refuse it with that sentence alone; the box has pi's own
+    account in its hands and must send it. It also keeps the run directory: the file that sentence came
+    from is the thing an operator needs, and a box that deletes its own failed runs is a box that cannot
+    be diagnosed after a reboot (rule 17).
+    """
+    _behaviour(files={}, events=_REFUSAL_STREAM)
+    guest.run_agent(_payload(submit_to=submit_to))
+    answer = posted[-1]
+    sentence = str(answer.get("model_error") or "")
+    assert "chat template" in sentence, answer.keys()
+    assert "model thorough" in sentence and "thinking level medium" in sentence, sentence
+    assert answer.get("kept"), "the refusal deleted the stream it was quoting"
+    assert list(guest.jobs_dir.glob("aaaaaaaa*")), "the work directory was swept with the refusal in it"
+
+
 def test_a_role_that_asked_for_a_bigger_answer_gets_it(guest, submit_to, recorded):
     """Per role, like every other provider number: a role's setting outranks the global one.
 

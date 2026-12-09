@@ -483,6 +483,31 @@ def test_every_refusal_is_refused_for_the_reason_it_names(agents, draft, why):
     assert _chapter(agents["db"], agents["chapter_id"])["current_translation"] is None, "nothing is stored"
 
 
+def test_an_endpoint_refusal_is_the_reason_not_a_missing_file(agents):
+    """A router that answers 400 makes `pi` exit 0 with nothing written, so the app must quote the 400.
+
+    Image 0.2.9 failed every chapter it was given this way and the chapter log said "no draft.md came
+    back" for all of them: true, and useless — the sentence that names the fix was in the guest's event
+    stream and nowhere else. The endpoint's words go first, and they are a kind no fixer can edit, so a
+    chapter that was never asked anything cannot be mistaken for a draft with one thing to fix (rule 20).
+    """
+    agents["vm"].pi_script = _script({})
+    agents["vm"].pi_error = (
+        "the endpoint refused the model's call: reasoning_effort: 'medium' is not a level this model's "
+        "chat template takes; model thorough; thinking level medium"
+    )
+    out = _run(agents)
+    run = repo.get_agent_run(agents["db"], out.jobs[-1]["job_id"])
+    assert run["state"] == "refused", run["reason"]
+    assert "chat template" in str(run["reason"]), run["reason"]
+    assert run["problems"][0]["kind"] == "endpoint", run["problems"]
+    assert run["problems"][0]["kind"] not in translate_contract.EDITABLE_KINDS, (
+        "a finding a fixer cannot edit must never be able to drive a fix round"
+    )
+    chapter = _chapter(agents["db"], agents["chapter_id"])
+    assert "chat template" in str(chapter["failure_reason"]), chapter["failure_reason"]
+
+
 def test_a_run_that_is_entirely_a_stray_file_is_refused(agents):
     agents["vm"].pi_script = _script({"out.md": "a file with a name nobody chose"})
     out = _run(agents)

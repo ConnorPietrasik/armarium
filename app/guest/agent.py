@@ -50,7 +50,7 @@ from app.pacing import Pacer
 # VM behind the checkout?" that the operator can see without root. 1.2.1: the scrape handler
 # honours `budget_s` (a visit stops inside its own time budget instead of running past the
 # app's patience) and a site that never answered is no longer reported as one that refused us.
-AGENT_VERSION = "1.6.0"  # 1.6: the agent's env is an allowlist, and old failed runs are swept from tmpfs
+AGENT_VERSION = "1.7.3"  # 1.7: /guest/model_probe answers with the key this box was built with; 1.7.1 says so at once when no router exception exists yet; 1.7.2 sends the endpoint's own refusal sentence home and keeps the run that got one; 1.7.3 puts that sentence's facts before the provider's body, because the reason is stored truncated
 FIREWALL_UNIT = "armarium-nft.service"
 # The key's name in `/etc/armarium/guest.env`, and the *literal* placeholder the committed
 # `models.json.in` carries for pi to expand. The runner substitutes the base URL and the model and
@@ -82,6 +82,12 @@ MODEL_PLACEHOLDER = f"{AT}ARMARIUM_PI_MODEL{AT}"
 BASE_PLACEHOLDER = f"{AT}ARMARIUM_ROUTER_BASE_URL{AT}"
 CONTEXT_PLACEHOLDER = f"{AT}ARMARIUM_PI_CONTEXT{AT}"
 MAX_TOKENS_PLACEHOLDER = f"{AT}ARMARIUM_PI_MAX_TOKENS{AT}"
+# Every hole `render_models` fills, as one list. The smoke test in the image renders the same template and
+# used to do it with its own `sed`, which knew two of these four — so the file it handed pi still had
+# `"contextWindow": @ARMARIUM_PI_CONTEXT@` in it, pi parsed no config at all, and reported `Model
+# "armarium/x" not found`, which is a sentence about the model and a bug in the test. Anything that renders
+# this template fills this list or has no business rendering it.
+PLACEHOLDERS = (BASE_PLACEHOLDER, MODEL_PLACEHOLDER, CONTEXT_PLACEHOLDER, MAX_TOKENS_PLACEHOLDER)
 # The env names this box falls back to when the job's settings carry no number (documented in
 # `.env.example`, because an operator who greps for a name in the template should land there).
 MAX_TOKENS_ENV = f"{AT}ARMARIUM_PI_MAX_TOKENS{AT}".strip(AT)
@@ -343,6 +349,41 @@ class Guest:
             "restart": False,
         }
 
+    def model_probe(self, models_url: str = "") -> dict:
+        """Call the model router with the key this box was built with, and report what came back.
+
+        The app can only ever prove its *own* credential works (`model_router` asks with the key in the
+        app's environment). This box holds a second copy, baked into the image, and a fleet rotation that
+        did not come with a rebuild leaves it holding the old one. `agents.key` could say only "some
+        string is in the env file", which is why a guest that could not translate one chapter could still
+        answer every health check. The URL comes from the app because the app owns the provider settings;
+        the key never leaves this process, and its digest is the only form of it that goes back.
+
+        The router exception is checked first because it says which of two silences this is. Measured on a
+        box booted ten minutes before this line was written: the probe timed out at 30 s and the honest
+        reading was "the firewall is wrong", when the truth was that `/var/lib/armarium` is tmpfs, the
+        exception lives there, and nothing had pushed one since the boot — a state that is normal until
+        the worker's first pass and fatal after it. The box knows which it is; a probe that did not ask it
+        would send an operator to `nft list ruleset` for a fault that one `make sync` fixes.
+        """
+        url = str(models_url or "").strip()
+        if not (self.router or {}).get("addrs"):
+            out = scrape_contract.model_probe(
+                url,
+                self.api_key,
+                blocked=(
+                    "this box has no router exception yet: the app pushes it on the worker's own pass and "
+                    f"nothing has done so since this boot, so nothing inside the guest can reach {url}. "
+                    "Normal on a box that has not been given work yet; if the worker is up, `make sync` "
+                    "and re-ask"
+                ),
+            )
+            out["router_pushed"] = False
+            return out
+        out = scrape_contract.model_probe(url, self.api_key)
+        out["router_pushed"] = True
+        return out
+
     def router_state(self) -> dict:
         """What this box was told it may reach, as the pushed file says — not as the app hoped."""
         if not self.router:
@@ -569,6 +610,10 @@ class Guest:
             "agents": {
                 "pi": shutil.which(self.pi_bin) or "not installed",
                 "key": bool(self.api_key),
+                # The digest of the key this box will present, so the doctor can put it beside the app's
+                # own without either side ever sending a secret. `key` alone could only say "a string is
+                # in the env file", which is not a fact anybody can act on.
+                "key_sha256": scrape_contract.key_sha256(self.api_key),
                 "config": str(self.config_root),
                 "briefs": sorted(p.stem for p in (self.config_root / "roles").glob("*.md"))
                 if (self.config_root / "roles").is_dir()
@@ -644,7 +689,7 @@ class Guest:
             # two, so a slow run in flight on another slot is never swept as debris.
             try:
                 bound = float(payload.get("timeout_s") or translate_contract.DEFAULT_TIMEOUT_S) or 0.0
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 bound = 0.0
             self._prune_kept_runs(max(bound, 0.0) * 2)
             started = time.time()
@@ -883,6 +928,7 @@ class Guest:
                 if path.is_file():
                     produced[want] = path.read_text(encoding="utf-8", errors="replace")
             stderr = (proc.stderr or b"").decode("utf-8", "replace").strip()
+            events_log = _read_events(events_path)
             if proc.returncode != 0 and not produced:
                 keep = True
                 reason = f"pi exited {proc.returncode}: {stderr[-300:] or 'no stderr'}"
@@ -894,9 +940,17 @@ class Guest:
                     "events": str(events_dir / "pi.jsonl"),
                     "ok": False,
                 }
-            with contextlib.suppress(shutil.Error):
-                shutil.rmtree(work, ignore_errors=True)
-            events_log = _read_events(events_path)
+            # A router that refuses the request does not fail this process, and nothing above would notice:
+            # pi files the 400 in its own stream and exits 0 with zero tokens spent, so the run looks like a
+            # model that wrote nothing. Read the sentence out of the stream, keep the evidence, and send the
+            # sentence home (see `translate_contract.model_error`, which is where the measurement is).
+            refusal = "" if produced else translate_contract.model_error(events_log)
+            if refusal:
+                keep = True
+                self._log("armarium-agent", f"{role} run {job_id[:12]} kept {work}: the endpoint refused the call")
+            if not keep:
+                with contextlib.suppress(shutil.Error):
+                    shutil.rmtree(work, ignore_errors=True)
             result = {
                 "job_id": payload.get("job_id"),
                 "role": role,
@@ -907,6 +961,12 @@ class Guest:
                 "files": produced,
                 "events": events_log,
             }
+            if refusal:
+                result["model_error"] = refusal
+            if keep:
+                # The run directory is kept, so say where: the operator reading a red chapter line should
+                # be able to open the stream this sentence came from.
+                result["kept"] = str(work)
             try:
                 r = httpx.post(
                     submit_to,
@@ -1175,6 +1235,8 @@ class _Handler(BaseHTTPRequestHandler):
                         str(body.get("note") or ""),
                     ),
                 )
+            elif self.path == "/guest/model_probe":
+                self._send(200, self.guest.model_probe(str(body.get("models_url") or "")))
             elif self.path == "/guest/adapter":
                 self._send(
                     200,

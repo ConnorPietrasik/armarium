@@ -172,12 +172,67 @@ CHROOT
 cp "$WORK/chroot-packages.sh" "$WORK/disk/chroot-packages.sh"
 env LC_ALL=C TZ=UTC PACKAGES="$PACKAGES" PI_PKG="$PI_PKG" PI_VERSION="$PI_VERSION" \
   chroot "$WORK/disk" /usr/bin/bash /chroot-packages.sh </dev/null
-echo "    installed: $(tr '\n' ' ' <"$WORK/disk/tmp/pkglist.txt" | cut -c1-140)..."
+# Copy out every fact the chroot recorded, NOW, while the disk is still mounted.
+#
+# Step 6 unmounts the disk before the manifest is written, so a reader that reaches into
+# $WORK/disk/tmp at that point reads nothing — and the first version of this script answered that
+# with `|| pacman -Qq`, which wrote the BUILDING MACHINE's package list into the manifest as if it
+# were the image's. Every manifest built until 2026-12-09 recorded the build host's own desktop
+# (1333 packages: plasma-workspace, firefox, kdeconnect) and omitted the four packages the image
+# certainly has — linux, nodejs, npm, python-httpx — which are exactly the four a desktop box does
+# not carry. The fallback did not degrade a record, it fabricated one, and this record is the only
+# answer to "what is actually in this image" (pins.json's own note: `pacman -Qq` in the manifest is
+# the complete dependency record). A missing fact is allowed; an invented one is not.
+mkdir -p "$WORK/facts"
+for f in pkglist.txt pi-version.txt node-version.txt npm-global.json; do
+  cp "$WORK/disk/tmp/$f" "$WORK/facts/$f" 2>/dev/null || : >"$WORK/facts/$f"
+done
+[[ -s "$WORK/facts/pkglist.txt" ]] || {
+  echo "FATAL: the image wrote no package list (/tmp/pkglist.txt inside the chroot is empty)." >&2
+  echo "       Recording SOME list in the manifest is worse than recording none: the only other" >&2
+  echo "       list available here is the build host's, and that is not what is in the image." >&2
+  exit 1
+}
+# The other half of the same gate: a list that is present but is not the pinned set is the same lie
+# in a smaller size. These four were the tell on the 0.2.6 manifest; checking every pin turns that
+# discovery from a manual diff into a build failure. Extracted and run by
+# `test/integration/test_guest_build.py`, so the gate itself is what gets tested.
+python3 - "$PINS" "$WORK/facts/pkglist.txt" <<'PYGATE'
+import json, pathlib, sys
+
+pins_path, pkglist_path = sys.argv[1], sys.argv[2]
+raw = pathlib.Path(pkglist_path).read_text(encoding="utf-8", errors="replace")
+recorded = {line.strip() for line in raw.splitlines() if line.strip()}
+if not recorded:
+    print(
+        f"FATAL: {pkglist_path} is empty: the image recorded no package list, and the only other\n"
+        f"       list available on a build host is its own — which is not what is in the image.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+try:
+    want = json.loads(pathlib.Path(pins_path).read_text(encoding="utf-8")).get("packages") or []
+except (OSError, ValueError) as e:
+    print(f"FATAL: {pins_path} cannot be read to check the image against it: {e}", file=sys.stderr)
+    raise SystemExit(1) from e
+missing = sorted({str(p) for p in want if str(p).strip()} - recorded)
+if missing:
+    print(
+        f"FATAL: pins.json installs {', '.join(missing)} and the image's package list does not "
+        "contain it.\n"
+        "       Either the install skipped it or this list is not the image's — the manifest has to\n"
+        "       describe the disk, so the build stops rather than recording it.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1) from None
+print(f"    package record: {len(recorded)} package(s), every pin present")
+PYGATE
+echo "    installed: $(tr '\n' ' ' <"$WORK/facts/pkglist.txt" | cut -c1-140)..."
 # The agent runs `pi` from PATH, so "it installed" is not the gate — "it runs, at the version
 # the pins claim" is. A drift here would show up as every translate job failing in the guest,
 # after the image had been shipped, defined and booted.
-PI_BUILT="$(tr -d '\r' <"$WORK/disk/tmp/pi-version.txt" | tr -d '[:space:]')"
-NODE_BUILT="$(tr -d '[:space:]' <"$WORK/disk/tmp/node-version.txt")"
+PI_BUILT="$(tr -d '\r' <"$WORK/facts/pi-version.txt" | tr -d '[:space:]')"
+NODE_BUILT="$(tr -d '[:space:]' <"$WORK/facts/node-version.txt")"
 case "$PI_BUILT" in
 *"$PI_VERSION"*) echo "    agent runtime: node $NODE_BUILT, pi $PI_BUILT (pinned $PI_VERSION)" ;;
 *)
@@ -341,7 +396,7 @@ ARMARIUM_GUEST_BIND=0.0.0.0
 ARMARIUM_EGRESS_PORTS="${ARMARIUM_EGRESS_PORTS:-80 443}"
 ARMARIUM_GUEST_PROXY=http://127.0.0.1:${ARMARIUM_GUEST_PROXY##*:}
 ARMARIUM_GUEST_STATE=/var/lib/armarium
-# How many agent runs this box accepts at once. It has to match the app's `agent_concurrency` setting or
+# How many agent runs this box accepts at once. It has to match the app's 'agent_concurrency' setting or
 # the extra jobs queue inside the box instead of in the queue where the operator can see them, and until
 # now the only way to set it was to edit /etc/armarium/guest.env on a running guest — a file the image
 # overwrites at the next build, so the box silently went back to 1.
@@ -358,9 +413,10 @@ ARMARIUM_LLM_API_KEY=${ARMARIUM_LLM_API_KEY:-}
 # Which router the firewall opens, pushed by the app because the address is a setting in its
 # database, not a fact about this build. Empty until the app pushes it; the nftables unit then
 # reports the router exception as none, and the doctor says so out loud. No backticks in this
-# heredoc, incidentally: it is unquoted so that $VERSION expands, and a backtick pair in a
-# comment here runs a command and silently substitutes nothing — which is how "router: command
-# not found" appeared in a build whose only crime was a sentence about the firewall.
+# heredoc, and 'make check' now refuses one: the block is unquoted so that $VERSION expands, and a
+# backtick pair in a comment here runs a command as root and silently substitutes nothing — which is
+# how 'agent_concurrency: command not found' appeared in a build whose only crime was a sentence
+# about concurrency, in a file that already carried this warning about itself.
 ARMARIUM_ROUTER_EXCEPTION=/var/lib/armarium/router-exception.json
 ENV
 umask 022
@@ -613,7 +669,10 @@ else
 fi
 cp "$WORK/vmlinuz" "$IMAGES/${IMAGE%.qcow2}.vmlinuz"
 cp "$WORK/initramfs.img" "$IMAGES/${IMAGE%.qcow2}.initramfs.img"
-cp "$WORK/disk/tmp/pkglist.txt" "$WORK/pkglist.txt" 2>/dev/null || pacman -Qq >"$WORK/pkglist.txt" 2>/dev/null || true
+# Read from the copy taken in step 3 — never from the already unmounted disk, and never from this
+# machine. There is deliberately no fallback here: see the comment on the copy-out.
+cp "$WORK/facts/pkglist.txt" "$WORK/pkglist.txt"
+[[ -s "$WORK/pkglist.txt" ]] || { echo "FATAL: no package list to write into the manifest" >&2; exit 1; }
 # The manifest records the digest of every file copied into the image verbatim, which is the
 # only way to answer "is this VM running the code I just changed?" without mounting the disk
 # and diffing by hand — a question I asked today and could not answer, so the image turned out

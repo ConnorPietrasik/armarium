@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from app import translate_contract
+from app import scrape_contract, translate_contract
 
 
 class VMError(RuntimeError):
@@ -97,6 +97,25 @@ class VMClient:
         """Tell the guest which address the model router lives at, so the agents it runs can
         reach it. Literal addresses: this side resolves the name, the guest installs numbers."""
         return self._post("/guest/router", {"host": host, "addrs": addrs, "port": port, "note": note})
+
+    def model_probe(self, models_url: str) -> dict:
+        """Ask the guest to call the model router with the key **it** holds, and report the answer.
+
+        `model_router` can only ever prove this process's credential, and the guest carries its own copy,
+        baked into the image at build time. The doctor's `vm_agent_model_key` asks the question that
+        actually matters for a chapter — will a `pi` run in that box be accepted by the router — and only
+        that box can answer it. It is one `GET /models`: no completion, no tokens, and no site contacted
+        (the box has no route to this address except the exception this app pushed).
+        """
+        return self._post(
+            "/guest/model_probe",
+            {"models_url": models_url},
+            scrape_refused=False,
+            # longer than the guest's own `MODEL_PROBE_TIMEOUT_S`: the box has to be allowed to answer
+            # "it did not answer". If this side gave up first the operator would read a timeout here and
+            # go looking for a network fault, when the guest had already measured one.
+            timeout=scrape_contract.MODEL_PROBE_TIMEOUT_S + 10.0,
+        )
 
     def push_adapter(self, site_id: str, source: str, digest: str, *, note: str = "") -> dict:
         """Install one adapter inside the guest.

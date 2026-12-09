@@ -24,6 +24,7 @@ from app.translate_contract import (
     Job,
     assemble,
     compare,
+    model_error,
     parse_findings,
     read_back,
     split_directives,
@@ -460,6 +461,36 @@ def _use(inp: int, out: int, *, reason: int = 0, cache: int = 0) -> dict:
         "totalTokens": inp + out + reason,
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
     }
+
+
+def test_model_error_reads_the_sentence_a_refused_call_leaves_behind():
+    """pi exits 0 on a 400 from the router, so the stream is the only place the reason exists.
+
+    The shape is transcribed from a live run (image 0.2.9, 2026-12-09): the refusal rides on the assistant
+    message as `errorMessage`, next to the `model` and `thinkingLevel` that explain it, and nothing above
+    it fails. A reader that only looked at `stopReason` would report "the model wrote nothing".
+    """
+    refusal = {
+        "role": "assistant",
+        "content": [],
+        "model": "thorough",
+        "stopReason": "error",
+        "errorMessage": "400: reasoning_effort: 'medium' is not a level this model's chat template takes",
+        "thinkingLevel": "medium",
+        "usage": _use(0, 0),
+    }
+    stream = [{"type": "message_end", "message": refusal}, {"type": "agent_end", "messages": [refusal]}]
+    sentence = model_error(stream)
+    assert "chat template" in sentence, sentence
+    assert "model thorough" in sentence and "thinking level medium" in sentence, sentence
+    assert "2 calls refused" in sentence, "a retried refusal is not one refusal"
+
+
+def test_model_error_is_silent_when_the_run_only_wrote_nothing():
+    """A model that was asked and answered with nothing is a different failure, and must say so itself."""
+    assert model_error(_assistant("", _use(10, 0))) == ""
+    assert model_error([]) == ""
+    assert model_error([{"type": "agent_end"}, "junk", None]) == ""
 
 
 def test_usage_adds_every_call_in_the_run_not_just_the_last_one():

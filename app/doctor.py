@@ -264,13 +264,19 @@ def check_traefik(cfg: Config) -> Check:
             f"only :{cfg.port} is mentioned, but no loadBalancer url could be read out of {path}",
         )
     upstream, upstream_port = m.group(1), m.group(2) or ""
-    if "__" in upstream:
+    # Two placeholder shapes live in this file's history. `__X__` is the panel's own convention, owned
+    # by a sed line in `stack_sync_configs` and legal only in a file that sed rewrites; the route file
+    # is not one of those, so the host and port here are substituted by hand and marked `REPLACE_ME_*`
+    # (a `__` token in here turns the *panel's* doctor red and rolls its whole update back). Either one
+    # reaching Traefik is a 502 with an empty app log, so both are refused here.
+    if "__" in upstream or "REPLACE_ME" in upstream:
         return Check(
             "traefik_routes",
             FAIL,
-            f"the service still holds the placeholder {upstream!r}: `stack_sync_configs` never substituted "
-            "it, so Traefik is dialing a name that cannot resolve — the panel's own leftover-placeholder "
-            "assert is the gate that usually catches this",
+            f"the service still holds the placeholder {upstream!r}: it was pasted and never substituted, "
+            "so Traefik is dialing a name that cannot resolve. The route file is not a target of the "
+            "panel's `stack_sync_configs` sed, so `__X__` must never appear in it either — the panel's "
+            "placeholder-ownership check would fail the whole stack update on an Armarium token",
         )
     if upstream_port and upstream_port != str(cfg.port):
         return Check(
@@ -420,6 +426,49 @@ def check_allowlist_configured(db: DB) -> Check:
     return Check("allowlist_configured", OK, f"{len(rows)} domain(s) allowed")
 
 
+def check_agent_version(vm: VMClient | None) -> Check:
+    """Is the box that will run the chapter built from the tree that is building the chapter?
+
+    A rebuilt image is not the running guest (rule 26), and this pair was printed at operators for weeks
+    without ever being compared: `local-loop.sh` and `sync.sh` both say `agent 1.7.1` while the checkout
+    says `1.7.2`, and the only reader of the difference was a human scrolling ssh output. It matters
+    because that number is the one handle on which `pi` invocation, which tool allowlist, which briefs and
+    which rendered `models.json` answered a chapter — the same kind of fact the adapter and allowlist
+    digest comparisons above exist to hold, and the reason image 0.2.9 could ship a `models.json.in` whose
+    thinking level the router refuses while every screen reported a healthy guest.
+
+    WARN and not FAIL: a box built from an older tree still runs jobs, and a server updated in the last
+    ten minutes is legitimately ahead of its running disk until `make guest` and a boot catch up.
+    """
+    from app.guest import (
+        agent as guest_agent,
+    )  # local: the doctor runs app-side and need not load the guest half
+
+    if vm is None:
+        return Check("vm_agent_version", SKIP, "no VM")
+    try:
+        got = str((vm.healthz() or {}).get("agent_version") or "")
+    except VMError as e:
+        return Check("vm_agent_version", SKIP, f"the guest did not answer healthz: {e.reason}")
+    want = guest_agent.AGENT_VERSION
+    if not got:
+        return Check(
+            "vm_agent_version",
+            WARN,
+            f"the guest reports no agent_version: an image too old to say which agent it runs, and the "
+            f"checkout is {want}. Rebuild",
+        )
+    if got != want:
+        return Check(
+            "vm_agent_version",
+            WARN,
+            f"the box runs agent {got}, this checkout is {want}: the disk behind the code (briefs, tool "
+            "allowlists and the rendered models.json all travel in the image). Rebuild with `make guest`, "
+            "then undefine/define/start as rule 26 says",
+        )
+    return Check("vm_agent_version", OK, f"agent {got}, the version this tree dispatches")
+
+
 def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
     """Can a translation agent, running in the guest, actually reach the model router?
 
@@ -489,6 +538,74 @@ def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
         )
     both = f"{host}:{port}" + (f", digest {got[:12]}" if want and got else "")
     return Check("vm_agent_router", OK, f"{both} reachable from the agent uid ({installed})")
+
+
+def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
+    """Will a `pi` run in the guest be *accepted* by the router? Not "can it get there" — that is
+    `vm_agent_router`; this is the credential.
+
+    The model key exists twice on purpose (AGENTS rule 43): in the app's environment, and baked into the
+    guest image by `build.sh`, because the box has no path to the panel's secrets. Rotating the fleet key
+    therefore leaves two copies that disagree until someone rebuilds the disk, and until this check
+    existed nothing could see it. `model_router` asks the router with the *new* key and passes;
+    `vm_agent_router` reads the firewall and passes; `agents.key` says only "a string is in the env file".
+    Every chapter then fails with a 401 and the operations page says `failed`, which is rule 43's sentence
+    — "a key the router does not recognise turns every agent run into a 401 that reads like a model
+    problem" — arriving with a green doctor attached to it.
+
+    One `GET /models`, answered by the guest itself, so the answer is about the box that does the work.
+    """
+    if vm is None:
+        return Check("vm_agent_model_key", SKIP, "no VM")
+    if not provider.base_url:
+        return Check("vm_agent_model_key", SKIP, "no provider configured in settings")
+    try:
+        res = vm.model_probe(provider.models_url)
+    except VMError as e:
+        if e.status == 404:
+            return Check(
+                "vm_agent_model_key",
+                WARN,
+                f"the guest has no /guest/model_probe ({e.reason}): its image predates this check, so "
+                "nothing can say whether the key baked into it is the one the fleet uses. Rebuild",
+            )
+        return Check("vm_agent_model_key", SKIP, f"the guest did not answer the probe: {e.detail}")
+    reason = str(res.get("reason") or "")
+    theirs = str(res.get("key_sha256") or "")
+    ours = scrape_contract.key_sha256(provider.api_key())
+    drifted = (
+        f"the guest's key is not the app's (guest {theirs[:12]}, app {ours[:12]}): the image was built "
+        "against a key this box no longer holds. It works while the old key is still valid and fails "
+        "every chapter the moment it is revoked — copy the current value into .env and rebuild (rule 43)"
+    )
+    if res.get("router_pushed") is False:
+        # Nothing is open towards the router, so the request could not leave: a fresh boot, where
+        # `/var/lib/armarium` is tmpfs and the exception arrives on the worker's first pass. That half is
+        # `vm_agent_router`'s fact and the guest's own sentence says `make sync`. But the digest comparison
+        # needs no network at all, so an unanswered probe still answers the half this check exists for.
+        if ours and theirs and ours != theirs:
+            return Check("vm_agent_model_key", WARN, drifted)
+        return Check("vm_agent_model_key", WARN, reason or "no router exception pushed since this boot")
+    if not res.get("ok"):
+        # Three answers and they are not the same severity. A box with no key at all, or a key the router
+        # refuses, is a box that cannot translate one chapter — `check_submit_token` fails on exactly that
+        # reasoning for the machine token (rule 43), and the model key is the same shape: the app keeps
+        # serving the UI and looks merely idle. A box that could not reach the URL at all is the
+        # firewall's, and `vm_agent_router` is already standing there with the digest comparison.
+        fatal = res.get("status") in (401, 403) or res.get("key") is False
+        return Check(
+            "vm_agent_model_key",
+            FAIL if fatal else WARN,
+            reason or f"the probe said nothing ({res.get('status')})",
+        )
+    if ours and theirs and ours != theirs:
+        return Check("vm_agent_model_key", WARN, drifted)
+    return Check(
+        "vm_agent_model_key",
+        OK,
+        f"{provider.models_url} accepted the key baked into the guest (digest {theirs[:12]}), "
+        f"{res.get('models')} model(s) answered",
+    )
 
 
 def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
@@ -619,6 +736,8 @@ def run(
     rep.add_check(check_allowlist(cfg, db, vm))
     rep.add_check(check_allowlist_configured(db))
     rep.add_check(check_agent_router(provider, vm))
+    rep.add_check(check_agent_model_key(vm, provider))
+    rep.add_check(check_agent_version(vm))
     rep.add_check(check_adapter_registry(cfg, db, store))
 
     want_host = (not local) if host is None else host

@@ -860,6 +860,14 @@ def _refuse(
     usage: dict | None = None,
     kept: list[str] | None = None,
 ) -> dict:
+    endpoint = str(result.get("model_error") or "").strip()
+    if endpoint:
+        # The box read this out of pi's own event stream: an endpoint that answers the model's call with a
+        # 400 makes `pi` exit 0 having written nothing, so without it the whole account of a chapter that
+        # was never asked anything is "no draft.md came back". It goes first, because it is the cause and
+        # the missing files are its consequence — and it is a kind no fixer can edit, so it cannot be
+        # mistaken for a draft with one thing to fix (rule 20's lesson).
+        problems = [{"kind": "endpoint", "detail": endpoint[:400]}, *(problems or [])]
     detail = "; ".join(p["detail"] if isinstance(p, dict) else str(p) for p in (problems or ["refused"]))[
         :500
     ]

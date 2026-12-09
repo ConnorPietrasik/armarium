@@ -1,16 +1,20 @@
 {
   "_note": "Rendered by the guest runner into each run's --agent-dir from the job's provider settings (base URL, the model for that role, the thinking level) and the API key in /etc/armarium/guest.env. Written per run, never committed with a value in it: which model a role uses is a setting an operator changes in the UI, and an image that baked it in would be an image that cannot be reconfigured.",
+  "compat_note": "supportsReasoningEffort is false because this fleet's router will not accept the word pi sends by default, and no single list of words can be written here. Measured 2026-12-09 with pi 1.8.0 against one router: Qwen4-35B refused `reasoning_effort: medium` with 400 `is not a level this model's chat template takes. It takes 'low', 'high' and 'xhigh'`, and Qwen3.8-27B — same endpoint, same /v1, one role over — refused `high` with `It takes 'low', 'medium' and 'xhigh'`. Each model's chat template names its own levels, so a `thinkingLevelMap` here would be true for one role's model and a 400 for another's, and pi exits 0 on a 400 having spent zero tokens: the app never sees a crash, the chapter just comes back `no draft.md came back`, and every check that can see the difference stays green. With the field not sent at all each model answers at its own template's default, which is thinking ON for both of these and is what `thinking: auto` has always meant here — this turns nothing down (AGENTS rule 12); it stops pi naming a level the endpoint was never asked to name. A `--thinking` flag in agent-config/roles.json is decorative against this endpoint and says so in that file's note: an operator who wants a level per model needs the router to advertise them, and the honest knob is then one entry per model, not one for the provider.",
   "providers": {
     "armarium": {
       "baseUrl": "@ARMARIUM_ROUTER_BASE_URL@",
       "api": "openai-completions",
       "apiKey": "$ARMARIUM_LLM_API_KEY",
-      "models": [{
-        "id": "@ARMARIUM_PI_MODEL@",
-        "reasoning": true,
-        "contextWindow": @ARMARIUM_PI_CONTEXT@,
-        "maxTokens": @ARMARIUM_PI_MAX_TOKENS@
-      }]
+      "compat": { "supportsReasoningEffort": false },
+      "models": [
+        {
+          "id": "@ARMARIUM_PI_MODEL@",
+          "reasoning": true,
+          "contextWindow": @ARMARIUM_PI_CONTEXT@,
+          "maxTokens": @ARMARIUM_PI_MAX_TOKENS@
+        }
+      ]
     }
   }
 }

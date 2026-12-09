@@ -86,10 +86,39 @@ mkdir -p "$AGENT_DIR" "$WORK/library/cast"
 # sed-substituting it would not be redundant, it would be a leak: the rendered file sits in a
 # directory the agent can read, and a model file with the secret in it is one `read` away from a
 # model that has been fed a hostile chapter.
-sed -e "s|@ARMARIUM_ROUTER_BASE_URL@|$BASE|g" -e "s|@ARMARIUM_PI_MODEL@|$MODEL|g" \
-  "$CONFIG/models.json.in" >"$AGENT_DIR/models.json" || fail "could not render models.json"
-grep -q '\$ARMARIUM_LLM_API_KEY' "$AGENT_DIR/models.json" \
-  || fail "the rendered models.json lost \$ARMARIUM_LLM_API_KEY — pi expands that, the runner must not"
+#
+# Rendered through the runner's own module rather than by hand, and that is not ceremony: the template
+# carries four placeholders and this script filled two of them, so `"contextWindow": @ARMARIUM_PI_CONTEXT@`
+# survived into the file the smoke test handed pi. Invalid JSON makes pi load *no* models, and what it says
+# is `Model "armarium/Qwen3.8-27B" not found` followed by `No models available` — a sentence that reads
+# exactly like a wrong model name or a refused thinking level, from a script whose only job is to prove the
+# box can run a chapter. `app.guest.agent` owns the placeholder names and both numbers, so the smoke test
+# now renders the same bytes the runner would and cannot fall behind the template again.
+BASE="$BASE" MODEL="$MODEL" SRC="$CONFIG/models.json.in" DST="$AGENT_DIR/models.json" \
+  /usr/bin/python - <<'PY' || fail "could not render models.json the way the runner does"
+import json, os, pathlib, sys
+
+sys.path.insert(0, "/opt/armarium")
+from app.guest import agent
+
+src, dst = pathlib.Path(os.environ["SRC"]), pathlib.Path(os.environ["DST"])
+context = int(os.environ.get("ARMARIUM_PI_CONTEXT") or agent.PI_DEFAULT_CONTEXT)
+tokens = int(os.environ.get("ARMARIUM_PI_MAX_TOKENS") or max(context - agent.PI_OUTPUT_MARGIN, 1))
+text = (
+    src.read_text(encoding="utf-8")
+    .replace(agent.BASE_PLACEHOLDER, os.environ["BASE"])
+    .replace(agent.MODEL_PLACEHOLDER, os.environ["MODEL"])
+    .replace(agent.CONTEXT_PLACEHOLDER, str(context))
+    .replace(agent.MAX_TOKENS_PLACEHOLDER, str(tokens))
+)
+left = [w for w in agent.PLACEHOLDERS if w in text]
+if left:
+    raise SystemExit("placeholders the runner would have filled are still here: " + ", ".join(left))
+if agent.KEY_PLACEHOLDER not in text:
+    raise SystemExit("the rendered models.json lost the key placeholder pi is meant to expand")
+json.loads(text)  # pi's own error for this is "No models available", which names nothing at all
+dst.write_text(text, encoding="utf-8")
+PY
 chmod 600 "$AGENT_DIR/models.json" 2>/dev/null || true
 
 # An invented two-line chapter. The names are the ones the library briefs use, and the point is

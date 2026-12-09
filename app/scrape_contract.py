@@ -21,6 +21,8 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+import httpx
+
 from adapters.base import TIERS, Adapter, Blocked, Fetched, Fetcher, FetchError, Politeness, cross_check
 from adapters.registry import Registry, check_source, sha256
 from app.pacing import Pacer
@@ -35,6 +37,109 @@ DEFAULT_LIMIT = 10_000
 #: not a timeout (the fetcher has that) but the slack the arithmetic leaves so a visit that decides
 #: to fit does not overshoot by one slow page.
 FETCH_GRACE_S = 30.0
+
+
+#: How long the guest's own probe of the model router waits.
+#:
+#: Measured on the box this project is developed against, 2026-12-09, twice from two different places, and
+#: the difference is the whole reason the number is written down: the *app's* own `model_router` check took
+#: **16.9 s** and then **27.4 s** to get `/models` back from the configured router, while the same request
+#: from inside the guest — which reaches it through the nftables exception, to the address the app pinned
+#: for it — came back in **0.1 s**. A five-second probe would have called a working router unreachable, and
+#: a sixty-second one would have made the doctor wait for a box that is plainly not slow. This is the
+#: guest's timeout, so it is sized to the guest, with room for a router that is busy rather than far away.
+MODEL_PROBE_TIMEOUT_S = 30.0
+
+
+def key_sha256(key: object) -> str:
+    """The digest of a model key, and never the key.
+
+    The same secret lives in two places by design (AGENTS rule 43): the app's environment, and the copy
+    `build.sh` bakes into the guest image. Rotate it on the panel and the two drift apart until someone
+    rebuilds the disk, and the symptom is every agent run coming back 401 while the app's own
+    `model_router` check stays green, because that one asks with the *new* key. A digest is enough to
+    answer "are these the same key?" across a wire, and it is the only form that travels.
+    """
+    raw = str(key or "").strip().encode("utf-8")
+    return hashlib.sha256(raw).hexdigest() if raw else ""
+
+
+def model_probe(
+    models_url: str, api_key: object, *, timeout_s: float = MODEL_PROBE_TIMEOUT_S, blocked: str = ""
+) -> dict:
+    """Ask the model router, from inside this box, with this box's own key.
+
+    Runs in the guest, and answers a question no app-side check can. `model_router` proves the *app* can
+    call the router; `vm_agent_router` proves the guest's firewall has a hole in it towards it. Neither
+    proves that the credential the agents actually present is accepted, so a guest carrying a stale key —
+    the normal state one panel rotation and one forgotten rebuild later — reports itself healthy while
+    every chapter fails with a 401 that reads like a model problem. This is the one request that tells
+    the two apart, and it is a `GET /models`: no completion, no tokens, no site contacted.
+
+    Reports the status, the digest of the key it used, and a sentence. Never the key.
+
+    `blocked` is for the case where the box already knows the request cannot leave: the guest's egress is
+    output-policy-drop with one exception per decision, so with no router exception installed there is
+    nothing to measure and no reason to spend 30 s proving it. The key facts are still reported, because
+    the digest comparison that finds a stale key needs no network at all.
+    """
+    out: dict[str, Any] = {
+        "ok": False,
+        "url": str(models_url or ""),
+        "status": None,
+        "models": 0,
+        "key": bool(str(api_key or "").strip()),
+        "key_sha256": key_sha256(api_key),
+        "reason": "",
+    }
+    if blocked:
+        out["reason"] = blocked
+        return out
+    if not out["key"]:
+        out["reason"] = (
+            "this box has no model key (ARMARIUM_LLM_API_KEY is empty in /etc/armarium/guest.env), so no "
+            "agent it spawns can call the router"
+        )
+        return out
+    if not out["url"]:
+        out["reason"] = "no models URL was given to probe"
+        return out
+    try:
+        r = httpx.get(
+            out["url"],
+            headers={"Authorization": f"Bearer {str(api_key).strip()}"},
+            timeout=timeout_s,
+            # The agent's route to the router is the nftables exception, not the egress proxy. A probe
+            # that picked HTTP(S)_PROXY out of the environment would measure the path *scrapes* take,
+            # which is not the one the agents take.
+            trust_env=False,
+        )
+    except httpx.HTTPError as e:
+        out["reason"] = (
+            f"{type(e).__name__}: the guest could not reach {out['url']} at all — the router exception in "
+            "its firewall is not the one the router lives behind"
+        )
+        return out
+    out["status"] = r.status_code
+    if r.status_code in (401, 403):
+        out["reason"] = (
+            f"the router refused this box's key ({r.status_code}): the key baked into the image is not the "
+            "key the fleet uses now. Copy the new value into .env and rebuild the guest (rule 43) — "
+            "`make update` cannot deliver it, because it lives on the disk"
+        )
+        return out
+    if r.status_code >= 400:
+        out["reason"] = f"{out['url']} -> {r.status_code} from inside the guest"
+        return out
+    try:
+        data = r.json()
+    except ValueError:
+        out["reason"] = f"{out['url']} -> {r.status_code}, but not JSON"
+        return out
+    items = data.get("data") if isinstance(data, dict) else None
+    out["models"] = len(items) if isinstance(items, list) else 0
+    out["ok"] = True
+    return out
 
 
 def allowlist_sha256(domains: object) -> str:
@@ -89,7 +194,7 @@ def installed_router_sha(healthz: object) -> str:
     """
     if not isinstance(healthz, dict):
         return ""
-    egress = ((healthz.get("firewall") or {}).get("egress") or {})
+    egress = (healthz.get("firewall") or {}).get("egress") or {}
     return str(egress.get("router_sha256") or "").strip().lower()
 
 

@@ -30,6 +30,7 @@ from adapters.registry import REGISTRY, AdapterRejected, check_source
 from adapters.registry import sha256 as adapter_sha256
 from app import guest_evidence, scrape_contract, translate_contract
 from app.fetch import HttpFetcher
+from app.guest import agent as guest_agent
 from app.pacing import Pacer
 from test.mocks import pi
 from test.mocks.http import QuietServer
@@ -44,9 +45,16 @@ class MockVM:
         adapter: Any = None,
         state_dir: Path | None = None,
         allowlist: tuple[str, ...] = (),
+        model_key: str = "mock-model-key",
     ) -> None:
         self.token = token
         self.site = site
+        # The key this box "was built with", which is what `model_probe` presents. The mock LLM router
+        # checks keys for real, so a test can put a different value here and get a real 401 back — which
+        # is the state after a fleet rotation with no image rebuild, and the one the doctor's
+        # `vm_agent_model_key` check exists to catch. A mock that ignored the key could only ever prove
+        # the happy path, which is the lesson rule 44 already learned from this file.
+        self.model_key = model_key
         # the mock resolves its adapter the way the guest does - from the run-time registry,
         # by the id the job named. Nothing here imports a site module, because none exists.
         self.adapter = adapter or REGISTRY["shape_a"]
@@ -90,6 +98,15 @@ class MockVM:
         #: The app's reply body to each `POST /machine/translate`. A 500 without this is a dead end.
         self.agent_submit_replies: list[dict] = []
         self.pi_script: dict[str, pi.PiRun | None] = {}
+        #: What this box says it is. The real guest answers with `app.guest.agent.AGENT_VERSION`, so the
+        #: mock starts from that constant rather than from a string that will quietly stop being true; a
+        #: test that wants a box behind the checkout sets this to an older number.
+        self.agent_version = guest_agent.AGENT_VERSION
+        #: Set this to make the box report an endpoint refusal on a run that wrote nothing, exactly as
+        #: `app/guest/agent.py` does: pi exits 0 on a 400 from the router, so the answer that comes home
+        #: would otherwise say only "no draft.md came back" and the sentence that explains it would stay
+        #: in the guest's event stream. The field is absent when nothing was refused.
+        self.pi_error: str = ""
         self.faults: dict[str, Any] = {
             "reject_token": False,
             "drift_allowlist": False,
@@ -216,6 +233,36 @@ class MockVM:
         if not e:
             return ""
         return scrape_contract.router_sha256(e["host"], e["addrs"], e["port"])
+
+    def model_probe(self, models_url: str = "") -> dict:
+        """`GET /models` with this box's own key — the same request the real guest answers with.
+
+        Same implementation, deliberately: this mock is the executable definition of the contract, and it
+        makes the request rather than reporting a verdict, so a test that hands this box a key the mock
+        router does not accept gets a real 401 back the way the real guest would. A mock that answered
+        "fine" would be the rule-44 failure again: every test above it proving nothing.
+
+        `router_pushed` mirrors the real guest's field, which distinguishes "the firewall is wrong" from
+        "nothing has pushed an exception since this boot" — on a real box those two time out identically
+        and only the box knows which happened.
+        """
+        url = str(models_url or "").strip()
+        if (self.router_exception or {}).get("addrs"):
+            out = scrape_contract.model_probe(url, self.model_key)
+            out["router_pushed"] = True
+            return out
+        out = scrape_contract.model_probe(
+            url,
+            self.model_key,
+            blocked=(
+                "this box has no router exception yet: the app pushes it on the worker's own pass and "
+                f"nothing has done so since this boot, so nothing inside the guest can reach {url}. "
+                "Normal on a box that has not been given work yet; if the worker is up, `make sync` and "
+                "re-ask"
+            ),
+        )
+        out["router_pushed"] = False
+        return out
 
     def apply_router(self, host: str, addrs: list, port: int = 443, note: str = "") -> dict:
         """Same validation as the real agent: literal addresses only, one port, one named host."""
@@ -642,6 +689,10 @@ class MockVM:
             "files": produced,
             "events": run["events"],
         }
+        if self.pi_error and not produced:
+            # Same field, same shape as the real box's: the mock makes the request shape, it does not
+            # grade the answer.
+            result["model_error"] = self.pi_error
         self.agent_results.append(result)
         r = httpx.post(
             str(payload["submit_to"]),
@@ -793,6 +844,10 @@ class _Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
+                    # The real guest says which agent code it is running and the doctor compares it with the
+                    # checkout's; a mock that omits the field leaves that reader written against a key that
+                    # only exists on a real box.
+                    "agent_version": vm.agent_version,
                     "allowlist_sha256": vm.allowlist_sha256,
                     "domains": len(vm.allowlist),
                     "router": vm.router_state(),
@@ -804,6 +859,10 @@ class _Handler(BaseHTTPRequestHandler):
                         "router": vm.router_state(),
                         "router_sha256": vm.pushed_router_sha(),
                         "runs": len(vm.dispatches),
+                        # the real guest reports both of these; a mock that answers only the router half
+                        # leaves the doctor written against a field that only exists on a real box
+                        "key": bool(vm.model_key),
+                        "key_sha256": scrape_contract.key_sha256(vm.model_key),
                     },
                     "pacer": str(vm.pacer_path),
                     "firewall": vm.firewall(),
@@ -835,6 +894,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(200, vm.evidence(body))
             if self.path == "/guest/adapter/check":
                 return self._send(200, vm.check_adapter(body))
+            if self.path == "/guest/model_probe":
+                return self._send(200, vm.model_probe(body.get("models_url", "")))
             if self.path == "/guest/adapter":
                 return self._send(
                     200,

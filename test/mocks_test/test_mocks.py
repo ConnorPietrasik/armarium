@@ -254,6 +254,51 @@ def test_vm_requires_the_machine_token_on_every_endpoint(site, tmp_path):
         assert vm.healthz()["ok"] is True
         bad = httpx.post(f"{base}/dispatch/probe", json={"url": site.url("/")}, timeout=10)
         assert bad.status_code == 401, "the probe endpoint is not public either"
+        probed = httpx.post(f"{base}/guest/model_probe", json={"models_url": ""}, timeout=10)
+        assert probed.status_code == 401, "the model probe answers with the box's key, so it is not public"
+
+
+def test_the_vm_probes_the_router_with_its_own_key(tmp_path, site, router):
+    """`/guest/model_probe` exists for one fact no other check can produce: whether the router accepts
+    the key *this box* was built with. So the mock has to make the request, not grade it.
+
+    The mock router enforces keys for real, so this proves each answer the doctor reads — and proves the
+    mock does not answer "fine" to everything, which is the failure rule 44 already found in this file
+    once (a mock that forgives the behaviour under test makes every test above it worthless).
+    """
+    models = f"{router.base_url}/models"
+    with MockVM(site=site, state_dir=tmp_path, model_key=MOCK_KEY) as vm:
+        # Nothing pushed since this boot: the box's egress is output-policy-drop, so it says so instead of
+        # spending the probe's 30 s learning what it already knows. The key facts still come back, because
+        # comparing a key against another key needs no network.
+        dark = vm.model_probe(models)
+        assert dark["ok"] is False and dark["status"] is None and dark["router_pushed"] is False, dark
+        assert "no router exception" in dark["reason"] and dark["key_sha256"], dark
+
+        # egress opened, which is what the app does on its own pass before it asks the box for anything
+        vm.apply_router("router.example", ["203.0.113.7"], 443)
+        ok = vm.model_probe(models)
+        assert ok["ok"] is True and ok["status"] == 200 and ok["router_pushed"] is True, ok
+        assert ok["models"] >= 1 and ok["key_sha256"], ok
+        assert MOCK_KEY not in str(ok.values()), "the answer reports the key it used, never the key"
+        assert ok["key_sha256"] == vm.healthz()["agents"]["key_sha256"], "health and probe agree"
+
+    with MockVM(site=site, state_dir=tmp_path, model_key="rotated-away-last-month") as stale:
+        stale.apply_router("router.example", ["203.0.113.7"], 443)
+        refused = stale.model_probe(models)
+        assert refused["ok"] is False and refused["status"] == 401, refused
+        assert "rebuild" in refused["reason"], refused
+
+    with MockVM(site=site, state_dir=tmp_path, model_key="") as keyless:
+        keyless.apply_router("router.example", ["203.0.113.7"], 443)
+        none = keyless.model_probe(models)
+        assert none["ok"] is False and none["key"] is False and none["status"] is None, none
+        assert "no model key" in none["reason"] and none["key_sha256"] == "", none
+
+    with MockVM(site=site, state_dir=tmp_path, model_key=MOCK_KEY) as away:
+        away.apply_router("router.example", ["203.0.113.7"], 443)
+        unreachable = away.model_probe("http://127.0.0.1:9/v1/models")
+        assert unreachable["ok"] is False and "could not reach" in unreachable["reason"], unreachable
 
 
 def test_vm_writes_the_proxy_config_and_a_journal_line_per_change(site, tmp_path):

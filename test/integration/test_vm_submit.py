@@ -14,12 +14,19 @@ import httpx
 import pytest
 
 from app import jobs, repo
-from app.doctor import check_agent_router, check_allowlist, check_vm, check_vm_firewall
+from app.doctor import (
+    check_agent_model_key,
+    check_agent_router,
+    check_allowlist,
+    check_vm,
+    check_vm_firewall,
+)
 from app.env import Config
 from app.llm import Provider
 from app.pipeline import anomaly
 from app.vm_client import VMClient, VMError
 from app.worker import Worker
+from test.mocks.llm_server import MOCK_KEY
 
 BOOK_URL_TPL = "/read/27965/2.html"
 
@@ -656,3 +663,91 @@ def test_the_doctor_asks_whether_the_guest_can_reach_the_router(db, vm, vm_clien
     vm.router_exception = None
     assert check_agent_router(provider, vm_client).state == "warn"
     assert check_agent_router(provider, None).state == "skip"
+
+
+def test_the_doctor_asks_whether_the_router_takes_the_guests_key(vm, vm_client, router, monkeypatch):
+    """Reachable is not usable: the model key exists twice (rule 43), and a panel rotation with no
+    image rebuild leaves the guest presenting a key the router stopped accepting.
+
+    `model_router` asks with the app's new key and passes, `vm_agent_router` reads the firewall and
+    passes, `agents.key` says only that a string is present — and then every chapter fails with a 401
+    that reads like a model problem. This is the one check that can tell those apart, so each of its
+    three answers has to be reachable from a test, against a router that really enforces the key.
+    """
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    provider = Provider(base_url=router.base_url, model=router.model)
+
+    # Nothing pushed since this boot, and the two keys already differ: the probe cannot leave the box, but
+    # the digest comparison that finds a stale key needs no network, so the check still says the useful
+    # thing instead of reporting a timeout.
+    dark = check_agent_model_key(vm_client, provider)
+    assert dark.state == "warn" and "not the app's" in dark.detail, dark.detail
+
+    vm.model_key = MOCK_KEY
+    vm_client.push_router("router.example", ["203.0.113.7"], 443)
+    good = check_agent_model_key(vm_client, provider)
+    assert good.state == "ok", good.detail
+    assert "accepted the key baked into the guest" in good.detail
+    assert MOCK_KEY not in good.detail, "the sentence is safe to print in a terminal"
+
+    # the image was built before the rotation: the router refuses it, and the answer names the act
+    vm.model_key = "a-key-from-the-last-image"
+    refused = check_agent_model_key(vm_client, provider)
+    assert refused.state == "fail", refused.detail
+    assert "401" in refused.detail and "rebuild" in refused.detail, refused.detail
+
+    # and a box with no key at all, which is not the same failure and must not read like one
+    vm.model_key = ""
+    missing = check_agent_model_key(vm_client, provider)
+    assert missing.state == "fail" and "no model key" in missing.detail, missing.detail
+
+    # works, but with a key this app no longer holds: not broken today, broken the day it is revoked.
+    # The mock router takes one key, so this is the shape where both sides are accepted and differ —
+    # which is exactly what a partially-completed rotation looks like, and the reason `fail` is reserved
+    # for a router that has already said no.
+    vm.model_key = MOCK_KEY
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "a-key-the-router-has-not-been-told-about-yet")
+    other = check_agent_model_key(vm_client, provider)
+    assert other.state == "warn" and "not the app's" in other.detail, other.detail
+
+    # and with the egress gone again — the state right after a boot, since the exception lives in tmpfs —
+    # the box says which silence it is rather than timing out
+    vm.router_exception = None
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    unpushed = check_agent_model_key(vm_client, provider)
+    assert unpushed.state == "warn" and "no router exception" in unpushed.detail, unpushed.detail
+
+    class OldImage(VMClient):
+        def model_probe(self, models_url: str) -> dict:
+            raise VMError("no such route", status=404)
+
+    behind = check_agent_model_key(OldImage("127.0.0.1", vm.port, "vm-token"), provider)
+    assert behind.state == "warn" and "predates" in behind.detail, behind.detail
+    assert check_agent_model_key(None, provider).state == "skip"
+
+
+def test_the_doctor_compares_the_agents_version_with_the_ones_is_dispatching(vm, vm_client, monkeypatch):
+    """The disk behind the code, which nothing compared until now.
+
+    `local-loop.sh` and `deploy/sync.sh` have printed `agent <version>` since the agent path existed, and
+    every one of them prints it for a human to read: a box running an older `pi` invocation, older briefs
+    and an older rendered `models.json` than the tree that is building its jobs answers healthz and looks
+    healthy. Image 0.2.9 is the case — its `models.json.in` named a thinking level the router refuses, so
+    the box could not translate one chapter while reporting itself fine.
+    """
+    from app.doctor import check_agent_version
+    from app.guest import agent as guest_agent
+
+    assert vm.agent_version == guest_agent.AGENT_VERSION, "the mock drifted from the guest it mocks"
+    assert check_agent_version(vm_client).state == "ok", check_agent_version(vm_client).detail
+
+    vm.agent_version = "1.6.0"
+    behind = check_agent_version(vm_client)
+    assert behind.state == "warn" and "1.6.0" in behind.detail, behind.detail
+    assert "make guest" in behind.detail, "the sentence has to name the act that fixes it"
+
+    vm.agent_version = ""
+    silent = check_agent_version(vm_client)
+    assert silent.state == "warn" and "no agent_version" in silent.detail, silent.detail
+
+    assert check_agent_version(None).state == "skip"

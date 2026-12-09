@@ -462,6 +462,57 @@ def usage(events: list) -> dict:
     }
 
 
+def _collect_errors(node, out: list) -> None:
+    """Every `errorMessage` in pi's own stream, with the model and level the call named.
+
+    Walked rather than matched on an event type: the field sits on `message_end.message`, on
+    `turn_end.message`, and on the messages inside `agent_end`, and a stream that moves it between those
+    is not a stream whose reader should be surprised by it.
+    """
+    if isinstance(node, dict):
+        err = node.get("errorMessage")
+        if isinstance(err, str) and err.strip():
+            out.append((str(node.get("model") or ""), str(node.get("thinkingLevel") or ""), err.strip()))
+        for value in node.values():
+            _collect_errors(value, out)
+    elif isinstance(node, list):
+        for value in node:
+            _collect_errors(value, out)
+
+
+def model_error(events: list) -> str:
+    """The endpoint's own sentence for a call it refused, or "" when the stream holds none.
+
+    A router that rejects a request does not make `pi` fail. It answers the call with a 400, pi files it
+    as an assistant message whose `stopReason` is `error` and whose `errorMessage` is the provider's body,
+    and the process then **exits 0** having spent zero tokens. To everything above that, the model simply
+    had nothing to say: measured 2026-12-09 on image 0.2.9, where `reasoning_effort: medium` is not a word
+    this fleet's chat templates take, every chapter came back "no draft.md came back" and the one sentence
+    that explained it was in a file the guest deletes on a run it did not think had failed.
+
+    So the sentence is read out of the stream and sent home with the answer. The last one wins: the last
+    call is the one that ended the run, and a run that retried has already said the earlier ones.
+    """
+    found: list = []
+    _collect_errors(events, found)
+    if not found:
+        return ""
+    model, level, err = found[-1]
+    # The facts first and the provider's body last: this string is cut to 400 characters on its way into
+    # the database, and a measured 400 body is ~330 of them. Summary-then-quote survives that; a count that
+    # arrives as "4 calls refus" does not.
+    who = "; ".join(
+        x
+        for x in (
+            f"model {model}" if model else "",
+            f"thinking level {level}" if level else "",
+            f"{len(found)} calls refused" if len(found) > 1 else "",
+        )
+        if x
+    )
+    return f"the endpoint refused the model's call ({who}): {err[:340]}"
+
+
 def job_meta(job: Job, *, provider: dict) -> str:
     return json.dumps(
         {
