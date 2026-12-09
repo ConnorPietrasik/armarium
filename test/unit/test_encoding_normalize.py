@@ -40,7 +40,7 @@ def test_declared_charset_is_used_and_recorded():
 def test_undecodable_bytes_raise_instead_of_becoming_mojibake():
     """A silently replaced char downstream reads as fluent English and is wrong."""
     with pytest.raises(ValueError):
-        decode_bytes(b"\xff" * 13)  # invalid for utf-8/gb18030/big5, odd for utf-16
+        decode_bytes(b"\xff" * 13)
 
 
 def test_transforms_are_named_ordered_and_measured():

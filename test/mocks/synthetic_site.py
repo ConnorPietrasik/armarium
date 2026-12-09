@@ -1,24 +1,4 @@
-"""Synthetic novel sites, generated. The test suite's only source of page bytes.
-
-Two shapes, because one shape is not a contract:
-
-*   **shape A** (`pilot_like`) - an index that lists every chapter, one page per chapter, and a
-    whole-novel TXT on two mirrors. The interesting details are the awkward ones: the index numbers
-    chapters from 1 while the first URL is a synopsis page, so the URL number is the chapter number
-    plus one; the page repeats the chapter title as its first paragraph; the bytes are GB18030 and the
-    meta tag lies about it; the download link exists only on a second page, on hosts that are not the
-    novel host.
-*   **shape B** (`paginated_like`) - no chapter list and no file to download. A page *is* a chapter,
-    the list is of page numbers whose labels do not match their URLs, the novel's identity (title,
-    author, finished) exists only as prose in the page, and the page stepper and the promo paragraphs
-    live *inside* the same element as the prose.
-
-Both are generated from a seed, so they are identical on every machine, and both use reserved
-`*.example` hosts and made-up names, so nothing here is anything's site and nothing here is anything's
-novel. The real sites' shapes are the adapters' business at runtime (`DESIGN.md`: no site knowledge in
-git); what lives here is the *shape* those adapters have to survive, which is what the generic
-machinery has to be tested against.
-"""
+"""Synthetic novel sites, generated. The test suite's only source of page bytes."""
 
 from __future__ import annotations
 
@@ -26,15 +6,10 @@ import hashlib
 import random
 from dataclasses import dataclass, field
 
-#: Common characters, none of them anyone's sentence. Paragraph lengths vary the way real prose does,
-#: because a fixture whose paragraphs are all 40 characters long tests a parser that has never met a
-#: short line of dialogue.
 POOL = list(
     "文学研究生活世界时间人们问题自然信息方法部分结果基本特征水平方向机会作用形式内容结构发展关系制度感觉表现理论过程系统能力条件要求影响现象观念态度"
 )
 
-#: Names that belong to nobody. The synthetic book is not a real book's title, and its characters are
-#: not a real book's characters, so a test string can never be a quotation.
 SYNTH_TITLE = "例书"
 SYNTH_AUTHOR = "示例作者"
 SYNTH_CHARACTERS = ("小甲", "小乙", "阿丙")
@@ -47,8 +22,6 @@ def words(seed: str, n: int) -> str:
 
 
 def _seed_of(text: str) -> int:
-    """A stable integer for a string. `hash()` is salted per process, and a generator that differs
-    between machines is a fixture that passes on one and fails on the other."""
     return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big")
 
 
@@ -62,12 +35,7 @@ def paragraph(seed: str, min_len: int = 25, max_len: int = 95) -> str:
 
 
 def chapter_titles(count: int, seed: str = "titles") -> list[str]:
-    """Titles for chapters 1..count.
-
-    Each title is seeded from its own index, so the first three titles of a 61-chapter site are the
-    first three titles of a 3-chapter site. One rng across the loop would make every title depend on
-    the chapter count, and a test that wants a short site would get a different book.
-    """
+    """Titles for chapters 1..count."""
     return [
         f"第{n}章 {words(f'{seed}|{n}', random.Random(_seed_of(f'{seed}|len|{n}')).randint(3, 6))}"
         for n in range(1, count + 1)
@@ -80,12 +48,7 @@ def chapter_paragraphs(chapter: int, count: int, seed: str) -> list[str]:
 
 @dataclass
 class SyntheticSite:
-    """The bytes a site would serve, before anybody hosts them.
-
-    `paths` is keyed by the URL path the site answers with, so a mock server is a route table over this
-    dict and a fake fetcher can be a dict lookup - the same content drives the HTTP mock and the
-    in-process adapter tests, which is what keeps the two from drifting apart.
-    """
+    """The bytes a site would serve, before anybody hosts them."""
 
     shape: str
     book_id: str
@@ -93,10 +56,8 @@ class SyntheticSite:
     author: str
     characters: tuple[str, ...]
     paths: dict[str, bytes] = field(default_factory=dict)
-    #: hosts that serve the download but are not the novel host; `()` when the site has no bulk tier
     download_hosts: tuple[str, ...] = ()
     blurb: str = ""
-    #: the page whose bytes are the "interesting" chapter page, kept for tests that want to look at one page
     sample: str = ""
 
     def text(self, path: str) -> str:
@@ -155,10 +116,6 @@ def pilot_like(
 
     def chapter_page(n: int, paragraphs: list[str], note: str | None = None) -> str:
         label = titles[n - 1]
-        # The site's own shape, and the reason the two tiers agree: the repeated title line sits
-        # *outside* the body container, so it is chrome, while the prose inside the container is
-        # indented. Put the title inside and the page path gains a block the whole-novel path
-        # cannot have, and `bulk_chapters` stops matching `chapter`.
         paras = [f"<p>\u3000\u3000{p}</p>" for p in paragraphs]
         if note:
             paras.append(f"<p>\u3000\u3000作者有话要说：{note}</p>")
@@ -232,13 +189,7 @@ def paginated_like(
     paras_per_page: int = 14,
     seed: str = "shape-b",
 ) -> SyntheticSite:
-    """Shape B: a page is a chapter, the list is of pages, and the identity is prose.
-
-    The details that make an adapter earn its keep: `第N页` labels point at `_{N + 1}.html` URLs, the
-    blurb is repeated above the prose on the first content page, the stepper and two promo paragraphs
-    are inside the same `<article>` as the prose, and the only place the author and the fact that the
-    book is finished appear together is a sentence.
-    """
+    """Shape B: a page is a chapter, the list is of pages, and the identity is prose."""
     title, author = SYNTH_TITLE, SYNTH_AUTHOR
     blurb = paragraph(f"{seed}|blurb", 40, 70)
     identity = f"［示例］ 《{title}》作者：{author}【完结】　　文案　　{blurb}"

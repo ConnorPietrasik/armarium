@@ -1,11 +1,4 @@
-"""The shape-A reference adapter against the generated shape-A site. Nothing here is anyone's site.
-
-`adapters/examples/shape_a.py` and `test/mocks/synthetic_site.py:pilot_like` are a pair: one parses what the
-other generates, and between them they hold the structural lessons a real site of this shape taught the
-contract - the URL/number offset, the discovered-not-constructed download links, the encoding, the note
-block, the cleaning rules. They are the fixture now, so the pair is checked for agreement rather than
-for fidelity to bytes in a repository.
-"""
+"""The shape-A reference adapter against the generated shape-A site. Nothing here is anyone's site."""
 
 from __future__ import annotations
 
@@ -53,7 +46,7 @@ def test_probe_reads_identity_from_the_page(adapter, probe):
 def test_probe_orders_chapters_by_parsed_title_not_url(adapter, probe):
     numbered = probe.numbered
     assert [c.number for c in numbered] == list(range(1, 62))
-    assert numbered[0].url.endswith(f"/read/{BOOK}/2.html")  # 第1章, NOT 1.html
+    assert numbered[0].url.endswith(f"/read/{BOOK}/2.html")
     assert numbered[0].url != f"https://shape-a.example/read/{BOOK}/1.html"
 
 
@@ -71,7 +64,7 @@ def test_chapter_extraction_through_the_adapter(adapter, site, probe):
     assert len(chapter.body.blocks) > 10
     assert chapter.body.author_notes, "author asides must be part of the chapter"
     assert not any(ln.startswith("　") for ln in chapter.text.splitlines()), "indent transform"
-    assert "<p>" not in chapter.text and "href=" not in chapter.text  # tags are gone
+    assert "<p>" not in chapter.text and "href=" not in chapter.text
     assert chapter.metadata["adapter"] == "shape_a@1.0.0"
     names = [t["name"] for t in chapter.metadata["transforms"]]
     assert "strip_ideographic_indent" in names and "crlf_to_lf" in names
@@ -91,8 +84,6 @@ def test_bulk_links_are_discovered_not_constructed(adapter, site, probe):
         links = adapter.bulk_links(fetch, probe.meta)
     assert len(links) == 2
     assert all("pass=" in link.url for link in links), "the per-novel token must come from the page"
-    # The mock keeps each original download host as the first path segment, so the adapter
-    # is still choosing between two distinct mirrors while nothing leaves the box.
     assert {link.url.split("/")[3] for link in links} == {"dl-one.example", "dl-two.example"}
 
     site.faults["no_bulk_link"] = True
@@ -109,7 +100,6 @@ def test_bulk_download_is_one_request_and_decodes_gb18030(adapter, site, probe):
     assert hashlib.sha256(bulk.raw).hexdigest() == hashlib.sha256(site.bulk_bytes()).hexdigest(), (
         "what the store keeps is what the site sent, byte for byte"
     )
-    # one landing page + one file, never 61 chapter requests
     assert len([p for p in site.paths_seen() if "doaction" in p]) == 1
     assert any(f"dl-{BOOK}" in p for p in site.paths_seen())
 
@@ -147,7 +137,7 @@ def test_cross_check_is_clean_on_shape_a_and_catches_a_mismatch(adapter, site, p
         bulk = adapter.bulk(fetch, probe.meta)
     assert cross_check(probe, bulk) == []
 
-    site.faults["drop_chapter"] = 5  # the index list loses a chapter
+    site.faults["drop_chapter"] = 5
     with HttpFetcher() as fetch:
         moved = adapter.probe(fetch, site.url(f"/read/{BOOK}/2.html"))
         bulk2 = adapter.bulk(fetch, moved.meta)
@@ -170,8 +160,6 @@ def test_bot_wall_surfaces_as_blocked(adapter, site, probe):
 
 
 def test_shape_a_proves_the_url_offset_rule(adapter, probe):
-    """The URL number is exactly chapter number + 1 here. If a mirror ever stops doing that,
-    the adapter warns instead of quietly mis-ordering 61 chapters."""
     assert probe.warnings == ()
     for ref in probe.numbered[:5]:
         url_num = int(ref.url.rsplit("/", 1)[1].split(".")[0])
@@ -193,16 +181,11 @@ def test_adapter_has_no_network_of_its_own(adapter):
     for forbidden in ("import httpx", "import socket", "import requests", "urlopen"):
         assert forbidden not in src
     with pytest.raises(TypeError):
-        adapter.probe()  # no fetcher -> cannot even start
+        adapter.probe()
 
 
 def test_the_generator_and_the_adapter_agree_without_a_server():
-    """The pair is the fixture, so agreement is checked directly: same seed, same bytes, same parse.
-
-    A generator that changed shape without the adapter noticing would keep passing every test above,
-    because the mock and the adapter would have drifted together — this is the one assertion that looks
-    at the pages rather than at the HTTP round trip.
-    """
+    """The pair is the fixture, so agreement is checked directly: same seed, same bytes, same parse."""
     from test.mocks.synthetic_site import pilot_like
 
     site = pilot_like(book_id=BOOK)

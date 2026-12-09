@@ -1,10 +1,4 @@
-"""The one HTTP server the three mocks share.
-
-A client that hangs up mid-response (a TestClient closing a stream, a socket we abandon
-when a test ends) makes BaseHTTPRequestHandler print a traceback to stderr. That noise
-hides real failures in a test run, and none of it means anything: a dropped connection is
-what tests do to servers.
-"""
+"""The one HTTP server the three mocks share."""
 
 from __future__ import annotations
 

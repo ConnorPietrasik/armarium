@@ -1,9 +1,4 @@
-"""The entrypoint as a real process: roles, binds, refusal to run open, clean stop.
-
-Nothing here mocks uvicorn. `python -m app.main` is what the container's CMD is, so this
-is the only place that proves the two listeners come up, that dev mode is loopback-only,
-and that a stop request leaves the queue in a state another worker can pick up.
-"""
+"""The entrypoint as a real process: roles, binds, refusal to run open, clean stop."""
 
 from __future__ import annotations
 
@@ -28,8 +23,6 @@ def free_port() -> int:
 
 
 def two_ports() -> tuple[int, int]:
-    """Two ports that are free *together*: the listeners are adjacent by convention, and
-    picking one and adding 1 can collide with something already bound."""
     first = free_port()
     with socket.socket() as probe:
         try:
@@ -62,9 +55,6 @@ def spawn(
 ) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-m", "app.main", "--role", role],
-        # cwd, not REPO: the app loads `.env` from its working directory, so a developer's
-        # real .env (edge key, store prefix, VM address) would silently become the test's
-        # configuration and the failures would make no sense. PYTHONPATH carries the import.
         cwd=str(tmp_path),
         env=env_for(tmp_path, port, submit_port, **over),
         stdout=subprocess.PIPE,
@@ -103,9 +93,6 @@ def wait_machine(url: str, proc: subprocess.Popen, token: str, deadline: float =
 
 
 def stop(proc: subprocess.Popen, sig=signal.SIGTERM) -> tuple[int, str]:
-    """Returns (returncode, output). uvicorn dies *of* SIGTERM (-15, i.e. 143 to a shell)
-    instead of exiting 0, which is what a supervisor expects. A hang or a traceback is
-    the failure this looks for."""
     proc.send_signal(sig)
     try:
         code = proc.wait(timeout=25)
@@ -137,11 +124,6 @@ def test_all_role_serves_ui_and_submit_on_two_ports(tmp_path):
         assert httpx.get(f"http://127.0.0.1:{port}/api/novels", timeout=5).json() == []
         assert httpx.get(f"http://127.0.0.1:{port}/static/style.css", timeout=5).status_code == 200
 
-        # the submit listener speaks the machine protocol and nothing else
-        # The port is `submit`, never `port + 1`: two_ports() proves two ports are free *together*
-        # and its fallback returns a non-adjacent pair, so the adjacency convention is a preference
-        # this test's environment does not control. Hardcoding +1 made `make integration` red on any
-        # run where the neighbour was busy, with a connection refused on a port nothing owns.
         assert httpx.get(f"http://127.0.0.1:{submit}/machine/healthz", timeout=5).status_code == 401
         r = httpx.post(f"http://127.0.0.1:{submit}/machine/scrape", json={}, timeout=5)
         assert r.status_code == 401, "an unauthenticated scrape submission is refused"
@@ -173,14 +155,7 @@ def test_refuses_a_public_bind_without_the_edge_key(tmp_path):
 
 
 def test_refuses_a_wildcard_bind_when_a_guest_is_configured(tmp_path):
-    """The guest is told to submit to the address this process binds, and `0.0.0.0` cannot travel.
-
-    Typing `http://0.0.0.0:8791` inside the guest reaches the guest's own door, so a box bound to
-    everything dispatches work that can never come back: every scrape and every chapter fails as
-    "submit failed: connection refused" on a host whose listener is up, whose `/healthz` answers, and
-    whose doctor says the guest is healthy. Starting anyway would be starting to fail later, somewhere
-    else, with a setting two machines away from the message.
-    """
+    """The guest is told to submit to the address this process binds, and `0.0.0.0` cannot travel."""
     port, submit = two_ports()
     proc = spawn(
         tmp_path,
@@ -201,8 +176,6 @@ def test_refuses_to_start_without_db_and_store(tmp_path):
     env.pop("ARMARIUM_DB"), env.pop("ARMARIUM_STORE")
     proc = subprocess.Popen(
         [sys.executable, "-m", "app.main", "--role", "ui"],
-        # not REPO: the app would find the developer's real .env there and happily start
-        # with its database path, and this test is about what happens when there is none
         cwd=str(tmp_path),
         env=env,
         stdout=subprocess.PIPE,
@@ -237,14 +210,7 @@ def test_worker_finishes_the_job_in_hand_then_leaves(tmp_path):
 
 
 def test_all_role_runs_the_queue_loop_too(tmp_path):
-    """The container's command has to *work*, not merely serve.
-
-    `--role all` used to start two listeners and no worker, so a deployment that did not also run
-    `--role worker` accepted novels, queued every chapter, translated nothing, and showed a healthy
-    operations screen the whole time. Nothing in the suite noticed, because nothing asked the process
-    whether anybody was inside it. This asks twice: first that the loop reports a heartbeat, then that
-    it actually claims a row a stranger put in the queue.
-    """
+    """The container's command has to *work*, not merely serve."""
     port, submit = two_ports()
     proc = spawn(tmp_path, "all", port, submit)
     try:
@@ -260,11 +226,7 @@ def test_all_role_runs_the_queue_loop_too(tmp_path):
 
 
 def enqueue_from_outside(db_path: Path, type_: str) -> None:
-    """Put a row in the queue the way any client would: over the database, from another process.
-
-    A `translate` with no chapter is deliberate — the handler closes it as failed without reaching for
-    a VM, a model or a site, so the test proves claiming and closing and nothing else.
-    """
+    """Put a row in the queue the way any client would: over the database, from another process."""
     with sqlite3.connect(db_path, timeout=30) as conn:
         conn.execute(
             "insert into jobs(type, payload_json, priority, state, created_at) "
@@ -306,8 +268,6 @@ def wait_worker_heartbeat(url: str, proc: subprocess.Popen, deadline: float = 40
 
 
 def test_a_listener_that_cannot_bind_takes_the_process_down(tmp_path):
-    """Silently serving only the UI, while the VM has nowhere to submit to, is the failure
-    mode worth being loud about."""
     port, submit = two_ports()
     with socket.socket() as hog:
         hog.bind(("127.0.0.1", submit))
@@ -320,13 +280,7 @@ def test_a_listener_that_cannot_bind_takes_the_process_down(tmp_path):
 
 
 def test_a_slow_vm_call_does_not_stop_the_ui(tmp_path):
-    """A slow site must not take the interface down with it.
-
-    `async def` plus a blocking call is the trap: the handler awaits nothing, so the event
-    loop is the caller and the entire app — the reading view, the queue, the SSE ticker —
-    freezes for as long as the scraper VM takes to answer. This spawns the real process,
-    points it at a VM that sleeps, and asks /healthz to answer while the probe is in
-    flight."""
+    """A slow site must not take the interface down with it."""
     import json
     import threading
     import time
@@ -361,8 +315,6 @@ def test_a_slow_vm_call_does_not_stop_the_ui(tmp_path):
     threading.Thread(target=vm.serve_forever, daemon=True).start()
 
     submit = free_port()
-    # the app talks to the VM at ARMARIUM_VM_IP:ARMARIUM_PORT, so the stub has to own that
-    # number on a different loopback address while the UI owns it on 127.0.0.1
     proc = spawn(tmp_path, "ui", vm_port, submit, ARMARIUM_VM_IP="127.0.0.2")
     try:
         wait_http(f"http://127.0.0.1:{vm_port}/healthz", proc)

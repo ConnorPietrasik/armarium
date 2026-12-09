@@ -1,9 +1,4 @@
-"""HTML -> block extraction with stdlib only.
-
-All scraped HTML is untrusted input (DESIGN trust boundary #1): tags are dropped
-here and only the extracted text is ever rendered by the UI. The "view raw" screen
-is served text/plain by the app for the same reason.
-"""
+"""HTML -> block extraction with stdlib only."""
 
 from __future__ import annotations
 
@@ -19,7 +14,7 @@ _BLOCK_KINDS = ("para", "author_note")
 
 @dataclass(frozen=True)
 class Block:
-    kind: str  # para | author_note
+    kind: str
     text: str
 
 
@@ -42,9 +37,6 @@ class ExtractedBody:
         return sum(len(b.text) for b in self.blocks)
 
     def markdown(self) -> str:
-        """The stored extracted text. Author notes are markdown-quoted, which is both
-        what the reader renders distinctly and what the translator contract says to
-        preserve paragraph-for-paragraph."""
         out = []
         for b in self.blocks:
             body = "\n".join(f"> {ln}" if ln else ">" for ln in b.text.split("\n"))
@@ -65,11 +57,7 @@ def parse_markdown(md: str) -> list[Block]:
 
 
 class _TargetExtractor(HTMLParser):
-    """Captures the inner content of one element (matched by tag + attribute subset).
-
-    Nesting is tracked for the target tag only — enough for the <span id="Content">
-    shape this site family uses, and it keeps <p>/<br> as paragraph boundaries.
-    """
+    """Captures the inner content of one element (matched by tag + attribute subset)."""
 
     def __init__(self, tag: str, attrs: dict[str, str]) -> None:
         super().__init__(convert_charrefs=True)
@@ -109,7 +97,7 @@ class _TargetExtractor(HTMLParser):
             self._depth -= 1
             if self._depth == 0:
                 self._flush()
-                self.found = -1  # done; stop capturing, keep parsing harmlessly
+                self.found = -1
             return
         if self._depth > 0 and self._skip == 0 and tag in ("p", "div", "li", "h1", "blockquote"):
             self._flush()
@@ -132,16 +120,12 @@ def extract_blocks(
     attrs: Sequence[tuple[str, str]] = (("id", "Content"),),
     heading_attrs: Sequence[tuple[str, str]] = (("id", "BookName"),),
     author_note_markers: Sequence[str] = AUTHOR_NOTE_MARKERS,
-    note_policy: str = "to_end",  # to_end | para | none
+    note_policy: str = "to_end",
 ) -> ExtractedBody:
-    """Pull the chapter body out of a page. title comes from the heading element when
-    there is one (the pilot page repeats it as the first <p>, which is a declared
-    strip_duplicate_title transform, not something to fix by hand here)."""
     p = _TargetExtractor(tag, dict(attrs))
     p.feed(html)
     paras = p.paras if p.found == -1 else []
     if p.found is False:
-        # Selector absent: a site change or a bot wall, never a silent empty chapter.
         raise ExtractError(f"no <{tag} {' '.join(f'{k}={v!r}' for k, v in attrs)}> in page")
 
     title = _heading(html, heading_attrs) or _heading(html, (("id", "BookName"),))
@@ -150,7 +134,7 @@ def extract_blocks(
     seen_note = False
     for i, text in enumerate(paras):
         if title and i == 0 and text.replace("　", "").strip() == title.replace("　", "").strip():
-            continue  # duplicated title <p>
+            continue
         if note_policy != "none" and any(text.replace("　", "").startswith(m) for m in author_note_markers):
             seen_note = True
         if (
@@ -177,11 +161,7 @@ def blocks_from_text(
     author_note_markers: Sequence[str] = AUTHOR_NOTE_MARKERS,
     note_policy: str = "to_end",
 ) -> ExtractedBody:
-    """Same block shape as extract_blocks(), from already-plain text (a bulk TXT chapter).
-
-    Both fetch tiers must produce identical shapes or the bulk/per-chapter cross-check
-    compares a quote-marked note against an unmarked one and reports a false anomaly.
-    """
+    """Same block shape as extract_blocks(), from already-plain text (a bulk TXT chapter)."""
     paras = [ln.strip() for ln in text.split("\n") if ln.strip()]
     blocks: list[Block] = []
     seen_note = False
@@ -208,12 +188,7 @@ def _heading(html: str, attrs: Sequence[tuple[str, str]]) -> str | None:
 
 
 def normalize_body(body: ExtractedBody, steps: Sequence[Step]) -> tuple[ExtractedBody, list[dict]]:
-    """Apply an adapter's declared transforms to an extracted body.
-
-    Transforms are declared against the extracted text (the stored artifact), and the
-    applied list is what goes into chapter_revisions.fetch_metadata_json, so a chapter
-    can always be re-derived and a cleaning bug is auditable.
-    """
+    """Apply an adapter's declared transforms to an extracted body."""
     from app.text.normalize import apply_steps
 
     norm = apply_steps(body.markdown(), steps)
@@ -227,8 +202,6 @@ def page_text(html: str) -> str:
 
 
 def page_signals(html: str) -> dict:
-    """Cheap shape fingerprints, kept in revision metadata so an adapter breakage is
-    visible as a signal delta instead of a mysterious empty chapter."""
     return {
         "p_count": len(re.findall(r"<p\b", html, re.I)),
         "has_content_span": 'id="Content"' in html,

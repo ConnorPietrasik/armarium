@@ -1,12 +1,4 @@
-"""Whole-novel TXT splitting.
-
-The bulk tier exists because one file request replaces ~60 chapter requests
-(politeness). It is also a different document than the web page: it carries a header
-block (title / author / blurb / tags) and author post-series notes. Splitting keeps
-those as records instead of discarding them as garbage, and every chapter it yields
-carries the declared transforms so the bulk/per-chapter cross-check is comparing the
-same shape.
-"""
+"""Whole-novel TXT splitting."""
 
 from __future__ import annotations
 
@@ -16,7 +8,6 @@ from dataclasses import dataclass, field
 from app.text.html_extract import blocks_from_text
 from app.text.numerals import ChapterTitle, parse_chapter_title
 
-# A chapter heading is a whole line: "第1章 痴猫说梦" (nothing else on the line).
 HEADING = re.compile(r"^\s*(第\s*[0-9〇零一二三四五六七八九十百千万亿萬]+\s*[章节节].{0,60})$")
 
 _META_KEYS = ("内容标签", "主角", "配角", "其它", "其他", "阅读指南", "一句话简介", "立意")
@@ -27,9 +18,9 @@ class SplitChapter:
     number: int | None
     title: str
     kind: str
-    body: str  # paragraphs, LF, still carrying U+3000 indent (transforms are declared later)
+    body: str
     marker_line: str
-    offset: int  # char offset of the heading in the decoded file
+    offset: int
 
     def parsed(self) -> ChapterTitle:
         return ChapterTitle(self.number, self.kind, self.title, self.marker_line)
@@ -79,12 +70,9 @@ def parse_header(header: str) -> tuple[dict[str, str], str]:
 
 
 def split_bulk(text: str) -> BulkDoc:
-    """Split a whole-novel TXT into chapters. Chapters run to the next heading, so an
-    author's post-series note after the last chapter stays inside the last chapter
-    (marked as an author note by the caller's declared transforms)."""
     lines = text.split("\n")
     cuts: list[tuple[int, str]] = []
-    pos = 0  # index into lines
+    pos = 0
     for pos, ln in enumerate(lines):
         if HEADING.match(ln):
             cuts.append((pos, ln.strip()))
@@ -97,7 +85,7 @@ def split_bulk(text: str) -> BulkDoc:
 
     chapters: list[SplitChapter] = []
     unparsed: list[str] = []
-    char_off: list[int] = []  # char offset of each line's start
+    char_off: list[int] = []
     acc = 0
     for ln in lines:
         char_off.append(acc)

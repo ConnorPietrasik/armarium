@@ -1,11 +1,4 @@
-"""The pinned environment, checked against what the project declares it needs.
-
-`constraints.txt` exists because the ranges in pyproject.toml are a statement of what the app *accepts*
-and a deployment needs to know what was *tested*: `pip install -e .` on the server the week of the first
-deploy pulls whatever is newest, and a FastAPI/Starlette minor that changes ASGI internals is a bad thing
-to discover there. The file is only worth having if it cannot quietly stop covering the dependencies,
-which is what these tests are.
-"""
+"""The pinned environment, checked against what the project declares it needs."""
 
 from __future__ import annotations
 
@@ -43,9 +36,6 @@ def test_every_declared_dependency_is_pinned():
 
 
 def test_the_constraints_file_installs_nothing_editable():
-    """A constraint that points at a git checkout makes the "reproducible" environment depend on a repo
-    state the file cannot describe, and `pip` refuses `-e` in a constraints file anyway."""
-    # only the pins themselves: the header explains why the file exists by naming `pip install -e .`
     body = "\n".join(
         line
         for line in (REPO / "constraints.txt").read_text(encoding="utf-8").splitlines()

@@ -1,11 +1,4 @@
-"""A piece of the image build, run for real — against a fake images directory.
-
-`deploy/guest/build.sh` cannot be exercised offline: it needs root, a loop mount, ten minutes and a
-network. The pruning step at the end can, and it is the one part of the build that *destroys* something,
-so it is extracted from the script by its heredoc marker and executed here. Extraction rather than
-duplication matters: a test of a copy of the prune logic passes while the real one deletes the wrong
-image.
-"""
+"""A piece of the image build, run for real — against a fake images directory."""
 
 from __future__ import annotations
 
@@ -55,8 +48,6 @@ def run_gate(pkglist: Path) -> subprocess.CompletedProcess:
     )
 
 
-# The build script's own tool list, checked so that a machine without qemu answers `skip` rather than
-# passing or failing a test that never got as far as the thing it is testing.
 BUILD_TOOLS = (
     "qemu-img",
     "rsync",
@@ -76,7 +67,7 @@ VERSIONS = ("0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4")
 def build_env(tmp_path: Path, **overrides) -> Path:
     """A guest-build env file with the four wiring names present and the two secrets as given."""
     values = {
-        "ARMARIUM_VM_IP": "192.0.2.91",  # TEST-NET-3: an address a test is allowed to name
+        "ARMARIUM_VM_IP": "192.0.2.91",
         "ARMARIUM_OPS_SUBNET": "192.0.2.0/24",
         "ARMARIUM_GUEST_PORT": "8790",
         "ARMARIUM_SUBMIT_PORT": "8791",
@@ -105,13 +96,7 @@ def run_build(env: Path) -> subprocess.CompletedProcess:
     not all(shutil.which(t) for t in BUILD_TOOLS), reason="the build script's tools are absent"
 )
 def test_the_build_refuses_to_bake_an_empty_machine_token(tmp_path):
-    """A blank secret in a fresh .env is the default state, and an image baked with it is a brick.
-
-    The machine token cannot be pushed into a running guest the way the allowlist and the router exception
-    are: it is the credential those pushes are authenticated with. So a guest built with `ARMARIUM_SUBMIT_TOKEN=`
-    blank exits at startup, the app's submit listener answers 403 to everything, and the only repair is a
-    full rebuild — which is why the build says no rather than the doctor saying it afterwards.
-    """
+    """A blank secret in a fresh .env is the default state, and an image baked with it is a brick."""
     out = run_build(build_env(tmp_path, ARMARIUM_SUBMIT_TOKEN=""))
     assert out.returncode != 0
     assert "ARMARIUM_SUBMIT_TOKEN" in out.stderr and "FATAL" in out.stderr, out.stderr
@@ -131,12 +116,7 @@ def test_the_build_refuses_to_bake_an_empty_model_key(tmp_path):
     not all(shutil.which(t) for t in BUILD_TOOLS), reason="the build script's tools are absent"
 )
 def test_a_complete_env_reaches_the_privilege_check_not_the_secret_check(tmp_path):
-    """The ordering is the point: configuration faults are found before root is demanded.
-
-    A script that checks `EUID` first makes an operator become root to learn their .env was blank, and it
-    cannot be tested from an ordinary shell at all. With every secret present an unprivileged run gets
-    exactly one complaint, and it is the one about loop devices.
-    """
+    """The ordering is the point: configuration faults are found before root is demanded."""
     out = run_build(build_env(tmp_path))
     assert "FATAL" not in out.stderr, out.stderr
     if os.geteuid() != 0:
@@ -187,7 +167,6 @@ def test_the_newest_two_survive_and_the_rest_go_together(tmp_path, prune_script)
     assert len(left) == 2, out
     assert newest.name in left
     assert "images pruned: " in out and out.count("armarium-guest") >= 3, out
-    # a disk is never left without its kernel: the whole set goes, or none of it
     for disk in images.glob("*.qcow2"):
         stem = disk.name[: -len(".qcow2")]
         assert (images / f"{stem}.vmlinuz").exists(), f"{stem} lost its kernel but kept its disk"
@@ -196,8 +175,6 @@ def test_the_newest_two_survive_and_the_rest_go_together(tmp_path, prune_script)
 
 
 def test_an_image_a_domain_still_names_is_never_deleted(tmp_path, prune_script):
-    """Rule 26's stale registered definition is exactly the case: the operator has not undefined it yet,
-    and pruning the file it points at turns the next `virsh start` into 'Cannot access storage file'."""
     images = tmp_path / "images"
     images.mkdir()
     disks = [publish(images, v, age_days=float(len(VERSIONS) - i)) for i, v in enumerate(VERSIONS)]
@@ -213,8 +190,6 @@ def test_an_image_a_domain_still_names_is_never_deleted(tmp_path, prune_script):
 
 
 def test_the_script_tolerates_no_domain_xml_and_no_registered_guest(tmp_path, prune_script):
-    """The build runs on a box with no guest defined at all, and it must not fail at the last step after
-    spending ten minutes building the disk."""
     images = tmp_path / "images"
     images.mkdir()
     for i, v in enumerate(VERSIONS):
@@ -225,15 +200,7 @@ def test_the_script_tolerates_no_domain_xml_and_no_registered_guest(tmp_path, pr
 
 
 # ── the manifest describes the disk, or the build stops ────────────────────────
-# Until 2026-12-09 the manifest of every image this script ever built recorded the *build host's*
-# package list. Step 6 unmounts the disk before the manifest is written, so the line that copied
-# `/tmp/pkglist.txt` out of it always failed, and its `|| pacman -Qq` fallback answered with this
-# machine's own packages. The 0.2.6 manifest therefore contains `plasma-workspace`, `firefox` and
-# `kdeconnect` and does not contain `linux`, `nodejs`, `npm` or `python-httpx` — and the manifest is
-# the file `pins.json` calls "the complete dependency record", so nothing above it could tell.
 
-# The 0.2.6 manifest, reduced to the shape that made the lie visible: a desktop and none of the four
-# pinned packages a headless build host would not already have.
 BUILD_HOST_LIST = ["base", "bash", "curl", "fd", "firefox", "kdeconnect", "plasma-workspace", "nftables"]
 
 
@@ -279,10 +246,7 @@ def test_the_image_list_is_copied_out_while_the_disk_is_still_mounted():
 
 
 def test_the_build_never_records_the_build_hosts_own_package_list():
-    """`pacman -Qq` is legal inside the chroot and a lie outside it.
-
-    Comments are excluded because the comment that explains this bug quotes the command it forbids.
-    """
+    """`pacman -Qq` is legal inside the chroot and a lie outside it."""
     shell = outside("CHROOT", BUILD.read_text(encoding="utf-8"))
     assert "pacman -Qq" not in shell, "build.sh reads the host's package list somewhere"
     assert "pacman -Qq" in "\n".join(heredocs("CHROOT")), "the chroot no longer records what it installed"

@@ -1,16 +1,4 @@
-"""Translation model transport: one OpenAI-compatible endpoint, configured in Settings.
-
-Rules that come straight from DESIGN:
-* the app never touches GPU allocation and never falls back to another endpoint — if
-  the configured base URL does not serve the configured model, the jobs stay ready and
-  the reason is shown in the UI;
-* preflight = GET /models asserting the model is present + one measured translation
-  latency, run before a batch, not on every chapter;
-* tokens_in/tokens_out are returned so the caller can count them. Nothing enforces them.
-
-The key is an env-var *name* in settings (default ARMARIUM_LLM_API_KEY, a copy of
-OMNISSIAH_API_KEY) — the secret itself never lives in the DB.
-"""
+"""Translation model transport: one OpenAI-compatible endpoint, configured in Settings."""
 
 from __future__ import annotations
 
@@ -25,14 +13,8 @@ RETRY_STATUS = (429, 500, 502, 503)
 
 PREFLIGHT_PROMPT = "Translate literally, keep meaning: 他走了。"
 
-# What a router that does not advertise a window is assumed to have, so a request can
-# still name a real number: sending no max_tokens is not "uncapped", OpenAI-compatible
-# servers apply a tiny default of their own (vLLM: 16), which cuts answers off far
-# harder than stating the window does.
 DEFAULT_CONTEXT_WINDOW = 250_000
 
-# How to tell an OpenAI-compatible router "do not think on this call". Both dialects are
-# sent because routers disagree about which one they read; this router honors both.
 THINKING_OFF: dict[str, Any] = {
     "chat_template_kwargs": {"enable_thinking": False},
     "reasoning_effort": "none",
@@ -52,15 +34,6 @@ class LLModelError(RuntimeError):
         self.reason, self.status, self.retryable = reason, status, retryable
 
 
-#: Every role the app may run, so a typo in `provider.roles` cannot silently give one role a
-#: different window or model (`_role_overrides` drops unknown roles), and so preflight can name the
-#: role that asked for a model the router does not serve.
-#:
-#: This list and `translate_contract.ROLE_OUTPUTS` have to say the same thing, and `make check` says
-#: so: a role here with no agent role behind it is configurable in Settings, checked by preflight,
-#: and never called — the operator believes they have configured something. `synopsis` used to be on
-#: this list; it has no brief and no job type, so it went with the completion path rather than
-#: staying as a role that could be set but never run.
 ROLES = (
     "translator",
     "reviewer",
@@ -69,26 +42,16 @@ ROLES = (
     "adapter_drafter",
     "adapter_reviewer",
 )
-# The four keys a role may differ on, and nothing else (rule: models are per role, everything else
-# is shared). `runtime` used to be here; a role is always a `pi` run in the scraper VM now, so there
-# is no second way to be run and no setting that can quietly choose it.
 ROLE_KEYS = ("model", "base_url", "thinking", "max_output_tokens")
 
 
 def _role_overrides(value) -> dict[str, dict]:
-    """Filter role overrides to the roles that exist and the keys that mean something.
-
-    A misspelled role is dropped rather than honoured: kept, it would sit unused forever and
-    read on screen as if the override had taken effect, which is worse than it not being
-    there at all.
-    """
+    """Filter role overrides to the roles that exist and the keys that mean something."""
     out: dict[str, dict] = {}
     for role, over in (value or {}).items():
         if role not in ROLES:
             continue
         if isinstance(over, str):
-            # "translator": "Qwen4-35B" is the shorthand anyone would write by hand in the
-            # settings JSON; dropping it for the shape of a dict would be its own trap
             over = {"model": over}
         if not isinstance(over, dict):
             continue
@@ -112,30 +75,15 @@ class Provider:
     base_url: str
     model: str
     api_key_env: str = "ARMARIUM_LLM_API_KEY"
-    timeout_s: float = 1800.0  # 0 = no client timeout: let the model take as long as it needs
+    timeout_s: float = 1800.0
     extra_headers: dict[str, str] = field(default_factory=dict)
     concurrency: int = 3
     run_window: dict | None = None
     retries: int = 3
-    # Reasoning control, measured against the real router on a chapter-length task:
-    #   off  — send enable_thinking:false + reasoning_effort:"none" (16 s, clean answer)
-    #   auto — send nothing; if the model spends the whole budget thinking, retry once
-    #          with thinking off and say so on the chapter
-    #   on   — send nothing and let it think (this router used 40 000/40 000 tokens on one
-    #          chapter and still returned no text; thinking_budget was ignored outright)
     thinking: str = "auto"
     extra_body: dict[str, Any] = field(default_factory=dict)
-    # Output budget = whatever the model's own context window leaves free, unless the
-    # operator names a number. This is not a cost control: it is what makes the request
-    # able to finish. `context_window` is filled from the router's own /models answer at
-    # preflight when it advertises one.
     max_output_tokens: int | None = None
     context_window: int | None = None
-    # Per-role overrides: `{"translator": {"model": "Qwen4-35B"}, "reviewer": {"model":
-    # "Qwen3.8-27B"}}`. Which model answers is a per-role call; what the role is shown, how
-    # big its ask is and how it is retried are shared, so an override cannot quietly give one
-    # role a smaller window or a different politeness. The api key still comes from the one
-    # env var named above.
     roles: dict[str, dict] = field(default_factory=dict)
 
     @classmethod
@@ -165,7 +113,6 @@ class Provider:
         over = self.roles.get(role or "") or {}
         if not over:
             return self
-        # roles is emptied on the copy: two overrides must not stack into a third thing
         return replace(self, roles={}, **over)
 
     def models_in_use(self) -> dict[str, str]:
@@ -173,9 +120,6 @@ class Provider:
         return {role: self.for_role(role).model for role in ROLES}
 
     def body_for(self, max_tokens: int, temperature: float, *, thinking_off: bool = False) -> dict[str, Any]:
-        """The request body. `thinking_off` is used when the provider says off, when a
-        probe measures latency (a reasoning pass would make the number meaningless), and
-        when an "auto" call has to be rescued mid-flight."""
         body: dict[str, Any] = {"max_tokens": max_tokens, "temperature": temperature}
         body.update(self.extra_body)
         if thinking_off:
@@ -208,7 +152,7 @@ class Completion:
     finish_reason: str = ""
     reasoning_tokens: int = 0
     note: str = ""
-    budget: int = 0  # the output budget the request actually asked for
+    budget: int = 0
 
 
 @dataclass
@@ -218,8 +162,6 @@ class PreflightResult:
     models: tuple[str, ...] = ()
     latency_ms: int | None = None
     checked_at: float = 0.0
-    # which model each role will actually call, so the UI can show the split rather than
-    # one model name standing in for four
     roles: dict[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -236,9 +178,6 @@ class PreflightResult:
 class LLM:
     def __init__(self, provider: Provider, client: httpx.Client | None = None) -> None:
         self.provider = provider
-        # timeout_s = 0 means no client timeout at all. A model that thinks before it
-        # translates can hold a request open longer than any number this repo could pick,
-        # and the wrong number here kills a chapter that was going to answer.
         self._client = client or httpx.Client(timeout=None if provider.timeout_s <= 0 else provider.timeout_s)
 
     def close(self) -> None:
@@ -253,19 +192,11 @@ class LLM:
         return h
 
     def output_budget(self, prompt_chars: int, prov: Provider | None = None) -> int:
-        """Ask for everything the window leaves free.
-
-        There is no per-role cap in this app: a request that cannot hold the answer turns
-        into a clipped JSON document, and a clipped review is worse than no review. The
-        number still has to be *named* (servers apply a 16-token default when you omit
-        it), so it is derived from the model's advertised window minus the prompt.
-        """
+        """Ask for everything the window leaves free."""
         prov = prov or self.provider
         if prov.max_output_tokens:
             return prov.max_output_tokens
         window = prov.context_window or DEFAULT_CONTEXT_WINDOW
-        # CJK-dense source runs close to one token per character, so budget the prompt
-        # pessimistically and keep the response's own framing out of the way.
         prompt_estimate = prompt_chars + 2048
         return max(1024, window - prompt_estimate)
 
@@ -295,8 +226,6 @@ class LLM:
 
     @staticmethod
     def _model_items(data: Any) -> list[dict]:
-        """The /models list as records. Routers return objects (vLLM: id + max_model_len)
-        or bare strings (some proxies), and the window is only in the object form."""
         items = data.get("data", data if isinstance(data, list) else [])
         out: list[dict] = []
         for it in items:
@@ -310,11 +239,7 @@ class LLM:
         return out
 
     def preflight(self, *, probe: str = PREFLIGHT_PROMPT) -> PreflightResult:
-        """Assert the configured model is actually loaded here, then measure latency.
-
-        A wrong model name is the most common operator mistake and it must be loud, not
-        a silently different translation quality.
-        """
+        """Assert the configured model is actually loaded here, then measure latency."""
         ts = time.time()
         if not self.provider.base_url or not self.provider.model:
             return PreflightResult(False, "provider base_url/model not configured", checked_at=ts)
@@ -329,7 +254,6 @@ class LLM:
             if str(d.get("id")) == self.provider.model:
                 win = d.get("max_model_len") or d.get("context_length") or d.get("max_context_length")
                 if win:
-                    # Trust the router's own number over the configured one.
                     self.provider.context_window = int(win)
         wanted = {role: m for role, m in self.provider.models_in_use().items() if m}
         missing = sorted({m for m in wanted.values() if m not in models})
@@ -337,8 +261,6 @@ class LLM:
             if len(wanted) == 1:
                 return PreflightResult(False, f"model {missing[0]!r} not served here", models, checked_at=ts)
             who = ", ".join(f"{r}={m}" for r, m in sorted(wanted.items()) if m in missing)
-            # A role override with a typo in it must not surface as mysteriously worse
-            # translation on the first chapter: this is the loud place for it.
             return PreflightResult(
                 False,
                 f"model {missing[0]!r} not served here (wanted by: {who})",
@@ -347,8 +269,6 @@ class LLM:
             )
         try:
             c = self.chat([{"role": "user", "content": probe}], max_tokens=256, thinking="off")
-            # A probe that has to think is measuring the wrong thing, so it always asks
-            # for no thinking; and if the router cannot answer *that*, it is not usable.
         except LLModelError as e:
             return PreflightResult(False, f"probe call failed: {e.reason}", models, checked_at=ts)
         return PreflightResult(True, "ok", models, c.latency_ms, ts, roles=wanted)
@@ -356,11 +276,7 @@ class LLM:
     def _post_once(
         self, payload: dict[str, Any], prov: Provider | None = None
     ) -> tuple[str, dict, str, int, str]:
-        """One POST, translated into (content, usage, finish_reason, reasoning_tokens, model).
-
-        Returns even when the content is empty: deciding what an empty answer *means*
-        belongs in chat(), which knows what budget it asked for.
-        """
+        """One POST, translated into (content, usage, finish_reason, reasoning_tokens, model)."""
         prov = prov or self.provider
         r = self._client.post(prov.completions_url, json=payload, headers=self._headers(prov))
         if r.status_code in RETRY_STATUS:
@@ -386,9 +302,6 @@ class LLM:
     def _post(
         self, payload: dict[str, Any], prov: Provider | None = None
     ) -> tuple[str, dict, str, int, str, int]:
-        """POST with the transport retries: 429/5xx and connection errors only, with
-        backoff. A reasoning-budget problem is not a transport problem and never
-        re-enters this loop."""
         prov = prov or self.provider
         last: LLModelError | None = None
         for attempt in range(prov.retries + 1):
@@ -417,16 +330,8 @@ class LLM:
         thinking: str | None = None,
         role: str | None = None,
     ) -> Completion:
-        """One completion. `thinking="off"` is for latency probes only.
-
-        Reasoning models are the normal case here, not the exotic one: when the thinking
-        eats the whole output budget the router answers 200 with empty content, and that
-        is handled here rather than in every caller — cap the thinking, then widen the
-        budget once, then fail with something an operator can act on.
-        """
+        """One completion. `thinking="off"` is for latency probes only."""
         prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
-        # The role decides which model answers. Everything below uses that provider, so a
-        # role override cannot end up with the base provider's budget, retries or thinking.
         prov = self.provider.for_role(role)
         budget = max_tokens or prov.max_output_tokens or self.output_budget(prompt_chars, prov)
         thinking_off = prov.asks_for_no_thinking() or thinking == "off"
@@ -452,9 +357,6 @@ class LLM:
                     budget=budget,
                 )
             if finish == "length" and prov.thinking == "auto" and not thinking_off:
-                # It wrote its whole answer into its thinking. Ask once without thinking
-                # and leave a note: the operator must be able to see which chapters were
-                # translated that way, because it is a different model behaviour.
                 thinking_off, rescued = (
                     True,
                     (
@@ -463,8 +365,6 @@ class LLM:
                     ),
                 )
                 continue
-            # No "double the budget" retry: the first ask already named the whole window,
-            # so a second one would be a bigger lie, not a bigger budget.
             raise LLModelError(
                 "model returned no text: reasoning filled the output budget "
                 f"({budget} tokens, finish={finish or 'unknown'}). Set the provider's "

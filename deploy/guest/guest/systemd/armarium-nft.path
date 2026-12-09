@@ -3,34 +3,10 @@ Description=Reinstall the guest's egress rules when the app pushes a new router 
 Documentation=file:///opt/armarium/deploy/guest/README.md
 
 [Path]
-# The agent holds the machine token and nothing else, so it cannot reload a firewall — and it
-# should not be able to, because "which addresses may this box reach" is exactly the decision an
-# agent reading hostile scraped text must not control. It writes the file; systemd hands the job
-# to the root-run unit.
-#
-# One condition, on a file that exists only to be noticed. Two things were tried before it:
-#
-#   - `PathChanged=` on the config file. It watches the file's *inode*, so the first push that
-#     replaces the file leaves the unit watching a dead inode and every later push is silent.
-#     Measured: three pushes, three faithful writes, one reload, and a ruleset that disagreed
-#     with the file for the rest of the boot.
-#   - `PathExists=` on the config file as well. Once the file exists the condition is *true on
-#     every event in the directory*, so a single push started the reload unit five times in one
-#     second, systemd hit the unit's default start limit, and both the reload unit and this path
-#     unit went to failed state — after which the guest accepted pushes, wrote them, reported
-#     them, and changed nothing, forever.
-#
-# So: a request file the agent creates fresh for each distinct exception, and which
-# `armarium-nftables.sh` deletes once it has installed. The glob is false between pushes, which
-# is what makes the next push an event rather than a confirmation of a condition that was
-# already true.
+# a request file the agent creates per push and the installer deletes: false between pushes, so
+# every push is an event rather than a condition that is already true
 PathExistsGlob=/var/lib/armarium/router-exception.*.req
-# Not armarium-nft.service: that one is RemainAfterExit and therefore active all boot, and a
-# trigger against an active unit does nothing at all. See armarium-nft-reload.service.
 Unit=armarium-nft-reload.service
-# Generous, because the point of a limit here is runaway processes and not legitimate pushes,
-# and a path unit that gives up is a firewall that stops following the app it exists to serve.
-# The reload unit is idempotent by digest, so extra firings cost a process and no ruleset change.
 TriggerLimitIntervalSec=30s
 TriggerLimitBurst=100
 

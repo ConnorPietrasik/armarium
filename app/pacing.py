@@ -1,12 +1,4 @@
-"""Per-domain politeness: the one pacing the app does enforce.
-
-Everything else that looks like a limit in this design is a setting; this is not. The
-scraping egress IP is the home server's residential IP — the one every other
-self-hosted service is behind — so being blocked by a site is worse than being slow.
-
-State lives on the scraper VM's state disk (a JSON file, `to_dict`/`from_dict`) because
-the VM is what issues the requests; the app mirrors the derived numbers for the UI.
-"""
+"""Per-domain politeness: the one pacing the app does enforce."""
 
 from __future__ import annotations
 
@@ -26,7 +18,7 @@ class DomainState:
     first_seen: float = 0.0
     last_request_at: float = 0.0
     next_allowed_at: float = 0.0
-    requests: int = 0  # ordinal used for the "first ~20 of a new domain" doubling
+    requests: int = 0
     backoff_index: int = 0
     consecutive_failures: int = 0
     blocked: bool = False
@@ -55,16 +47,7 @@ class Pacer:
         return st
 
     def floor(self, host: str, tier: str | None) -> DomainState:
-        """The state for `host`, with `tier` applied as a floor: slower is allowed, faster is not.
-
-        A scrape job names the tier the *novel's operator* chose, while the pacer in the box may be
-        carrying a schedule it learned for something else — the state file lives in tmpfs and outlives
-        databases, so a scratch run at `aggressive` can still be setting the pace for a real book hours
-        later. Applying the named tier only to a domain the pacer has never met would let that leftover
-        win, which is how a novel configured `safe` ended up crawled at four-second intervals while every
-        screen reported the configured value. Retuning a domain the pacer has already had words with is
-        still refused in the other direction: this can only ever slow a host down.
-        """
+        """The state for `host`, with `tier` applied as a floor: slower is allowed, faster is not."""
         st = self.domain(host)
         if tier and tier in TIERS:
             want = TIERS[tier]
@@ -124,7 +107,7 @@ class Pacer:
 
     def record_failure(self, domain: str, status: int | None = None) -> bool:
         """Returns True when the domain has exhausted its backoff ladder (novel -> blocked)."""
-        del status  # 403/429/timeout all walk the same ladder
+        del status
         st = self.domain(domain)
         pol = self._politeness(st)
         st.consecutive_failures += 1

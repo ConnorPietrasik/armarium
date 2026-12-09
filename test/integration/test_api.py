@@ -1,8 +1,4 @@
-"""The UI-facing API: gates first, then the payloads the SPA renders.
-
-The security assertions are exhaustive on purpose — every route is exercised without the
-edge key, because one forgotten route is an unauthenticated live view of the whole system.
-"""
+"""The UI-facing API: gates first, then the payloads the SPA renders."""
 
 from __future__ import annotations
 
@@ -18,13 +14,7 @@ HEADERS = {"x-armarium-edge-key": "edge-key-123", "remote-groups": "admins"}
 
 @pytest.fixture
 def seeded(db, store, novel, chapter, router, monkeypatch):
-    """A novel with one final chapter, its translation, one decided name, a queued job, events.
-
-    Written as rows and objects rather than produced by running something: a chapter is translated
-    by a `pi` role inside the guest, so there is no in-process translate call left to borrow, and a
-    fixture that fakes the *result* is honest about what it is. The library entry is a real cast file
-    plus its row in the index cache, because that is where a decided name lives now.
-    """
+    """A novel with one final chapter, its translation, one decided name, a queued job, events."""
     from app.env import Config
     from app.library import index as lib_index
     from app.library.entries import Entry, write
@@ -162,9 +152,6 @@ def test_novels_list_carries_progress(ui_client, seeded):
 
 
 def test_novel_detail_carries_chapters_progress_and_events(ui_client, seeded):
-    """The novel view's whole payload, including that it carries *no* name table: the cast is the
-    library's own endpoint, and a novel detail that dumped names would re-create the thing the
-    library replaced."""
     r = ui_client.get(f"/api/novels/{seeded['novel_id']}")
     body = r.json()
     assert body["chapters"][0]["number"] == 1
@@ -238,8 +225,6 @@ def test_queue_and_reading_position_drive_priority(ui_client, db, seeded):
     q = ui_client.get("/api/queue").json()
     assert q["counts"]["ready"] == 1 and len(q["jobs"]) == 1
     assert q["jobs"][0]["chapter_number"] == 1
-    # The page has to be able to say "nothing is reading this queue", and a `ready` count cannot: the
-    # number is the age of the loop's own heartbeat, and null means no loop has ever reported one.
     assert q["worker_age_s"] is None
     db.set_setting("worker_heartbeat", {"at": repo.now(), "worker": "host:1:2"})
     assert float(ui_client.get("/api/queue").json()["worker_age_s"]) < 5
@@ -271,14 +256,7 @@ def test_retry_and_resume_requeue_work(ui_client, seeded, db):
 
 
 def test_archiving_takes_a_novel_off_the_shelf_without_deleting_it(ui_client, seeded, db):
-    """Archived means hidden, un-polled and idle — never gone.
-
-    The library page had no way to take a novel off it, and the only honest alternative was a delete
-    button on a system whose store is immutable on purpose. So this is a flag with three consequences,
-    and the test pins each one: the list hides it (`?archived=1` brings it back), the detail route still
-    answers so the stored chapters stay readable, the waiting jobs are parked, and un-archiving puts back
-    exactly what archiving stopped.
-    """
+    """Archived means hidden, un-polled and idle — never gone."""
     novel_id = seeded["novel_id"]
     assert len(ui_client.get("/api/novels").json()) == 1
 
@@ -300,12 +278,7 @@ def test_archiving_takes_a_novel_off_the_shelf_without_deleting_it(ui_client, se
 
 
 def test_unarchiving_does_not_wake_work_a_reviewer_parked(ui_client, seeded, db):
-    """`requeue_failed` would wake a stalled chapter too, and nobody asked for that.
-
-    A chapter parked on a blocking finding is parked for a reason the operator has to look at. Restarting
-    it because somebody un-archived the novel around it spends model hours on a chapter the system already
-    said it cannot finish, so un-archiving matches only the reason archiving wrote.
-    """
+    """`requeue_failed` would wake a stalled chapter too, and nobody asked for that."""
     novel_id, chapter_id = seeded["novel_id"], seeded["chapter_id"]
     jobs.finish(db, int(jobs.claim(db, "w1").id), ok=False, error="blocked: 2 blocking findings", park=True)
     jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id)
@@ -318,12 +291,7 @@ def test_unarchiving_does_not_wake_work_a_reviewer_parked(ui_client, seeded, db)
 
 
 def test_an_archived_novel_gets_no_new_work(ui_client, seeded, db, store):
-    """Archiving parks what is waiting; this is what arrives afterwards.
-
-    A poll already in flight, a retry clicked from the UI, a librarian a chapter queues on its way to
-    final — any of them can be enqueued after the flag is set, and "off the shelf" has to mean the box
-    stops spending model hours on it rather than merely hiding it from a page.
-    """
+    """Archiving parks what is waiting; this is what arrives afterwards."""
     novel_id, chapter_id = seeded["novel_id"], seeded["chapter_id"]
     ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": True})
     jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id)
@@ -391,17 +359,11 @@ def test_allowlist_pushes_to_the_vm_and_reports_a_guest_failure(ui_client_with_v
     repo.allowlist_add(db, "dl-one.example")
     pushed = ui_client_with_vm.post("/api/allowlist", json={"domain": "dl-one.example"}).json()
     applied = pushed["pushed"]["applied"]
-    # The point is not which domain the guest dropped, it is that the response carries the guest's
-    # answer rather than the list the app sent: the UI reads this to say "the guest enforces 1 of 2".
     assert len(applied) == 1 and len(repo.allowlist_rows(db)) == 2, "fewer enforced than held, in writing"
     assert applied == vm.allowlist, "the response is what the guest reported, not what we asked for"
 
 
 def test_adding_a_novel_probes_through_the_vm_and_queues_bulk(ui_client_with_vm, db, site):
-    # The adapter is named because the mock site is served on loopback and `shape_a` declares the host
-    # it was generated for: this is the documented exception ("a URL whose host is not the production
-    # one needs the name carried across the wire"), not a licence for the app to guess. A URL on a host
-    # nothing claims takes the other path — see `test_a_url_no_adapter_claims_starts_a_draft`.
     r = ui_client_with_vm.post(
         "/api/novels", json={"url": site.url("/read/27965/2.html"), "adapter_id": "shape_a"}
     )
@@ -411,7 +373,6 @@ def test_adding_a_novel_probes_through_the_vm_and_queues_bulk(ui_client_with_vm,
     novel = repo.get_novel(db, body["novel_id"])
     assert novel["title"] == "例书" and novel["state"] == "queued"
     q = jobs.queue(db, 5)
-    # `payload`, decoded: `jobs.queue()` hands the operations view objects, not JSON strings.
     assert [j["type"] for j in q] == ["scrape"] and q[0]["payload"]["mode"] == "bulk"
 
 
@@ -452,8 +413,6 @@ def test_the_candidate_view_carries_what_the_reader_shows(ui_client, seeded):
 
 
 def test_moving_the_current_pointer_never_touches_history(ui_client, seeded, db, store):
-    """Corrections are a pointer move. Both candidates stay on disk and readable, so a
-    bad fix round is steppable-back-from."""
     tid = seeded["translation_id"]
     cur = db.conn.execute("select * from translations where id = ?", (tid,)).fetchone()
     _, path = store.put_text("translations", seeded["novel_id"], "a corrected reading\n\nsecond paragraph")
@@ -471,8 +430,6 @@ def test_moving_the_current_pointer_never_touches_history(ui_client, seeded, db,
 
 
 def test_the_spa_only_calls_endpoints_that_exist(ui_client):
-    """The stub suite cannot run JavaScript, but it can read it: every path the SPA
-    fetches has to be a route this app actually serves, or a screen silently breaks."""
     import re
     from pathlib import Path
 
@@ -498,9 +455,7 @@ def test_the_spa_only_calls_endpoints_that_exist(ui_client):
 
 
 def test_adding_a_novel_can_name_the_adapter(db, ui_client_with_vm, site):
-    """The guest will not guess which adapter owns a URL, so the API has to carry the name.
-    A fixture site on a lab address is not `www.shape-a.example`: without this, an operator
-    cannot scrape anything the guest can actually reach but whose DNS does not match."""
+    """The guest will not guess which adapter owns a URL, so the API has to carry the name."""
     from app import jobs
 
     r = ui_client_with_vm.post("/api/novels", json={"url": site.url("/read/27965/"), "adapter_id": "shape_a"})
@@ -513,8 +468,6 @@ def test_adding_a_novel_can_name_the_adapter(db, ui_client_with_vm, site):
 
 
 def test_role_models_round_trip_through_settings(ui_client, seeded):
-    """Operations sets which model answers each role; the provider row carries it and the
-    GET shows it, so "what is translating my chapters" has an answer on screen."""
     r = ui_client.put(
         "/api/settings",
         json={
@@ -566,13 +519,7 @@ def _one_run(seeded) -> str:
 
 
 def test_a_chapter_shows_the_runs_behind_it(seeded, ui_client):
-    """`specs.md`: what agent ran, what the input and output were, what the DB ended up holding.
-
-    The rows, not a summary of them: the state, the cost, the reason, the problems the refusal was
-    filed under. This is the screen an operator reaches when a chapter will not converge, and until
-    now it did not exist — `agent_runs` had no reader, so every "the reason is named in the row" was
-    true of a row nobody could open.
-    """
+    """`specs.md`: what agent ran, what the input and output were, what the DB ended up holding."""
     _one_run(seeded)
     out = ui_client.get(f"/api/chapters/{seeded['chapter_id']}/runs", headers=HEADERS).json()
     assert len(out["runs"]) == 1
@@ -597,12 +544,7 @@ def test_the_job_and_the_answer_of_a_run_can_be_read_back(seeded, ui_client):
 
 
 def test_an_artifact_is_named_and_never_pathed(seeded, ui_client):
-    """The client names an artifact; the path comes out of the run's own row and must be in the store.
-
-    The service user can read its own database, its store and its environment, and this route sits
-    behind the edge credential — so a version of it that opened a caller's path would be a file reader
-    for anyone who got past Authelia.
-    """
+    """The client names an artifact; the path comes out of the run's own row and must be in the store."""
     job_id = _one_run(seeded)
     for attempt in ("../../etc/passwd", "/etc/passwd", "draft.md:/etc/passwd", "nope.json"):
         r = ui_client.get(f"/api/agent-runs/{job_id}/artifact?name={attempt}", headers=HEADERS)

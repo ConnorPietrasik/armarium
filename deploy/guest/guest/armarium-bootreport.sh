@@ -1,21 +1,8 @@
 #!/usr/bin/env bash
-# Print the guest's own state to the serial console once, at boot.
-#
-# This box is headless, has one open port, and is built rather than installed. Without a
-# boot report, finding out why it is unreachable means mounting its disk on another
-# machine — not a thing you can do at 3am to a VM you cannot log into. libvirt writes the
-# serial console to /var/log/libvirt/qemu/armarium-guest.serial.log, so the report lands
-# in a file on the host whether or not anyone was watching.
-#
-# It reports and never repairs: nothing here brings an interface up or reloads a firewall.
-# A boot report that changes state is how a broken box starts to look healthy.
 set -u
 
-# The unit routes stdout to the journal and to /dev/console, so this just prints.
 out() { printf '%s\n' "$*"; }
 
-# Read the env file literally; never source it. This runs as root, and sourcing an env
-# file executes whatever is in it — the same rule the app and build.sh follow.
 env_file=/etc/armarium/guest.env
 env_get() {
   python3 -c '
@@ -30,8 +17,6 @@ except OSError:
     pass' "$1" "$env_file"
 }
 
-# A unit still in the act of failing is exactly what an operator wants to see, and
-# `systemctl --failed` only knows about it once things have settled.
 sleep 5
 
 out ""

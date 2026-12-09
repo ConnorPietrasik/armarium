@@ -1,17 +1,4 @@
-"""The runner inside the guest — `Guest.run_agent` — driven with a fake `pi`.
-
-`test/integration/test_guest_agent.py` proves the guest's scrape half against the mock site, and
-`test/integration/test_agent_translate.py` proves the app's half against `test/mocks/vm_stub.py`.
-This file proves the third piece, the one that only exists in the image: the code that turns a
-dispatched job into a `pi` process and posts the answer home.
-
-It runs the real runner. `pi` is `test/mocks/fake_pi.py`, an executable that records how it was
-started and behaves as scripted, and the submit listener is a real uvicorn app on loopback. What
-that can catch and a contract test cannot: a brief handed over as a message instead of a system
-prompt, tools left unset so pi defaults to its own list (which has a shell in it), an event stream
-placed where the agent can `read` it, the API key expanded into a `models.json` the agent can read,
-or a job file that writes outside the run directory.
-"""
+"""The runner inside the guest — `Guest.run_agent` — driven with a fake `pi`."""
 
 from __future__ import annotations
 
@@ -37,13 +24,7 @@ KEY = "sk-test-key-not-a-real-one"
 
 
 class FakePiEnv(Mapping):
-    """The two names the fake `pi` reads, seen live out of `os.environ`.
-
-    The runner's spawn env is an allowlist (`PI_ENV_NAMES`), so a test can no longer reach into a run by
-    setting a variable in its own process — which is exactly what the allowlist is for. This is the seam:
-    it forwards `FAKE_PI_*` and nothing else, so the assertions below still see the recording while the
-    machine token stays where the agent cannot read it.
-    """
+    """The two names the fake `pi` reads, seen live out of `os.environ`."""
 
     def __iter__(self):
         return iter([k for k in os.environ if k.startswith("FAKE_PI_")])
@@ -87,11 +68,7 @@ def config(tmp_path) -> Path:
 
 @pytest.fixture
 def recorded(tmp_path) -> dict:
-    """Where the fake `pi` writes its account of the invocation, and how the test reads it back.
-
-    It rides the environment because the fake stands in for a *binary*, and `FakePiEnv` is what carries
-    it across the runner's env allowlist.
-    """
+    """Where the fake `pi` writes its account of the invocation, and how the test reads it back."""
     path = tmp_path / "pi-invocation.json"
     os.environ["FAKE_PI_RECORD"] = str(path)
     out: dict = {"path": path}
@@ -118,7 +95,6 @@ def guest(tmp_path, pi, config, recorded) -> Guest:
     server = guest_agent._Server(("127.0.0.1", 0), g)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     g.port = server.server_address[1]
-    # The router exception is the precondition for spending anything on a model: no exception, no run.
     g.apply_router("router.example.test", ["203.0.113.9"], 443, note="test")
     yield g
     server.shutdown()
@@ -160,8 +136,6 @@ def _payload(**edits) -> dict:
         "tools": ["read", "grep", "find", "ls", "write"],
         "expects": ["draft.md"],
         "system_prompt": "/opt/armarium/agent-config/roles/translator.md",
-        # The shape `app/llm.py` sends: a global model plus per-role overrides, which is the whole
-        # reason the translator and the reviewer can be different models.
         "provider": {
             "base_url": "https://router.example.test/v1",
             "model": "workhorse",
@@ -250,14 +224,7 @@ def test_models_json_carries_the_router_and_never_the_key(guest, submit_to, reco
 
 
 def test_the_usage_in_the_event_stream_is_the_run_cost(guest, submit_to, posted):
-    """Every model call in the run, counted once, in the shape pi 1.8.0 really writes.
-
-    The first live run reported `0 in / 0 out` for 165 seconds of a thinking model, because the
-    runner read `messageUsage` off `turn_end` — a key pi has never emitted and the mock had
-    invented. So this feeds the runner a stream copied from pi's docs/json.md: usage on the
-    completed assistant message, two turns because a tool-using run is several paid calls, and a
-    `turn_end` that repeats the message rather than adding to it.
-    """
+    """Every model call in the run, counted once, in the shape pi 1.8.0 really writes."""
     first = {
         "input": 40_000,
         "output": 1_234,
@@ -294,8 +261,6 @@ def test_the_usage_in_the_event_stream_is_the_run_cost(guest, submit_to, posted)
     assert use["tokens_out"] == 1_234 + 2_000, use
     assert use["reasoning_tokens"] == 77 + 500, use
     assert use["cache_tokens"] == 1_600, use
-    # The app recomputes the same numbers from the events that travel in the result envelope; one
-    # arithmetic, two readers, so the chapter log and the box's journal cannot disagree about a cost.
     assert use == translate_contract.usage(posted[0]["events"]), posted[0]["events"]
 
 
@@ -418,8 +383,6 @@ def test_a_refused_draft_is_reported_as_refused(guest, posted):
     @app.post("/machine/translate")
     async def _no(request: Request) -> JSONResponse:
         posted.append(await request.json())
-        # 200 with `ok: false` on purpose: the real submit listener answers a refused draft with 422,
-        # and a box that trusted the status code alone would call that chapter done.
         return JSONResponse({"ok": False, "error": "draft has Chinese left in it"}, status_code=200)
 
     _behaviour()
@@ -430,13 +393,7 @@ def test_a_refused_draft_is_reported_as_refused(guest, posted):
 
 
 def test_the_verdict_the_box_reports_is_the_apps_words_not_its_own(guest, posted):
-    """The box has no idea whether a draft was any good; the app decided that.
-
-    Two listeners, one that accepts and one that refuses with a real 422, both spelling the verdict
-    out in their body. The runner must hand those sentences on verbatim: the operator reads this
-    line in the guest's journal next to a chapter that either has a translation or does not, and
-    "draft accepted" beside a chapter with none is how a refused chapter gets ignored for a week.
-    """
+    """The box has no idea whether a draft was any good; the app decided that."""
     accepted = FastAPI()
 
     @accepted.post("/machine/translate")
@@ -449,8 +406,6 @@ def test_the_verdict_the_box_reports_is_the_apps_words_not_its_own(guest, posted
     @refused.post("/machine/translate")
     async def _real_422(request: Request) -> JSONResponse:
         posted.append(await request.json())
-        # The status code the real listener uses for a refusal, so the 200-with-ok-false above is not
-        # the only shape this file has ever seen.
         return JSONResponse({"ok": False, "error": "paragraph 4 vanished"}, status_code=422)
 
     _behaviour()
@@ -465,12 +420,7 @@ def test_the_verdict_the_box_reports_is_the_apps_words_not_its_own(guest, posted
 
 
 def test_a_library_patch_is_read_back_as_a_tree(guest, submit_to, posted):
-    """The librarian's output is a directory, not a file.
-
-    `write: ["out/library/"]` is what `agent-config/roles.json` says today and what the contract
-    gate compares, so a runner that only ever looked for flat filenames would answer that role with
-    an empty result and the app would refuse a run that had actually finished.
-    """
+    """The librarian's output is a directory, not a file."""
     _behaviour(
         files={
             "out/library/cast/qingyun-zong.md": "---\nterm: \u9752\u4e91\u5b97\ntarget: Qingyun Sect\n---\n"
@@ -495,18 +445,10 @@ def test_healthz_answers_whether_agents_could_run_now(guest):
     assert agents["briefs"] == ["translator"] and agents["concurrency"] == 1
     assert agents["runs"] == 0 and agents["last"] is None
     assert agents["router"]["pushed"] is True and agents["router"]["addrs"] == ["203.0.113.9"]
-    # The doctor's question, answered with something it can compare: `"pushed": true` is true of a
-    # box whose exception points at the provider the operator replaced an hour ago, and every agent
-    # run since has failed to connect.
 
 
 def test_healthz_names_the_router_the_agents_can_reach(guest, tmp_path):
-    """The digest of the exception in use, not just the fact that one exists.
-
-    `vm_agent_router` asks whether *this box* can reach the router the app is configured with. If
-    the box could only say "a hole is open", the doctor would pass an hour after the operator moved
-    to another provider — and the failures it is supposed to explain would all be connect timeouts.
-    """
+    """The digest of the exception in use, not just the fact that one exists."""
     second = Guest(token="t", state_dir=tmp_path / "second", pi_bin=guest.pi_bin, api_key=KEY)
     second.apply_router("other.example.test", ["203.0.113.10", "203.0.113.11"], 8443)
     from app import scrape_contract
@@ -540,13 +482,7 @@ def test_the_translate_route_refuses_an_impossible_job_the_same_way_the_mock_doe
 
 
 def test_a_site_that_is_only_slow_is_not_reported_as_a_refusal(tmp_path):
-    """`Blocked` means two different things and the queue has to say which.
-
-    `HttpFetcher` raises the same exception for a 403 and for a read timeout, distinguished only by
-    `status is None`. Both park the job, which is right — a site that will not answer is not something
-    to hammer — but "site blocked the scrape" as the meaning of a timeout sends a person looking for a
-    block that does not exist, and the answer to a slow site is an hour and a requeue.
-    """
+    """`Blocked` means two different things and the queue has to say which."""
     from adapters.base import Blocked
 
     class NoAnswer:
@@ -581,15 +517,7 @@ def test_a_site_that_is_only_slow_is_not_reported_as_a_refusal(tmp_path):
 
 
 def test_the_run_asks_for_the_models_own_room(guest, submit_to, recorded):
-    """`models.json` names the output limit, because pi's default is what ended the live drafts.
-
-    pi gives a model 16 384 output tokens unless told otherwise and, on an OpenAI-compatible endpoint,
-    reasoning and the answer *share* that number. Two real drafting runs died exactly there: 18 570 and
-    20 741 output tokens, the last message a thinking block, zero tool calls, no files — an answer cut
-    off inside its own reasoning. The rule is no thinking limits (rule 12, and the owner's), so what gets
-    fixed here is the number: the run states the model's window, from the app's settings, and a floor when
-    the router advertises nothing.
-    """
+    """`models.json` names the output limit, because pi's default is what ended the live drafts."""
     _behaviour()
     payload = _payload(submit_to=submit_to)
     payload["provider"] = {**payload["provider"], "max_output_tokens": 61000, "context_window": 131072}
@@ -600,14 +528,7 @@ def test_the_run_asks_for_the_models_own_room(guest, submit_to, recorded):
 
 
 def test_the_models_json_names_no_thinking_level(guest, submit_to, recorded):
-    """The shipped template must not send `reasoning_effort`, and must not try to translate level names.
-
-    Measured on one router with two models, 2026-12-09: `Qwen4-35B` answered `reasoning_effort: medium`
-    with 400 `is not a level this model's chat template takes. It takes 'low', 'high' and 'xhigh'`, and
-    `Qwen3.8-27B` — same endpoint, one role over — answered `high` with `It takes 'low', 'medium' and
-    'xhigh'`. Each model's chat template names its own levels, so a `thinkingLevelMap` here would be true
-    for one role and a 400 for another; the only config that works for both is not sending the field.
-    """
+    """The shipped template must not send `reasoning_effort`, and must not try to translate level names."""
     _behaviour()
     guest.run_agent(_payload(submit_to=submit_to))
     provider = json.loads(recorded["read"]()["models"])["providers"]["armarium"]
@@ -617,8 +538,6 @@ def test_the_models_json_names_no_thinking_level(guest, submit_to, recorded):
     )
 
 
-#: pi's own stream for a call the endpoint refused, transcribed from a live run (image 0.2.9, 2026-12-09).
-#: `pi` exits 0 after this, which is the whole reason the app needs the sentence: nothing above it fails.
 _REFUSAL = {
     "role": "assistant",
     "content": [],
@@ -657,13 +576,7 @@ _REFUSAL_STREAM = [
 
 
 def test_an_endpoint_that_refused_the_call_sends_the_sentence_home(guest, submit_to, posted):
-    """"no draft.md came back" is not a diagnosis, and it is what a 400 from the router looks like.
-
-    The run wrote nothing, so the app would refuse it with that sentence alone; the box has pi's own
-    account in its hands and must send it. It also keeps the run directory: the file that sentence came
-    from is the thing an operator needs, and a box that deletes its own failed runs is a box that cannot
-    be diagnosed after a reboot (rule 17).
-    """
+    """"no draft.md came back" is not a diagnosis, and it is what a 400 from the router looks like."""
     _behaviour(files={}, events=_REFUSAL_STREAM)
     guest.run_agent(_payload(submit_to=submit_to))
     answer = posted[-1]
@@ -675,11 +588,7 @@ def test_an_endpoint_that_refused_the_call_sends_the_sentence_home(guest, submit
 
 
 def test_a_role_that_asked_for_a_bigger_answer_gets_it(guest, submit_to, recorded):
-    """Per role, like every other provider number: a role's setting outranks the global one.
-
-    Rule 16 says the roles may differ in `max_output_tokens` and nothing else about them should drift;
-    the agent path is not an exception, and a reviewer with a bigger prompt needs the bigger number.
-    """
+    """Per role, like every other provider number: a role's setting outranks the global one."""
     _behaviour()
     payload = _payload(submit_to=submit_to)
     payload["provider"] = {
@@ -693,12 +602,7 @@ def test_a_role_that_asked_for_a_bigger_answer_gets_it(guest, submit_to, recorde
 
 
 def test_the_floor_is_above_what_pi_would_default_to(guest, submit_to, recorded):
-    """No numbers anywhere still must not mean 16 384, and no role ships a thinking flag.
-
-    A router that advertises no window is the common case, so the floor is what a real run asks for; and
-    the answer to a run that thinks too long is never a smaller thinker — that is how the wrong adapter
-    gets written convincingly.
-    """
+    """No numbers anywhere still must not mean 16 384, and no role ships a thinking flag."""
     _behaviour()
     guest.run_agent(_payload(submit_to=submit_to))
     seen = recorded["read"]()
@@ -708,14 +612,7 @@ def test_the_floor_is_above_what_pi_would_default_to(guest, submit_to, recorded)
 
 
 def test_the_agent_is_spawned_with_an_allowlist_and_not_the_boxs_environment(guest, submit_to, recorded):
-    """`/etc/armarium/guest.env` puts the machine token in this process's environment.
-
-    The agent must not inherit it: a `pi` run is model-controlled code reading hostile text, its tool
-    list has `read` in it, and `/proc/self/environ` is one open() away. The token is the credential that
-    may post into the app's machine listener, and the agent has no use for it — this process posts the
-    answer home after the run, not the model. The key is the one secret that does arrive, because a run
-    without it answers nothing.
-    """
+    """`/etc/armarium/guest.env` puts the machine token in this process's environment."""
     os.environ["ARMARIUM_SUBMIT_TOKEN"] = "machine-token"
     try:
         _behaviour()
@@ -730,13 +627,7 @@ def test_the_agent_is_spawned_with_an_allowlist_and_not_the_boxs_environment(gue
 
 
 def test_a_long_night_of_failures_does_not_eat_the_guests_ram(guest):
-    """Kept evidence is tmpfs, so it is RAM, and RAM is what the next run needs.
-
-    The newest `KEEP_FAILED_RUNS` per directory stay (a failure you cannot read is a failure you cannot
-    fix) and older ones go. `protect_s` is the run's own bound times two: a second run in flight is not
-    debris, and deleting another run's working directory mid-run is a worse bug than the disk pressure
-    this exists to relieve.
-    """
+    """Kept evidence is tmpfs, so it is RAM, and RAM is what the next run needs."""
     old, fresh = guest.jobs_dir / "old0123456789", guest.jobs_dir / "new0123456789"
     for n in range(guest_agent.KEEP_FAILED_RUNS + 2):
         d = guest.jobs_dir / f"job{n:012d}"
@@ -764,7 +655,7 @@ def test_a_long_night_of_failures_does_not_eat_the_guests_ram(guest):
     ), "every bucket is bounded, not just the one this bug was found in"
 
     for p in guest.jobs_dir.glob("job*"):
-        os.utime(p, None)  # make what is left look recent
+        os.utime(p, None)
     before = list(guest.jobs_dir.glob("job*"))
     guest._prune_kept_runs(86_400.0)
     assert list(guest.jobs_dir.glob("job*")) == before, (

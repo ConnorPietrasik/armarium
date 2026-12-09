@@ -1,10 +1,4 @@
-"""The run-time adapter registry and the app's side of it.
-
-Adapters are no longer files in a repository, so the machinery that accepts them is the security
-boundary and the availability boundary at once: it decides what the one internet-facing box is allowed
-to execute, and it decides whether a site still has an adapter at all. Both directions get tested here —
-what gets refused, and what survives a restart.
-"""
+"""The run-time adapter registry and the app's side of it."""
 
 from __future__ import annotations
 
@@ -73,8 +67,6 @@ def test_the_indirect_routes_are_refused_too():
 
 
 def test_the_shape_a_real_adapter_needs_is_allowed():
-    """The allowed list is not so tight that honest code cannot be written on it: URL joining, the text
-    machinery and the contract itself all have to be importable, or every draft fails the same gate."""
     honest = _mutate(
         GOOD,
         "from adapters.base import Politeness",
@@ -106,12 +98,7 @@ def test_a_site_id_that_lies_about_itself_is_refused():
 
 
 def test_an_installed_adapter_survives_a_restart_by_being_written_again(tmp_path):
-    """Store -> table -> directory -> registry, and the same path backwards after the process forgets.
-
-    The store is the only durable copy: the directory is rebuilt, the guest's copy is tmpfs. So the
-    restart test is not about restarting a machine, it is about whether anything was ever *derived* from
-    a single source of truth.
-    """
+    """Store -> table -> directory -> registry, and the same path backwards after the process forgets."""
     from app.db import DB
     from app.store import Store
 
@@ -132,7 +119,7 @@ def test_an_installed_adapter_survives_a_restart_by_being_written_again(tmp_path
     assert registry["goodsite"].adapter_version == "1.0.0"
     assert (tmp_path / "adapters" / "goodsite.py").read_text(encoding="utf-8") == GOOD
 
-    registry.clear()  # a process restart: nothing loaded, nothing but the store left
+    registry.clear()
     assert adapters_runtime.materialize(db, store, cfg.adapter_dir, registry)["loaded"] == ["goodsite"]
 
     adapters_runtime.quarantine(db, "goodsite", "reviewer found a mis-parse")
@@ -156,8 +143,6 @@ def test_a_source_that_fails_the_check_never_reaches_the_table(tmp_path):
 
 
 def test_materialize_reports_a_refused_adapter_instead_of_dying(tmp_path):
-    """One adapter the loader dislikes must not take the working sites down with it - and must not be
-    silently skipped either, or the operator reads 'installed' where the truth is 'refused'."""
     from app.db import DB
     from app.store import Store
 

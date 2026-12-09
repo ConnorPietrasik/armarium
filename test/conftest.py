@@ -1,7 +1,3 @@
-"""Shared fixtures. Everything here is offline: fixtures + mocks, no network, no VM,
-no model, no server. `pytest` must pass on a laptop with the cable unplugged.
-"""
-
 from __future__ import annotations
 
 import os
@@ -10,17 +6,6 @@ from pathlib import Path
 
 import pytest
 
-# Rule 18, as an executable: **a test must never see a developer's `.env`.** The defence used to be that
-# the app loads `.env` from its *working directory* and the subprocess tests run with a `cwd` outside the
-# checkout — which held until `make test` grew a loader that `export`s the repo's own `.env` into the
-# suite's environment, and put an edge key, a store prefix, a router and a VM address into the
-# environment of tests written to assume there were none. So the offline suite starts by removing every
-# `ARMARIUM_*` name it was handed: a test that only passes because of a value in somebody's `.env` now
-# fails here, on their machine, instead of passing there and failing on the clone.
-#
-# `make test-live` (which sets `ARMARIUM_LIVE=1`) is the one suite that reads the deployment's own
-# configuration — `test/live/live_provider.py` needs `ARMARIUM_DB` to find the provider row at all — so it
-# keeps what it was given, and prints where its router came from.
 if not os.environ.get("ARMARIUM_LIVE"):
     _inherited = sorted(k for k in os.environ if k.startswith("ARMARIUM_"))
     if _inherited:
@@ -47,19 +32,12 @@ from test.mocks.llm_server import MOCK_KEY, MockRouter  # noqa: E402
 from test.mocks.site_server import BOOK_ID, MockSite  # noqa: E402
 from test.mocks.synthetic_site import chapter_titles, pilot_like  # noqa: E402
 
-#: the chapter-1 title the generated site serves, minus the 第N章 marker
 CHAPTER_ONE_TITLE = chapter_titles(61, "shape-a|titles")[0].split(" ", 1)[1]
 
 
 @pytest.fixture(scope="session", autouse=True)
 def reference_adapters_installed():
-    """Install the two reference adapters into the run-time registry for the whole session.
-
-    Nothing in the repository is an adapter any more: they are built per site at run time, stored as
-    objects and pointed at by the `adapters` table. A test suite that needs "a site is installed" says
-    so to the registry, which is the same call the app makes when it materialises a stored adapter - so
-    the registry is exercised by every integration test rather than discovered on first use.
-    """
+    """Install the two reference adapters into the run-time registry for the whole session."""
     REGISTRY.clear()
     REGISTRY.register_class(shape_a.ShapeAAdapter, "shape_a")
     REGISTRY.register_class(shape_b.ShapeBAdapter, "shape_b")

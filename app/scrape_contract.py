@@ -1,14 +1,4 @@
-"""The scrape contract, shared by the mock VM and the real guest agent.
-
-`test/mocks/vm_stub.py` is the executable definition of what the scraper VM does, and the
-app is written against it. If the guest implemented this flow a second time it could drift
-from what the tests prove — silently, in the one direction nothing checks. So both the mock
-and `app/guest/agent.py` call the code here: one definition of "probe, then bulk if the site
-offers it, otherwise the missing chapters, then the submit body".
-
-Runs *in the guest*: this module is allowed to reach a novel site, via the injected
-Fetcher, and nothing else.
-"""
+"""The scrape contract, shared by the mock VM and the real guest agent."""
 
 from __future__ import annotations
 
@@ -28,38 +18,15 @@ from adapters.registry import Registry, check_source, sha256
 from app.pacing import Pacer
 from app.text.encoding import decode_bytes
 
-# No cap on chapters per dispatch: the app asks for what it needs and the guest fetches
-# all of it, at the politeness tier's pace. (`limit` exists for the operator who wants a
-# small first run, not as a ceiling.)
 DEFAULT_LIMIT = 10_000
 
-#: How much a single page fetch is assumed to cost when a visit is being cut to its budget. It is
-#: not a timeout (the fetcher has that) but the slack the arithmetic leaves so a visit that decides
-#: to fit does not overshoot by one slow page.
 FETCH_GRACE_S = 30.0
 
-
-#: How long the guest's own probe of the model router waits.
-#:
-#: Measured on the box this project is developed against, 2026-12-09, twice from two different places, and
-#: the difference is the whole reason the number is written down: the *app's* own `model_router` check took
-#: **16.9 s** and then **27.4 s** to get `/models` back from the configured router, while the same request
-#: from inside the guest — which reaches it through the nftables exception, to the address the app pinned
-#: for it — came back in **0.1 s**. A five-second probe would have called a working router unreachable, and
-#: a sixty-second one would have made the doctor wait for a box that is plainly not slow. This is the
-#: guest's timeout, so it is sized to the guest, with room for a router that is busy rather than far away.
 MODEL_PROBE_TIMEOUT_S = 30.0
 
 
 def key_sha256(key: object) -> str:
-    """The digest of a model key, and never the key.
-
-    The same secret lives in two places by design (AGENTS rule 43): the app's environment, and the copy
-    `build.sh` bakes into the guest image. Rotate it on the panel and the two drift apart until someone
-    rebuilds the disk, and the symptom is every agent run coming back 401 while the app's own
-    `model_router` check stays green, because that one asks with the *new* key. A digest is enough to
-    answer "are these the same key?" across a wire, and it is the only form that travels.
-    """
+    """The digest of a model key, and never the key."""
     raw = str(key or "").strip().encode("utf-8")
     return hashlib.sha256(raw).hexdigest() if raw else ""
 
@@ -67,22 +34,7 @@ def key_sha256(key: object) -> str:
 def model_probe(
     models_url: str, api_key: object, *, timeout_s: float = MODEL_PROBE_TIMEOUT_S, blocked: str = ""
 ) -> dict:
-    """Ask the model router, from inside this box, with this box's own key.
-
-    Runs in the guest, and answers a question no app-side check can. `model_router` proves the *app* can
-    call the router; `vm_agent_router` proves the guest's firewall has a hole in it towards it. Neither
-    proves that the credential the agents actually present is accepted, so a guest carrying a stale key —
-    the normal state one panel rotation and one forgotten rebuild later — reports itself healthy while
-    every chapter fails with a 401 that reads like a model problem. This is the one request that tells
-    the two apart, and it is a `GET /models`: no completion, no tokens, no site contacted.
-
-    Reports the status, the digest of the key it used, and a sentence. Never the key.
-
-    `blocked` is for the case where the box already knows the request cannot leave: the guest's egress is
-    output-policy-drop with one exception per decision, so with no router exception installed there is
-    nothing to measure and no reason to spend 30 s proving it. The key facts are still reported, because
-    the digest comparison that finds a stale key needs no network at all.
-    """
+    """Ask the model router, from inside this box, with this box's own key."""
     out: dict[str, Any] = {
         "ok": False,
         "url": str(models_url or ""),
@@ -109,9 +61,6 @@ def model_probe(
             out["url"],
             headers={"Authorization": f"Bearer {str(api_key).strip()}"},
             timeout=timeout_s,
-            # The agent's route to the router is the nftables exception, not the egress proxy. A probe
-            # that picked HTTP(S)_PROXY out of the environment would measure the path *scrapes* take,
-            # which is not the one the agents take.
             trust_env=False,
         )
     except httpx.HTTPError as e:
@@ -143,36 +92,13 @@ def model_probe(
 
 
 def allowlist_sha256(domains: object) -> str:
-    """The one definition of "which allowlist is applied right now".
-
-    The app compares the domains in its database against what the guest reports having
-    loaded, and that comparison only means anything if both sides compute the digest the
-    same way. They had drifted: the agent hashed a newline-joined list to 16 hex digits,
-    the app hashed a JSON list to 64, so `make doctor` would have reported permanent drift
-    against a real guest while every offline test stayed green — because the mock used the
-    app's formula. One function, three callers.
-    """
+    """The one definition of "which allowlist is applied right now"."""
     cleaned = sorted({str(d).strip().lower() for d in list(domains) if str(d).strip()})
     return hashlib.sha256(json.dumps(cleaned).encode()).hexdigest()
 
 
 def router_sha256(host: str, addrs: object, port: int) -> str:
-    """The one definition of "which router exception is installed right now".
-
-    Same trap `allowlist_sha256` exists for: the app asks the guest what it can reach and
-    compares that against its own provider settings, so both sides have to mean the same thing.
-    The guest also uses it as the name of the reload request it leaves for the firewall unit,
-    which is what makes "the provider moved" a different event from "the app pushed the same
-    numbers again with a different note".
-
-    So: not a hash of the file (it carries `pushed_utc`, which changes every push), and not a
-    hash of the list in whatever order the resolver returned it. Host lower-cased because DNS
-    names are case-insensitive and `TP2.example` is the same router; addresses sorted and
-    de-duplicated because a set has no order; port as a number.
-
-    This lives here rather than in a module named for scraping because this module is the
-    app<->guest contract, and what a box is allowed to reach is squarely part of it.
-    """
+    """The one definition of "which router exception is installed right now"."""
     cleaned = sorted({str(a).strip() for a in list(addrs) if str(a).strip()})
     return hashlib.sha256(
         json.dumps({"host": str(host or "").strip().lower(), "addrs": cleaned, "port": int(port)}).encode()
@@ -180,18 +106,7 @@ def router_sha256(host: str, addrs: object, port: int) -> str:
 
 
 def installed_router_sha(healthz: object) -> str:
-    """The digest of the router exception this guest's **ruleset** holds, from a `/guest/healthz` body.
-
-    Not `agents.router_sha256`, which is the digest of the *file the app pushed*: that is intent, and it
-    is written by the same request that asks a `path` unit to reinstall the rules. The number here is
-    written by the root-run installer out of what `nft` accepted, so it is the only field on that page
-    that can answer "is the hole actually open yet" — which is the question a dispatch is about to bet a
-    model run on, and the question `vm_agent_router` is supposed to answer.
-
-    Empty means the box does not report it: an image built before the installer recorded a digest. An
-    empty string is deliberately distinguishable from a mismatch, because "this guest is old" and "this
-    guest is lying" want different sentences, and the first is a rebuild while the second is a bug.
-    """
+    """The digest of the router exception this guest's **ruleset** holds, from a `/guest/healthz` body."""
     if not isinstance(healthz, dict):
         return ""
     egress = (healthz.get("firewall") or {}).get("egress") or {}
@@ -203,8 +118,6 @@ def host_of(url: str) -> str:
 
 
 def chapter_json(ch: Any, *, raw: bool = False) -> dict:
-    """One chapter as the submit listener wants it. `raw` carries the bytes exactly as
-    received (base64), which is what makes a later re-extract possible at all."""
     out: dict[str, Any] = {
         "number": ch.number,
         "title": ch.title,
@@ -221,8 +134,6 @@ def chapter_json(ch: Any, *, raw: bool = False) -> dict:
 
 
 def probe_summary(pr: Any, adapter: Adapter) -> dict:
-    """What a probe answers: enough for the app to create the novel row and show the
-    chapter list without ever fetching a page itself."""
     return {
         "site_id": adapter.site_id,
         "adapter": f"{adapter.site_id}@{adapter.adapter_version}",
@@ -250,29 +161,10 @@ def run_scrape(
     budget_s: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
-    """One scrape operation, returned as the submit-listener body.
-
-    Bulk first when the site offers a whole-novel download: one polite request instead of
-    one per chapter. Otherwise the chapters the app asked for (or all of them), each paced
-    against the adapter's own politeness tier.
-
-    Raises `adapters.base.Blocked` when the site refuses us: that is an answer, and the
-    caller turns it into a 409 for the app rather than a crash.
-
-    `budget_s` is the second bound on a visit, and it exists because the first one is not enough on
-    its own. Pages per visit × the politeness interval is how long this call blocks, and on a
-    page-per-chapter site at the `safe` tier that is 25 × ~170 s: seventy minutes of a synchronous
-    call, on an app that stops believing it at its own HTTP timeout and reports a scrape that is still
-    happening as a failure - and then, an hour later, sends a second visit while the first is still
-    running. Two visits on one host is exactly the thing the pacer exists to prevent. So the guest
-    stops itself, short of the app's deadline, with what it has: `budget_s` is the visit's share of
-    the wall clock and the queue row this function's output provokes carries the rest.
-    """
+    """One scrape operation, returned as the submit-listener body."""
     url = str(payload.get("url") or "")
     cap = int(payload.get("limit") or limit or DEFAULT_LIMIT)
     budget = float(payload.get("budget_s") or budget_s or 0) or None
-    # The tier is named by the job (the novel's own `politeness_tier`, put on the dispatch by the worker)
-    # and is a floor on whatever pace the box already had for this host — see `Pacer.floor`.
     asked_tier = str(payload.get("politeness") or "") or getattr(politeness, "tier", "") or None
     if asked_tier is not None and asked_tier not in TIERS:
         raise ValueError(f"no politeness tier {asked_tier!r}; the tiers are {'/'.join(sorted(TIERS))}")
@@ -297,16 +189,6 @@ def run_scrape(
     pace = pacer or Pacer(politeness or TIERS[asked_tier or "safe"])
 
     def polite(host: str) -> None:
-        """Wait the tier's interval, then count the request. See `polite_request` for the promise
-        politeness tier exists for: the owner's home IP must not look like a bot, so a
-        chapter-by-chapter scrape crawls at 60-180 s per page and a second bulk download
-        waits out the hour since the last. `sleep` is injectable because a test that
-        really waited four minutes to prove a sleep is a bad test.
-
-        A domain never asked waits for nothing — there is no schedule to honour yet. A
-        domain the pacer has given up on stops us cold: that is the app's `blocked` state,
-        not something to sleep through.
-        """
         pace.floor(host, asked_tier)
         walked.add(host)
         polite_request(pace, host, sleep)
@@ -317,9 +199,6 @@ def run_scrape(
             polite(host)
         bulk = adapter.bulk(fetch, pr.meta)
         body["bulk_b64"] = base64.b64encode(bulk.raw).decode()
-        # No `[:cap]` here on purpose. The cap bounds *requests*, and the one request this branch
-        # makes has already happened: slicing the chapters of a file that is sitting in memory would
-        # lose the end of the book and then re-download the whole file on every later visit, forever.
         for ch in adapter.bulk_chapters(bulk):
             body["chapters"].append(chapter_json(ch))
     else:
@@ -328,9 +207,6 @@ def run_scrape(
         refs = [r for r in pr.numbered if wanted is None or r.number in wanted]
         for ref in refs[:cap]:
             host = host_of(ref.url)
-            # `wait_seconds` is `inf` when the pacer has given up on the domain, and that is not a
-            # budget question: let `polite` raise `Blocked` so the app marks the novel and parks the
-            # job, rather than submitting a partial visit that looks like success.
             pace.floor(host, asked_tier)
             walked.add(host)
             wait = pace.wait_seconds(host)
@@ -352,33 +228,12 @@ def run_scrape(
 
 
 # --- evidence, and the acceptance of a drafted adapter -----------------------
-#
-# Everything below runs *in the guest*, and it exists because an adapter is now written by a model
-# rather than committed by a person. Two consequences: somebody has to decide which pages the model
-# gets to read (it has no network tool, and giving a hostile-text-reading agent one is not confined in
-# any way that matters), and somebody has to check the code before it is believed. The "somebody" is
-# this module, because it is the file the mock VM and the real guest already share - a second
-# implementation in `app/guest/agent.py` would drift in the one direction no offline test looks at.
 
-#: How many pages an evidence pass may fetch, the seed included. Enough to see an index, a chapter and
-#: a download page; small enough that drafting an adapter cannot look like a scrape.
 EVIDENCE_PAGES = 8
-#: A page bigger than this is truncated and the manifest says so. A drafter that is not told its page
-#: was cut will write a selector for the end of a document it never saw.
 EVIDENCE_PAGE_BYTES = 400_000
-#: How many of the adapter's own chapter fetches `accept_adapter` executes, and how many of those
-#: answers are handed back as samples for the reviewer to read.
 SAMPLE_CHAPTERS = 3
-#: Slots kept back for same-host pages that live *outside* the seed's directory. On a site with a
-#: whole-novel download that is where the landing page is, and a drafter that never saw it writes a
-#: bulk path out of its imagination - which the checker would then rightly refuse.
 RESERVED_OTHER = 2
-#: and the character ceiling on each sample, because the reviewer's job is to spot chrome, not to read
-#: a novel, and a job directory is tmpfs in a 4 GB box.
 SAMPLE_CHARS = 4_000
-#: Replay is a closed world: an adapter that asks for more URLs than it was given is fetching the site
-#: during a *check*, which is a scrape wearing a lab coat. The allowance above the evidence count is
-#: for a download link on a page the checker has already handed over.
 REPLAY_SLACK = 6
 
 _HREF = re.compile(r"""<a\b[^>]*?href\s*=\s*["']([^"']+)["\']""", re.I)
@@ -405,20 +260,7 @@ _SKIP_EXT = (
 
 
 def polite_request(pace: Pacer, host: str, sleep: Callable[[float], None] = time.sleep) -> None:
-    """Wait the tier's interval, then count the request.
-
-    This is the promise the whole politeness tier exists for: the owner's home IP must not look like a
-    bot, so a chapter-by-chapter scrape crawls at 60-180 s per page and a second bulk download waits
-    out the hour since the last. `sleep` is injectable because a test that really waited four minutes
-    to prove a sleep is a bad test.
-
-    A domain never asked waits for nothing - there is no schedule to honour yet. A domain the pacer has
-    given up on stops us cold: that is the app's `blocked` state, not something to sleep through.
-
-    Shared by `run_scrape` and `collect_evidence` deliberately. Evidence is the one thing a drafting
-    round fetches, and "we were polite about the chapters but hammered the site while choosing
-    selectors" would be a hole wide enough to walk a ban through.
-    """
+    """Wait the tier's interval, then count the request."""
     if pace.domain(host).seen_before:
         wait = pace.wait_seconds(host)
         if wait == float("inf"):
@@ -429,12 +271,7 @@ def polite_request(pace: Pacer, host: str, sleep: Callable[[float], None] = time
 
 
 def page_links(html: str, base: str) -> list[str]:
-    """Same-host links in document order, deduplicated, junk extensions dropped.
-
-    Deliberately a regex over `href` rather than a parse: this is a *shortlist for a human-shaped
-    agent to read*, not a crawler, and it runs on pages whose structure nobody has told it about. The
-    adapters do the careful parsing; this only decides what they get offered.
-    """
+    """Same-host links in document order, deduplicated, junk extensions dropped."""
     seed_host = host_of(base)
     out: list[str] = []
     seen: set[str] = set()
@@ -458,12 +295,7 @@ def page_links(html: str, base: str) -> list[str]:
 
 
 def _same_prefix(url: str, seed: str) -> bool:
-    """Is `url` in the seed's directory, or in the directory above it?
-
-    The shape this is for: a novel's pages live under one directory (`/read/27965/2.html`) and its
-    list lives at the directory itself. A page from another part of the site is a different book, and
-    a drafter given two books writes an adapter for neither.
-    """
+    """Is `url` in the seed's directory, or in the directory above it?"""
     base = seed.rsplit("/", 1)[0]
     return url.startswith(base + "/")
 
@@ -487,25 +319,9 @@ def collect_evidence(
     budget_s: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
-    """Fetch the handful of pages an adapter has to be written against, without an adapter.
-
-    The seed is the URL the operator pasted. From it: the directory it sits in (that is where a
-    chapter list lives, when the site has one), then same-directory links in document order, then one
-    level deeper if there is room. `limit` bounds the *requests*, which is what the site feels.
-
-    The result carries both views of every page: `text` for the agent (decoded, truncated when it was
-    huge, and saying so) and `raw_b64` for the app to keep, because the acceptance checks re-run the
-    adapter over those exact bytes and a re-encoded page is a check against something nobody published.
-    """
+    """Fetch the handful of pages an adapter has to be written against, without an adapter."""
     if not seed_url:
         raise ValueError("collect_evidence needs a url")
-    # The tier is *named* by the caller rather than inherited from the pacer's default, because the
-    # default is `safe` — two to six minutes before the first request to a domain and one to three after
-    # that — and an evidence pass that inherits it spends its whole budget waiting and brings back one
-    # page. `normal` (30-90 s) is what the pipeline asks for: eight pages of one book, five minutes apart
-    # from each other, which is a person clicking through a chapter list. Only a domain the pacer has
-    # never met is retuned; a domain that has already learned a tier keeps it, so this cannot quietly
-    # loosen a site the scraper has already had words with.
     wanted = str(tier or "").strip().lower() or None
     if wanted and wanted not in TIERS:
         raise ValueError(f"no politeness tier {wanted!r}; the tiers are {'/'.join(sorted(TIERS))}")
@@ -519,10 +335,6 @@ def collect_evidence(
     tried: set[str] = set()
     pages: list[dict[str, Any]] = []
     stopped = ""
-    # `limit` counts pages *kept*, because that is what the drafter is measured in. Requests are
-    # bounded beside it, so a page whose links are all dead ends cannot turn an evidence pass into a
-    # crawl - and cannot crowd the good pages out of the budget, which is what it used to do: a site
-    # with three tag links in its footer used to buy three 404s and deliver two chapters.
     attempts = 0
     max_requests = limit + 4
     while (
@@ -544,15 +356,8 @@ def collect_evidence(
         if wanted and host not in pace.state:
             pace.domain(host, wanted)
         if pace.domain(host).blocked:
-            # Every page in this walk is on the same host, so a paced-out domain ends the walk rather
-            # than filling the evidence with the same refusal eight times.
             stopped = f"{host} is paced out (blocked tier): fetched {len(pages)} page(s)"
             break
-        # What the *next* request will actually wait for. `wait_seconds` answers a different question —
-        # it returns the tier's interval even for a domain never contacted — while `polite_request`
-        # sleeps for nothing the first time, because there is no schedule to honour yet. Budgeting
-        # against the prediction rather than the sleep stopped a six-page pass after its first page: the
-        # tier's interval, plus the fetch grace, did not fit in a budget that was never going to be spent.
         wait = pace.wait_seconds(host)
         owed = 0.0 if not pace.domain(host).seen_before else wait
         if (
@@ -567,10 +372,6 @@ def collect_evidence(
         try:
             got = fetch.fetch(url)
         except Blocked as e:
-            # A refusal is the site answering. If it answered the *seed*, there is nothing to draft
-            # against and the pipeline must stop here. If it refused one link three pages deep, the
-            # rest of the evidence is still evidence, and a drafter with four pages is better off than
-            # a pipeline that quit for a footer link.
             if not [p for p in pages if p.get("text")]:
                 raise
             pages.append(
@@ -585,8 +386,6 @@ def collect_evidence(
             )
             continue
         except FetchError as e:
-            # A link that 404s is a fact about the site, and the drafter is better told than spared:
-            # an adapter author who cannot see why a page is missing invents a reason for it.
             pages.append(
                 {
                     "name": _name_for(url, len(pages) + 1),
@@ -622,10 +421,6 @@ def collect_evidence(
                 if _same_prefix(link, seed_url):
                     prefix_q.append((link, depth + 1))
                 elif link.lower().rstrip("/").endswith((".html", ".htm", ".shtml", "/")):
-                    # Off-prefix pages are kept for the things a book points at and still needs -
-                    # a download landing page, a mirror. A tag or author page is a different
-                    # document about a different subject, and the two are told apart here by the
-                    # cheapest thing that works: pages are files, taxonomies are not.
                     other_q.append((link, depth + 1))
     good = [p for p in pages if p.get("text")]
     return {
@@ -645,14 +440,7 @@ def collect_evidence(
 
 
 def pacing_for(pace: Pacer, url: str, walked: set[str]) -> dict:
-    """The pace report for the host this operation actually asked, not whichever entry the box has first.
-
-    `Pacer` state is kept per domain and survives the job (in the guest it is a file in tmpfs, which
-    outlives the database that asked for the scrape), so a dict-wide "first entry" is a report about some
-    unrelated site. A scrape that fetched six pages and then reported a domain it never contacted —
-    wrong tier, wrong interval, plausible numbers — is worse than no report, because the operator reads
-    it as the reason the visit was slow.
-    """
+    """The pace report for the host this operation actually asked, not whichever entry the box has first."""
     seen = pace.to_dict()
     primary = host_of(url) or ""
     if primary in seen:
@@ -666,13 +454,7 @@ def pacing_for(pace: Pacer, url: str, walked: set[str]) -> dict:
 
 
 class ReplayFetcher:
-    """A Fetcher over pages somebody already fetched.
-
-    The acceptance checks run adapter code, and adapter code fetches. Handing it the network would turn
-    a check into a scrape and give generated code an egress route; handing it the captured bytes keeps
-    the check a pure function of (source, evidence), which is also what makes a rejected draft
-    re-checkable after a fix without asking the site again an hour later.
-    """
+    """A Fetcher over pages somebody already fetched."""
 
     def __init__(self, pages: list[dict], *, cap: int | None = None) -> None:
         self.by_url: dict[str, bytes] = {}
@@ -692,8 +474,6 @@ class ReplayFetcher:
             raise FetchError(url, None, f"replay budget ({self.cap} fetches) exhausted")
         raw = self.by_url.get(url)
         if raw is None:
-            # A URL the adapter invented is the single most useful thing this class can report: it is
-            # how "works on the four pages we looked at" gets caught before it is a live scrape.
             self.missing.append(url)
             raise FetchError(url, None, "not in the evidence set")
         return Fetched(url=url, status=200, body=raw, headers={"content-type": "text/html; charset=utf-8"})
@@ -711,18 +491,7 @@ def accept_adapter(
     site_id: str = "",
     max_chapters: int = SAMPLE_CHAPTERS,
 ) -> dict:
-    """Execute a drafted adapter over the pages it was written from, and report what came out.
-
-    This is the half of the pipeline that an agent cannot talk past. `check_source` refuses a module
-    that wants its own egress; this refuses one that *does not read the site*. It matters more than it
-    sounds, because a bad adapter is not usually an exception - it is an adapter that returns a
-    plausible paragraph, keeps the page furniture, and lets the whole pipeline translate the furniture
-    for six hundred chapters. Every check below is something the code has to answer for by running.
-
-    The answers are `findings` in the reviewer's shape: `blocking` ones go back to the drafter, and
-    the ones that are only worth a human's eye travel to the reviewer as context instead of pretending
-    to be verdicts.
-    """
+    """Execute a drafted adapter over the pages it was written from, and report what came out."""
     from adapters.registry import AdapterRejected
 
     findings: list[dict] = []
@@ -774,7 +543,6 @@ def accept_adapter(
     try:
         pr = adapter.probe(probe_fetch, seed_url)
     except Exception as e:
-        # answer must be a finding that names the exception, not a 500 that names this file
         findings.append(_finding("probe", f"probe() raised {type(e).__name__}: {e}"))
     if pr is not None:
         if not str(pr.meta.title or "").strip():
@@ -793,9 +561,6 @@ def accept_adapter(
         findings.append(_finding("identity", "probe() returned only unnumbered references", blocking=False))
     for ref in refs[:max_chapters]:
         if ref.url not in probe_fetch.by_url:
-            # Do not even run it. The adapter would raise, and a raised exception is a worse report
-            # than this sentence: the evidence ran out, which is a fact about the sample and not a
-            # verdict on the code.
             findings.append(
                 _finding(
                     "coverage",
@@ -808,12 +573,6 @@ def accept_adapter(
         try:
             ch = adapter.chapter(probe_fetch, ref)
         except Exception as e:
-            # Two very different failures look the same from here, and only one of them is a verdict.
-            # If the call failed *while asking for a page the evidence never contained*, the check ran
-            # out of material: reported, not blocked, because rejecting a correct adapter for having
-            # been shown six pages of a 291-page book is how a gate becomes a wall. A call that raised
-            # without reaching for anything new is the adapter's own bug. Which class it raised is not
-            # the test - adapters wrap fetch failures in their own exceptions, and they are right to.
             if len(probe_fetch.missing) > wanted_before:
                 findings.append(
                     _finding(
@@ -900,9 +659,6 @@ def accept_adapter(
             "the adapter fetched "
             f"{len(probe_fetch.missing)} url(s) it was never shown, e.g. {probe_fetch.missing[:3]}"
         )
-        # If a chapter came back, the URLs that were missing are the evidence running out on a long
-        # book. If nothing came back, the adapter is asking for pages that do not exist, and that is
-        # the failure worth stopping for.
         findings.append(_finding("invented_urls", said, blocking=not samples))
     offsite = sorted({host_of(u) for u in probe_fetch.asked if host_of(u) and host_of(u) != seed_host})
     if offsite:

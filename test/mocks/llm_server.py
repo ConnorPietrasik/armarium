@@ -1,29 +1,4 @@
-"""Mock model router — OpenAI-compatible, scripted, recording.
-
-Stdlib only, because the whole suite has to run with no network, no VM, no model and no server.
-
-What it fakes is an OpenAI-compatible **router**, and it fakes only what the app can still ask of
-one now that every chapter role is a `pi` run in the scraper VM: `GET /v1/models` (with
-`max_model_len`, which is where the app learns a window) and `POST /v1/chat/completions`, which the
-preflight probe is the only caller of.
-
-It keys on the **model**, never on a role name. That is not a simplification, it is the wire: an
-OpenAI router is told a model and a prompt and has no idea that one prompt came from the reviewer and
-another from the fixer. The mock used to guess a role out of the system prompt (`"Reviewer — task
-contract" in system`) and script itself accordingly, which quietly invented an interface the real
-router does not have — and it stopped being true the moment the prompt files it sniffed were deleted.
-A test that wants per-role behaviour scripts the model that role is configured with.
-
-  POST /mock/script    {"radiance": [...], ...}      queued answers per model (last entry repeats)
-  GET  /mock/requests  recorded requests
-  POST /mock/reset     clear the log + restore defaults
-  POST /mock/faults    {"models": [...], "status": {...}, "malformed": {...},
-                        "reasoning_eats": {...}, "latency_ms": n}
-
-A scripted answer may be a string (sent as the assistant text), a dict with `raw` (sent verbatim,
-with `status`), or any other dict (serialised as JSON text, which is what a model that answers in
-JSON looks like on the wire).
-"""
+"""Mock model router — OpenAI-compatible, scripted, recording."""
 
 from __future__ import annotations
 
@@ -36,11 +11,7 @@ from typing import Any
 
 from test.mocks.http import QuietServer
 
-#: The mock's key. Tests set the same value in the env var the app resolves, so a missing
-#: or wrong key is a real 401 path, not a skipped assertion.
 MOCK_KEY = "mock-llm-key"
-#: what an unscripted call answers. Short, non-empty and plain: the preflight probe needs a
-#: completion, and anything that cares about an answer scripts one instead of trusting this.
 DEFAULT_ANSWER = "stub answer"
 
 
@@ -100,8 +71,6 @@ class MockRouter:
     # --- scripting --------------------------------------------------------
 
     def script(self, **per_model: list[Any]) -> None:
-        """Queue responses per model. When a queue empties, its last entry repeats, so
-        "answers twice then goes quiet" is a two-entry script."""
         with self._lock:
             for model, items in per_model.items():
                 self._script[model] = list(items)
@@ -182,13 +151,6 @@ class MockRouter:
         )
 
     def _eaten_for(self, model: str, body: dict) -> bool:
-        """reasoning_eats=N (or {"radiance": N}): answer N calls per model with the shape
-        a reasoning model gives when the thinking consumed the whole output budget - HTTP
-        200, finish_reason "length", no content, all the tokens in reasoning.
-
-        A request that turns thinking off (enable_thinking:false or reasoning_effort:"none")
-        is answered normally: that is what the real router does, and finding that knob is
-        the whole point of the app's thinking handling."""
         ctk = body.get("chat_template_kwargs") or {}
         if ctk.get("enable_thinking") is False or body.get("reasoning_effort") == "none":
             return False
@@ -204,7 +166,7 @@ class MockRouter:
         prompt = sum(len(m.get("content", "")) for m in body.get("messages", []))
         asked = int(body.get("max_tokens") or 1024)
         usage = {"prompt_tokens": max(1, prompt // 4), "completion_tokens": max(1, len(content) // 4)}
-        if length:  # every output token went into the thinking; there is no answer
+        if length:
             usage = {
                 "prompt_tokens": usage["prompt_tokens"],
                 "completion_tokens": asked,
@@ -221,8 +183,6 @@ class MockRouter:
                     "finish_reason": "length" if length else "stop",
                 }
             ],
-            # Deliberately crude token counts (chars/4, floor 1): enough to prove the
-            # counters count and are never enforced.
             "usage": usage,
         }
 

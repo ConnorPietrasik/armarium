@@ -1,13 +1,5 @@
-# armarium-vm-boot.service — HOST-side unit: boot the scraper VM after libvirt and the virtual
-# network exist. libvirt's own autostart fires while libvirtd is initialising, which is before the
-# virbr0 network is up; the domain then sits "shut off" after a host reboot and every job in the
-# queue waits on a box nobody remembers to start. Idempotent (an already-running domain is left
-# alone) and loud on failure, so a stopped VM after boot is visible in `systemctl --failed`.
-#
-# Install, on the server (RUNBOOK step 2), once:
-#   sudo cp /opt/armarium/deploy/guest/armarium-vm-boot.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable armarium-vm-boot
-# Fix the virsh path in ExecStart first if `command -v virsh` is not /usr/bin/virsh.
+# Boots the scraper VM after virbr0 exists; libvirt's own autostart fires before the network is up.
+# Install: copy to /etc/systemd/system/, daemon-reload, enable (RUNBOOK step 2).
 
 [Unit]
 Description=Armarium scraper VM — boot start after libvirt and virbr0

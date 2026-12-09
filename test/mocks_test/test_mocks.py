@@ -1,8 +1,4 @@
-"""The mocks themselves are tested.
-
-A mock that lies is worse than no mock: these tests pin the contract the adapter, the
-doctor and the pipeline depend on, so a green suite can never mean "the mock agreed".
-"""
+"""The mocks themselves are tested."""
 
 from __future__ import annotations
 
@@ -52,7 +48,6 @@ def test_serves_the_committed_fixture_verbatim(site):
 def test_synopsis_is_at_1_html_and_chapter_1_at_2_html(site):
     assert "内容简介".encode() in get(site, f"/read/{BOOK_ID}/1.html")
     assert "第1章".encode() in get(site, CHAPTER_URL)
-    # synthesised from the bulk text: the title, at URL number = chapter number + 1
     chapter_two = chapter_titles(61, "shape-a|titles")[1].split(" ", 1)[1]
     assert chapter_two.encode() in get(site, f"/read/{BOOK_ID}/3.html")
     assert "第2章".encode() in get(site, f"/read/{BOOK_ID}/").decode().encode()
@@ -153,13 +148,7 @@ def test_requests_are_recorded_for_gates(site):
 
 
 def test_the_mock_is_generated_and_there_is_nothing_to_read_off_disk(site):
-    """There is no `fixtures/` in this repository at all, which is the whole point.
-
-    A committed fixture is somebody's novel, and a mock that falls back to a capture on disk serves
-    different bytes on the machine that captured them than on a fresh clone - the tests that hold two
-    adapter paths against each other then pass in one place and fail in the other, which is the worst
-    shape because the suite looks green from where you sit.
-    """
+    """There is no `fixtures/` in this repository at all, which is the whole point."""
     assert not (Path(__file__).resolve().parents[2] / "fixtures").exists(), (
         "a fixtures/ directory reappearing means site bytes came back into the repository"
     )
@@ -194,18 +183,10 @@ def test_router_is_openai_compatible_and_keyed(router):
 
 
 def test_scripting_is_per_model_and_the_last_entry_repeats(router):
-    """The mock scripts on the model, because that is all the wire says.
-
-    It used to sniff the role out of the system prompt (`"Reviewer — task contract" in system`) and
-    answer in the JSON shape that role's deleted prompt demanded. A real OpenAI router cannot tell
-    those apart, so the mock was testing an interface that does not exist — and it broke the moment
-    the prompt files it read were deleted, which is the tell: a mock whose behaviour depends on the
-    wording of a prompt is a mock of the prompt, not of the router.
-    """
+    """The mock scripts on the model, because that is all the wire says."""
     router.script(**{router.model: [{"answer": "ONE"}, {"answer": "TWO"}]})
     assert "ONE" in call(router, "q").json()["choices"][0]["message"]["content"]
     assert "TWO" in call(router, "q").json()["choices"][0]["message"]["content"]
-    # the queue is exhausted, so the last entry repeats rather than the mock going silent
     assert "TWO" in call(router, "q").json()["choices"][0]["message"]["content"]
 
 
@@ -259,23 +240,12 @@ def test_vm_requires_the_machine_token_on_every_endpoint(site, tmp_path):
 
 
 def test_the_vm_probes_the_router_with_its_own_key(tmp_path, site, router):
-    """`/guest/model_probe` exists for one fact no other check can produce: whether the router accepts
-    the key *this box* was built with. So the mock has to make the request, not grade it.
-
-    The mock router enforces keys for real, so this proves each answer the doctor reads — and proves the
-    mock does not answer "fine" to everything, which is the failure rule 44 already found in this file
-    once (a mock that forgives the behaviour under test makes every test above it worthless).
-    """
     models = f"{router.base_url}/models"
     with MockVM(site=site, state_dir=tmp_path, model_key=MOCK_KEY) as vm:
-        # Nothing pushed since this boot: the box's egress is output-policy-drop, so it says so instead of
-        # spending the probe's 30 s learning what it already knows. The key facts still come back, because
-        # comparing a key against another key needs no network.
         dark = vm.model_probe(models)
         assert dark["ok"] is False and dark["status"] is None and dark["router_pushed"] is False, dark
         assert "no router exception" in dark["reason"] and dark["key_sha256"], dark
 
-        # egress opened, which is what the app does on its own pass before it asks the box for anything
         vm.apply_router("router.example", ["203.0.113.7"], 443)
         ok = vm.model_probe(models)
         assert ok["ok"] is True and ok["status"] == 200 and ok["router_pushed"] is True, ok
@@ -319,19 +289,11 @@ def test_vm_refuses_to_fetch_what_is_not_allowlisted(site, tmp_path):
 
 
 def test_an_empty_allowlist_denies_everything_rather_than_permitting_it(site, tmp_path):
-    """The state every deployment actually starts in, and the one the mock used to paper over.
-
-    The real box seeds `/var/lib/armarium/proxy-allowlist.json` empty at build time and its proxy reads
-    an empty list as deny. The mock used to read the same emptiness as "no restriction" - and then
-    rewrite its own allowlist to include the origin it was asked for - so every offline scrape ran
-    against a box that would have refused nothing, while the real guest refuses everything.
-    """
     with MockVM(site=site, state_dir=tmp_path, allowlist=()) as vm:
         assert vm.allowlist == []
         with pytest.raises(Exception) as exc:
             vm.scrape({"novel_id": 1, "url": site.url(CHAPTER_URL), "mode": "chapter"})
         assert "no site allowlist" in str(exc.value), str(exc.value)
-        # and the refusal did not quietly invent a policy for itself
         assert vm.allowlist == []
 
 
@@ -341,8 +303,6 @@ def test_vm_healthz_reports_firewall_state_for_the_doctor(site, tmp_path):
         assert info["ok"] and info["firewall"]["active"] is True
         egress = info["firewall"]["egress"]
         assert egress["deny_private"] and egress["deny_direct_80_443"] and egress["proxy_only"]
-        # "none" until somebody pushes one. A mock that always claimed a router exception
-        # could never show the drift the doctor's vm_agent_router exists to catch.
         assert egress["router_exception"] == "none" and info["router"] == {"pushed": False}
         assert egress["app_exception"]
         assert info["allowlist_sha256"] == vm.allowlist_sha256
@@ -360,8 +320,6 @@ def test_vm_healthz_reports_firewall_state_for_the_doctor(site, tmp_path):
 
 
 def test_reasoning_eats_fault_answers_like_a_real_reasoning_model(router):
-    """The fault has to produce the shape the real router produces on budget exhaustion:
-    200, no content, finish_reason length, all output tokens counted as reasoning."""
     status, payload = router.handle_completions(
         {"model": "radiance", "max_tokens": 128, "messages": [{"role": "user", "content": "TRANSLATE: x"}]},
         {"authorization": f"Bearer {router.key}"},

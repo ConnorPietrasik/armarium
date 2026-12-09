@@ -1,10 +1,4 @@
-"""Chapter number / title parsing, including Chinese numerals.
-
-Chapter-number parsing is code, not prompt text (DESIGN: languages/ holds only the
-task contract). Ordering chapters by parsed title number instead of URL position is
-a load-bearing rule: the pilot site's URL number is exactly chapter number + 1
-because /read/<id>/1.html is the synopsis.
-"""
+"""Chapter number / title parsing, including Chinese numerals."""
 
 from __future__ import annotations
 
@@ -39,7 +33,6 @@ GROUPS = {"万": 10**4, "萬": 10**4, "亿": 10**8, "億": 10**8}
 
 _NUM_CHARS = "".join([*DIGITS, *UNITS, *GROUPS])
 
-# 章/节 = chapters. 卷/回/幕 are separate structures: parsed, but not chapter numbers.
 _CH_MARK = "章節节张"
 _UNIT_MARK = "卷回集幕折部"
 
@@ -47,7 +40,6 @@ RE_NUM = re.compile(rf"第\s*([{_NUM_CHARS}0-9]+)\s*([{_CH_MARK}{_UNIT_MARK}])")
 RE_BARE = re.compile(r"^\s*(?:chapter|ch\.?|no\.?)\s*([0-9]+)", re.I)
 RE_PREFIX = re.compile(r"^\s*([0-9]{1,4})\s*[\.、:：\-－]")
 
-# Non-chapter entries that show up in a chapter list (synopsis, extras, closing note).
 SPECIALS: dict[str, str] = {
     "内容简介": "synopsis",
     "简介": "synopsis",
@@ -66,11 +58,8 @@ SPECIALS: dict[str, str] = {
 
 @dataclass(frozen=True)
 class ChapterTitle:
-    """Parsed title. number is None for extras/synopsis — those never enter the
-    monotonic numbering check, they are recorded with a kind instead."""
-
     number: int | None
-    kind: str  # chapter | synopsis | extra | front | back | volume | unknown
+    kind: str
     title: str
     marker: str | None = None
 
@@ -83,7 +72,6 @@ def cn_to_int(s: str) -> int | None:
     if s.isdigit():
         return int(s)
     if all(c in DIGITS for c in s):
-        # A run of bare digits is positional (一〇八), not additive.
         return int("".join(str(DIGITS[c]) for c in s))
     if any(c not in DIGITS and c not in UNITS and c not in GROUPS for c in s):
         return None
@@ -92,7 +80,7 @@ def cn_to_int(s: str) -> int | None:
         if c in DIGITS:
             num = DIGITS[c]
         elif c in UNITS:
-            section += (num or 1) * UNITS[c]  # 十二 == 12, not 2
+            section += (num or 1) * UNITS[c]
             num = 0
         else:
             section = (section + num) * GROUPS[c]

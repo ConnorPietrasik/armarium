@@ -12,11 +12,7 @@ from app import repo
 
 @pytest.fixture
 def seeded(ui_client: TestClient, db, novel: int) -> str:
-    """Two cast entries written through the guarded API, as the operator's own writes leave them.
-
-    There is no table under this fixture any more: an entry is created as a file, and the index row
-    is the cache of it.
-    """
+    """Two cast entries written through the guarded API, as the operator's own writes leave them."""
     for body in (
         {"term": "西稚", "target": "Xi Zhi", "gender": "female"},
         {"term": "明野", "target": "Ming Ye", "gender": "male", "body": "## who\nThe protagonist."},
@@ -50,13 +46,6 @@ def test_the_library_lists_entries_with_their_digests(ui_client: TestClient, nov
 def test_a_spelling_the_book_already_uses_cannot_be_edited_away(
     ui_client: TestClient, db, novel, chapter, store, seeded
 ):
-    """Two doors for one act is the bug: an edit that changes `target` silently leaves the stored
-    chapters spelling the old name, and the file — which is the truth — says the new one.
-
-    So once the novel has any stored text at all, this route refuses the change and names the other
-    door. The rename is a different act: it writes a new immutable object per final chapter, moves the
-    pointer, and re-queues what was not final.
-    """
     chapter_id, revision_id = chapter
     _digest, path = store.put_text("translations", novel, "Xi Zhi waited at the gate.\n")
     tid = repo.add_translation(
@@ -85,8 +74,6 @@ def test_the_same_edit_is_ordinary_before_the_book_exists(ui_client: TestClient,
 
 def test_an_edit_settles_the_fields_it_touches(ui_client: TestClient, novel: int, seeded: str):
     before = ui_client.get(f"/api/novels/{novel}/library/西稚").json()
-    # created by hand through this route, so it starts decided: the pair a chapter can plausibly
-    # get wrong and a human cannot
     assert before["locked"] == ["gender", "target"]
     r = ui_client.put(
         f"/api/novels/{novel}/library/西稚",
@@ -105,8 +92,6 @@ def test_an_edit_settles_the_fields_it_touches(ui_client: TestClient, novel: int
     events = [e["message"] for e in ui_client.get(f"/api/novels/{novel}").json()["events"]]
     assert any("entry edited" in m and "decided: gender, target" in m for m in events), events
 
-    # decide one field only, so "accumulate" is something the test can actually see rather than a
-    # pair both halves of which were decided when the card was created
     one = ui_client.get(f"/api/novels/{novel}/library/西稚").json()
     ui_client.put(f"/api/novels/{novel}/library/西稚", json={"locked": ["target"], "expect": one["sha256"]})
     again = ui_client.put(f"/api/novels/{novel}/library/西稚", json={"gender": "female"})
@@ -132,8 +117,6 @@ def test_prose_sections_come_back_split_and_can_be_replaced(ui_client: TestClien
 
 
 def test_a_human_may_still_edit_what_they_decided(ui_client: TestClient, novel: int, seeded: str):
-    """The lock stops agents, not the person who set it: this route is reachable only behind the
-    edge key and the admins group, so its caller outranks the file."""
     ui_client.put(f"/api/novels/{novel}/library/明野", json={"locked": True})
     r = ui_client.put(f"/api/novels/{novel}/library/明野", json={"body": "He/him. Settled.", "locked": True})
     assert r.status_code == 200, r.text
@@ -180,8 +163,6 @@ def test_style_and_questions_are_editable_and_nothing_else_is(ui_client: TestCli
     assert "No contractions" in Path(seeded, "style.md").read_text(encoding="utf-8")
     assert ui_client.get(f"/api/novels/{novel}/library").json()["style"].startswith("# Style")
 
-    # the name is in the body so the app's whitelist is what refuses, not a router failing to
-    # match a slashed path — and an entry is never editable through this route, locked or not
     for name in ("cast/西稚.md", "open-questionz.md", "../../etc/passwd", "synopsis/0001.md", ""):
         bad = ui_client.put(f"/api/novels/{novel}/library/text", json={"name": name, "text": "x"})
         assert bad.status_code == 400, f"{name!r} was accepted: {bad.text}"
@@ -195,8 +176,6 @@ def test_an_unreadable_entry_is_reported_loudly(ui_client: TestClient, novel: in
 
 
 def test_the_index_and_the_files_stay_agreed(ui_client: TestClient, db, novel: int, seeded: str):
-    """PUT writes a file and syncs the row, so a chapter's prompt index cannot enforce a spelling
-    the file no longer says."""
     ui_client.put(f"/api/novels/{novel}/library/西稚", json={"target": "Sister Zhi", "gender": "female"})
     row = db.conn.execute(
         "select * from library_index where novel_id = ? and term = '西稚'", (novel,)
@@ -215,9 +194,6 @@ def test_a_renamed_book_keeps_its_library(ui_client: TestClient, db, novel: int,
 def test_a_second_surface_form_of_a_name_is_an_alias_not_an_entry(
     ui_client: TestClient, novel: int, seeded: str
 ):
-    """青云宗 and 青云门 are one sect written two ways. Two files means two mention counts and two
-    English names in the book — the exact failure the library exists to prevent — so a claimed name
-    sends you to the entry that owns it."""
     ok = ui_client.post(
         f"/api/novels/{novel}/library",
         json={"term": "青云宗", "kind": "org", "target": "Qingyun Sect", "aliases": ["青云门"]},
@@ -237,8 +213,6 @@ def test_a_second_surface_form_of_a_name_is_an_alias_not_an_entry(
 
 
 def test_a_name_carries_its_kind_and_what_it_means(ui_client: TestClient, novel: int, seeded: str):
-    """A sect is not a person without a gender, and a transliterated name costs the reader its
-    meaning unless the meaning is written down beside it."""
     ui_client.post(
         f"/api/novels/{novel}/library",
         json={"term": "天材阁", "kind": "org", "target": "Tiancai Pavilion", "literal": "Heavenly Material"},
@@ -249,7 +223,7 @@ def test_a_name_carries_its_kind_and_what_it_means(ui_client: TestClient, novel:
     assert got["locked"] == ["gender", "target"]
 
     row = ui_client.put(f"/api/novels/{novel}/library/天材阁", json={"literal": "Heavenly Stuff"})
-    assert row.status_code == 200, row.text  # a human may rewrite it; the lock covers target and gender
+    assert row.status_code == 200, row.text
     assert "Heavenly Stuff" in Path(seeded, "cast", "天材阁.md").read_text(encoding="utf-8")
 
     person = ui_client.put(f"/api/novels/{novel}/library/明野", json={"kind": "person", "gender": "male"})
@@ -265,11 +239,7 @@ def test_a_name_carries_its_kind_and_what_it_means(ui_client: TestClient, novel:
 def test_renaming_a_name_re_renders_the_final_chapters_and_keeps_the_old_one(
     ui_client: TestClient, db, store, novel: int, chapter, seeded: str
 ):
-    """ "I hate this name" is the operator's own decision, and the store stays immutable.
-
-    The chapter's pointer moves to a *new* object with the new spelling; the previous candidate is
-    still readable, because a rename is not a licence to destroy a stored answer.
-    """
+    """ "I hate this name" is the operator's own decision, and the store stays immutable."""
     chapter_id, rev_id = chapter
     _digest, path = store.put_text(
         "translations", novel, "Xi Zhi looked at Ming Ye.\n\nXi Zhi said nothing.\n"
@@ -306,8 +276,6 @@ def test_renaming_a_name_re_renders_the_final_chapters_and_keeps_the_old_one(
 def test_a_rename_that_changes_nothing_is_answered_not_applied(
     ui_client: TestClient, novel: int, seeded: str
 ):
-    """A rename that names a spelling the entry already has, or no entry at all, is answered — not
-    applied, and not quietly accepted."""
     same = ui_client.post(f"/api/novels/{novel}/library/rename", json={"slug": "西稚", "target": "Xi Zhi"})
     assert same.status_code == 409 and "already spelled" in same.json()["error"]
     assert (
@@ -322,8 +290,6 @@ def test_a_rename_that_changes_nothing_is_answered_not_applied(
 def test_a_chapter_still_in_flight_is_re_queued_not_re_written(
     ui_client: TestClient, db, store, novel: int, chapter, seeded: str
 ):
-    """Paying a model to re-type a name is not what a rename is for: a candidate that has not
-    survived its reviewer is queued, and the new spelling is in front of the role that runs."""
     from app import jobs
 
     chapter_id, rev_id = chapter
@@ -361,8 +327,6 @@ def test_rebuild_is_the_route_that_admits_it_cannot_read_a_file(
 def test_the_reader_can_ask_what_a_pinned_name_means(
     ui_client: TestClient, db, store, novel: int, chapter, seeded: str
 ):
-    """The reading view's hover: the term, the pinned spelling and the literal meaning, longest
-    name first so a nested name still wins. Nothing here rewrites a translation."""
     chapter_id, rev_id = chapter
     ui_client.post(
         f"/api/novels/{novel}/library",

@@ -1,19 +1,5 @@
 #!/usr/bin/python3
-"""The scraper VM's egress proxy: the only way anything leaves the guest.
-
-Reads the allowlist the app pushed (`/var/lib/armarium/proxy-allowlist.json`, written by
-`app/guest/agent.py` when the app syncs the DB's domain list) and refuses everything else
-— refusing *before* resolving, so a domain that is not on the list cannot even be looked
-up. nftables behind this makes the position structural: this process is the only thing the
-firewall lets out, and this file is the only thing that lets a name through.
-
-CONNECT-only in spirit: it relays bytes and never parses the payload. It is a gate, not a
-cache — no pooling, no keep-alive tricks, no DNS results kept.
-
-Config is re-read when the file changes, which is how an allowlist sync takes effect
-without restarting the socket (the agent asks systemd to reload where systemd exists; off
-it, this reload-on-change is the whole reload path).
-"""
+"""The scraper VM's egress proxy: the only way anything leaves the guest."""
 
 from __future__ import annotations
 
@@ -41,13 +27,7 @@ class Allowlist:
         self.complained: str | None = None
 
     def _cannot_read(self, why: str) -> tuple[list[str], str]:
-        """Deny everything, and say why once per change of state.
-
-        "0 domains" is a legitimate answer (the app has not pushed a list yet) and it is
-        also what a permission error on the directory looks like from here. The second case
-        took an hour to find because every layer reported the same benign number, so the
-        difference gets a line in the log: one message when it breaks, one when it heals.
-        """
+        """Deny everything, and say why once per change of state."""
         if self.complained != why:
             self.complained = why
             print(
@@ -67,8 +47,6 @@ class Allowlist:
                 try:
                     conf = json.loads(self.path.read_text(encoding="utf-8"))
                 except (ValueError, OSError) as e:
-                    # A half-written file must not open the gate: an unreadable allowlist
-                    # means "deny everything", and the log says so.
                     self._cannot_read(str(e))
                 else:
                     if self.complained is not None:
@@ -80,9 +58,6 @@ class Allowlist:
             return self.domains, self.sha
 
     def allows(self, host: str) -> bool:
-        """Exact host or a subdomain of a listed domain — and nothing else. A bare
-        `example.com` on the list therefore covers `www.example.com` but never
-        `evil-example.com`, which is the one way an allowlist usually leaks."""
         host = host.strip().lower().strip(".")
         return any(host == d or host.endswith("." + d) for d in self.domains if d)
 
@@ -124,7 +99,6 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             self._refuse(host, target[1])
             return
         try:
-            # Resolved here, after the gate, and never before it.
             remote = socket.create_connection(target, timeout=30)
         except OSError as e:
             self.send_error(502, f"{host}: {type(e).__name__}")
@@ -174,8 +148,6 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     # --- plumbing ---------------------------------------------------------
 
     def _pump(self, remote: socket.socket, *, read_client: bool = True) -> None:
-        """Copy bytes both ways until either side closes. Nothing is parsed, stored, or
-        rewritten: the gate decides, then gets out of the way."""
         sel = selectors.DefaultSelector()
         client = self.connection
         for s in (client, remote):
@@ -184,7 +156,6 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             sel.register(client, selectors.EVENT_READ, remote)
             sel.register(remote, selectors.EVENT_READ, client)
             if not read_client:
-                # the request was already consumed from the client; only the answer is left
                 sel.unregister(client)
             while True:
                 for key, _ in sel.select(timeout=120):
@@ -202,7 +173,6 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         finally:
             sel.close()
             with contextlib.suppress(OSError):
-                # closing a socket the other end already reset is normal here, not news
                 remote.close()
 
 
@@ -210,8 +180,6 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    #: a client that hangs up mid-relay is what a browser does at the end of every
-    #: connection, and the stock handler prints a 15-line traceback into the journal for it
     DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)
 
     def handle_error(self, request, client_address) -> None:
@@ -229,8 +197,6 @@ def main(argv: list[str]) -> int:
     except OSError, ValueError:
         listen = os.environ.get("ARMARIUM_GUEST_PROXY_LISTEN", "127.0.0.1:8888")
     host, _, port = str(listen).rpartition(":")
-    # never bind anything but loopback: this is not a public proxy, and a guest that
-    # forwards its own subnet to the internet is the exact thing it exists to prevent
     if host not in ("127.0.0.1", "localhost", ""):
         print(f"armarium-proxy: refusing to bind {host}: loopback only", file=sys.stderr)
         return 2

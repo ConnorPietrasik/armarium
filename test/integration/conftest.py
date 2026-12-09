@@ -1,10 +1,4 @@
-"""Integration fixtures: the real listeners over real sockets.
-
-The submit listener is served with uvicorn on a loopback port (exactly how it runs in the
-container, minus Traefik) so the VM->app contract is exercised over HTTP, not by calling
-functions. The UI is exercised through ASGI because the point there is the guard and the
-payloads, not the socket.
-"""
+"""Integration fixtures: the real listeners over real sockets."""
 
 from __future__ import annotations
 
@@ -28,11 +22,7 @@ def free_port() -> int:
 
 
 class Listener:
-    """A real uvicorn server on a loopback port.
-
-    Not named `Test*`: pytest collects any imported class whose name starts with `Test`, and a class
-    with an `__init__` is a collection warning that hides the ones worth reading.
-    """
+    """A real uvicorn server on a loopback port."""
 
     def __init__(self, app, host: str = "127.0.0.1") -> None:
         self.port = free_port()

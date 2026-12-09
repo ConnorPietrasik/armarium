@@ -1,11 +1,4 @@
-"""SQLite index + job queue.
-
-The DB is the queue: workers claim a row atomically under BEGIN IMMEDIATE, so a crash
-mid-chapter cannot corrupt a novel and replay is safe (every step is idempotent: the
-blob is content-addressed, the row's "current" pointer is flipped last).
-
-No caps live here. tokens_in/tokens_out are counters to be read, not enforced.
-"""
+"""SQLite index + job queue."""
 
 from __future__ import annotations
 
@@ -251,7 +244,6 @@ create unique index if not exists jobs_id on jobs (id);
 create table if not exists meta (key text primary key, value text);
 """
 
-# Columns added after the first release of the schema, backfilled by DB.migrate().
 ADDABLE_COLUMNS: list[tuple[str, str, str]] = [
     ("site_contacts", "next_at", "real"),
     ("novels", "status", "text"),
@@ -269,119 +261,33 @@ ADDABLE_COLUMNS: list[tuple[str, str, str]] = [
     ("jobs", "not_before", "real"),
 ]
 
-# A dev database may also be missing a table that was added after it was opened. `CREATE TABLE IF NOT
-# EXISTS` in the schema covers that, but a table that arrived *with a column* keeps the old shape, and
-# the failure is an `OperationalError: no such column` from a submit listener on a laptop — so the
-# columns that were added to already-existing tables are listed above and re-checked here.
-
-
 DEFAULT_SETTINGS: dict[str, object] = {
     "provider": {
         "base_url": "https://llm.pietrasik.top/v1",
-        # Verified against the real router: llm.pietrasik.top serves "default" and
-        # "Qwen3.8-Flash-Next"; "radiance" is the router's own name, not a model id.
         "model": "default",
         "api_key_env": "ARMARIUM_LLM_API_KEY",
         "extra_headers": {},
-        "concurrency": 3,  # a setting, not a ceiling
-        "run_window": None,  # e.g. {"start": "22:00", "end": "08:00"}
-        # 0 = no client timeout. A thinking model with a whole window to fill can take
-        # minutes per call, and a client that gives up mid-answer loses a chapter that was
-        # going to answer; the worker's own shutdown and the retry loop are the bounds.
+        "concurrency": 3,
+        "run_window": None,
         "timeout_s": 1800,
-        # off | auto | on. auto (the default) sends nothing and lets the model think; if it
-        # spends the entire budget thinking and returns no text, the call is re-asked
-        # without thinking and the chapter records that it happened. Measured on this
-        # router with a real chapter: thinking on used 40 000/40 000 output tokens and
-        # produced nothing, thinking_budget was ignored, only "do not think" translated
-        # (16 s vs 46 s). The choice is the operator's, in the Settings panel.
         "thinking": "auto",
-        # There is no `runtime` setting any more. Every chapter role is a `pi` run inside the scraper
-        # VM — the app builds a job directory, the box runs the role with a shell-less tool list, and
-        # the app applies or refuses what comes back. The completion path that used to sit behind this
-        # setting is deleted, so there is nothing left to choose between and no setting that can put a
-        # chapter on a route the design does not intend. A box with no guest parks its jobs with a
-        # visible reason ("no scraper VM configured"), which is the honest failure.
-        # How long the guest may keep one agent run before the app stops waiting for an answer
-        # that will not come. Long by design: a chapter of translation with thinking on is minutes,
-        # and the alternative (a short bound) fails the chapters that were going to work.
         "agent_timeout_s": 3600,
-        # How many times a job may be sent again after a run goes silent. Each one is a model call
-        # paid for, and a box that keeps dying is something to fix rather than something to retry:
-        # past this bound the job is parked with the reason, for a human to read.
         "agent_redispatch": 2,
-        # How many agent runs the box may have at once. The guest's own
-        # `ARMARIUM_GUEST_CONCURRENCY` has to say the same number or the extra jobs queue inside
-        # the box instead of the queue. The worker dispatches one job at a time today, so this is
-        # the gate that makes a bigger number mean something when it stops being one - and the
-        # reason to keep it at 1 while one model is loaded at a time: a second role's model would
-        # evict the first from the GPU.
-        # Raising it needs three things to agree, which is why the number is not simply bigger: this
-        # setting, ARMARIUM_GUEST_CONCURRENCY in the guest image (build.sh puts it in /etc/armarium/
-        # guest.env, so it is a rebuild), and the guest's memory ceiling for the agent's cgroup -
-        # 3G in the shipped unit, overridden at build time by a drop-in sized from the guest's RAM.
-        # Ask for more sessions than the ceiling holds and the runs are killed in the cgroup, which
-        # reaches the queue as a failed job with nothing in the UI naming memory as the cause.
         "agent_concurrency": 1,
         # --- the adapter pipeline ---------------------------------------------------------------
-        # How many draft -> execute -> review rounds a site gets before the novel is parked with the
-        # findings attached. A model that cannot read a site is not improved by a fourth attempt, and a
-        # loop that ends only when it succeeds is a loop that spends money forever.
         "adapter_rounds": 3,
-        # How many pages the drafter is shown. This counts pages *kept*, not requests: a site whose
-        # footer links all 404 should still deliver its chapters, and a drafter given one chapter page is
-        # being asked to describe a book from a paragraph.
         "adapter_evidence_pages": 5,
-        # How long one page walk may take. The walk *sleeps* between pages, so this is the tier's spacing
-        # times the page count with room to spare — on `normal` (30-90 s apart) eight pages can take a
-        # quarter of an hour. Set it lower than that and it does not save time, it delivers a shorter
-        # draft and a report that says so. 0 means no wall-clock bound: the page count is the only stop.
         "adapter_evidence_budget_s": 900,
-        # Which politeness tier an unfamiliar site gets while there is no adapter to ask. `safe` wants two
-        # to six minutes before its first request and an hour after one, which buys the drafter a single
-        # page; `aggressive` (10-25 s) is only something to point at a site you are on speaking terms
-        # with. An unknown name is refused by the guest rather than silently retuned.
         "adapter_evidence_tier": "normal",
-        # No output cap: a request asks for the context window minus its prompt. Name a
-        # number here only if you want one; context_window=None learns the real value
-        # from the router's own /models answer at preflight.
         "max_output_tokens": None,
         "context_window": None,
-        # Which model answers per role, e.g. {"translator": {"model": "Qwen4-35B"},
-        # "reviewer": {"model": "Qwen3.8-27B"}}. The fast model drafts, the thorough one
-        # judges; what each is shown and how big its ask is stay shared. The librarian belongs here
-        # too and should be pointed at the cheap model: it runs once per chapter and decides spellings
-        # rather than writing prose.
         "roles": {},
     },
     "fix_rounds": 4,
     "politeness_tier": "safe",
-    # One request per site per this many seconds, tracked in `site_contacts`, plus up to ±25% jitter
-    # (see `repo.SITE_PACE_JITTER`): the operator set four minutes, and asked for it to be noisy rather
-    # than metronomic. What this paces is *asking a site something*, not pages — a bulk download is one
-    # ask for the whole novel, a re-poll is one, and a page crawl gets `scrape_batch` pages per ask.
-    # Four minutes therefore feeds a 292-page book in twelve visible visits (~50 minutes) instead of
-    # twelve days, which is the difference between a bound someone runs and a bound someone disables.
-    # Zero is no pacing, which a test suite of a mock site needs to be able to say out loud.
     "site_request_gap_s": 240,
-    # How many pages one visit to a site may fetch, so that a book with no whole-novel download
-    # (a page-per-chapter site: 292 pages, one request each) is a queue of bounded visits instead of one
-    # ten-hour job on a box that is designed to be disposable. It bounds *pages fetched*, never
-    # chapters stored: a bulk file that already arrived is stored whole whatever this says, because
-    # truncating it would lose the book and re-download it every hour forever. 0 = one visit fetches
-    # everything the site lists.
     "scrape_batch": 25,
-    # Seconds one visit may spend. Pages per visit is half the bound and the politeness tier is the
-    # other half: 25 pages at the `safe` tier is seventy minutes of a call the app has already given up
-    # on, so the guest stops itself here instead - and never has a second visit dispatched onto a host
-    # the first is still fetching. Kept below the dispatch timeout, which waits this plus two minutes.
     "scrape_visit_budget_s": 420,
-    # Previous chapters travel with a job whole. There is no `context_chars` knob any more: clipping
-    # the neighbours is a capability cut (rule 12), and the only thing that ever read it was the
-    # deleted prompt-assembly code. There is no `translate_chunk_words` either — a `pi` translator is
-    # given the whole chapter and writes files, and the segment fence it used to be asked through went
-    # with the completion path. What the marker strings still do is let the app strip a leaked
-    # `<<<TRANSLATE-BEGIN>>>` out of a returned file (`translate_contract.MARKERS`).
 }
 
 
@@ -391,17 +297,9 @@ def now() -> float:
 
 @dataclass
 class DB:
-    """One connection, guarded: the API runs on several threads and the worker shares the
-    process, so a transaction is a critical section here (BEGIN IMMEDIATE is what makes
-    job claiming exclusive between processes)."""
-
     path: str
     conn: sqlite3.Connection
     lock: threading.RLock = field(default_factory=threading.RLock)
-    #: The thread inside `transaction()`, or None. `write()` uses it to decide whether it owns the
-    #: commit, and it is a thread *identity* rather than a boolean because a boolean cannot say whose
-    #: transaction it is: a second thread that read "yes, a transaction is open" would join one it had
-    #: no part in, and a rollback by the first thread would take the second's write with it.
     txn_owner: int | None = None
 
     @property
@@ -424,15 +322,13 @@ class DB:
         return db
 
     def migrate(self) -> None:
-        """Add columns added since a dev database was created. Cheap and idempotent: the
-        schema is one file, and a laptop database should never have to be thrown away."""
         for table, column, decl in ADDABLE_COLUMNS:
             have = {r["name"] for r in self.conn.execute(f"pragma table_info({table})")}
             if have and column not in have:
                 self.conn.execute(f"alter table {table} add column {column} {decl}")
 
     def init(self) -> None:
-        # executescript() commits on its own, so it never goes inside transaction().
+        # executescript() commits on its own, so it cannot go inside transaction()
         self.conn.executescript(SCHEMA)
         self.migrate()
         with self.transaction("immediate"):
@@ -449,41 +345,18 @@ class DB:
 
     @contextmanager
     def read(self):
-        """A read that cannot be handed a stale snapshot.
-
-        WAL gives a reader the database as of the last commit *before its own read transaction
-        began*, and an open `BEGIN IMMEDIATE` (a job claim) keeps that snapshot pinned while it runs.
-        A reader that starts inside it therefore sees a world in which work the claim committed
-        milliseconds ago has not happened. `BEGIN IMMEDIATE` on the reader's side cannot share that
-        snapshot: sqlite makes it wait for the writer, and the first read after it sees the commit.
-        Cheap when there is no writer, and correct when there is.
-        """
+        """A read that cannot be handed a stale snapshot."""
         with self.transaction("immediate"):
             yield
 
     @contextmanager
     def write_transaction(self):
-        """`BEGIN IMMEDIATE`: the shape for a decision — read a row, change it, no race.
-
-        Named for what it is for, because the other shape matters just as much. This one holds a
-        *write* transaction open across everything nested inside it, and WAL readers are pinned to
-        the snapshot from before it began. So nothing that waits for another machine belongs in it:
-        claiming a job is the right use, and posting that job to the scraper VM from inside the claim
-        is the wrong one — the box answers on another thread within milliseconds, and its answer
-        cannot see the run row the claim wrote, so a finished translation comes back as "unknown
-        job". Keep the transaction around the `update`, and let the handler run after it commits.
-        """
+        """`BEGIN IMMEDIATE`: the shape for a decision — read a row, change it, no race."""
         with self.transaction("immediate"):
             yield
 
     @contextmanager
     def transaction(self, mode: str = "deferred"):
-        # The lock is taken *before* the transaction state is read or written, and that ordering is
-        # the whole point. It used to be the other way round: this thread set `in_txn = False`, then
-        # queued for the lock; another thread read that `False`, opened a transaction of its own, and
-        # this one issued `begin` inside it — "cannot start a transaction within a transaction",
-        # raised in whichever thread lost the race, and seen in the offline suite as a warning from a
-        # thread nobody was watching while the mock VM posted an answer home.
         with self.lock:
             was, self.txn_owner = self.txn_owner, threading.get_ident()
             self.conn.execute(f"begin {mode}")
@@ -503,59 +376,22 @@ class DB:
     # --- settings ---------------------------------------------------------
 
     def _own(self):
-        """The context in which this statement's transaction commits.
-
-        Inside an explicit `db.transaction(...)` the caller's work commits as a unit, and opening a
-        second one here would commit a job claim half-finished; `self.conn` then does nothing on
-        exit except end the statement. Otherwise the lock plus `self.conn` is the whole unit of
-        work, which is the point: a statement written by the worker must be visible to the submit
-        listener's thread the moment it returns, and `execute()` alone waits for some later,
-        unrelated commit — possibly in another thread. `RLock` is reentrant, so taking it here when
-        the caller already holds it costs nothing.
-        """
+        """The context in which this statement's transaction commits."""
         return nullcontext() if self.in_txn else self._auto()
 
     @contextmanager
     def _auto(self):
-        """The statement-level transaction `write()` opens when nobody else has one.
-
-        `execute()` starts no transaction of its own here, so this is what makes a single statement
-        durable. It is *deferred*, not immediate, on purpose: a write that has to wait behind an open
-        `BEGIN IMMEDIATE` (a job claim) must not block for the claim's whole duration and must not
-        die at `busy_timeout` — the claim will not read the row this write makes, and the worker is
-        not waiting for it either. `pragma busy_timeout` still covers the write-lock handover.
-
-        This is the property the scraper VM's answer depends on. The worker claims a job, writes an
-        `agent_runs` row, and only then POSTs the job to the box; the box answers in milliseconds and
-        the submit listener must find that row. If the claim's write transaction were still open —
-        as it was when `claim()` wrapped the whole handler — WAL readers see the state from before it
-        began, and the answer to a finished translation is "unknown job".
-        """
+        """The statement-level transaction `write()` opens when nobody else has one."""
         with self.transaction():
             yield
 
     @property
     def busy(self) -> bool:
-        """True when this thread is inside `with db.lock:`.
-
-        `with self.conn` commits on exit, so a helper called inside a caller's transaction must not
-        open another one — `busy` is how it says "I am already inside, commit without me".
-        """
+        """True when this thread is inside `with db.lock:`."""
         return self.lock._is_owned()
 
     def write(self, sql: str, params: tuple | list = ()) -> None:
-        """One statement, committed, inside the connection lock. Every writer uses this.
-
-        Three reasons, in ascending order of how much time they cost:
-
-        * `execute()` alone leaves the statement in an open transaction that commits whenever the
-          next `with db.conn:` happens to run — which may be in another thread, seconds later. A
-          `pi` result posted back to the machine listener reads the run row the worker inserted a
-          moment before; uncommitted means "unknown job", and the draft is thrown away.
-        * Without the lock, two threads driving one connection raise "Recursive use of cursors not
-          allowed", which arrives as an HTTP 500 on the listener and a chapter stuck in `queued`.
-        * It makes "who may change the database" a single grep.
-        """
+        """One statement, committed, inside the connection lock. Every writer uses this."""
         with self._own():
             self.conn.execute(sql, params)
 
@@ -576,13 +412,7 @@ class DB:
             return self.conn.execute(sql, params).lastrowid
 
     def setting(self, key: str):
-        """A read takes the lock too, and that is not shyness about concurrency.
-
-        The connection is shared and a write may be sitting inside an open transaction on another
-        thread; reading in the middle of it hands the reader a half-applied database. Taking a lock
-        we already hold costs nothing, and taking it when the writer is a *different* thread is what
-        makes `set_setting` followed by `setting` mean something.
-        """
+        """A read takes the lock too, and that is not shyness about concurrency."""
         with self.lock:
             row = self.conn.execute("select value_json from settings where key = ?", (key,)).fetchone()
             return json.loads(row["value_json"]) if row else DEFAULT_SETTINGS.get(key)
@@ -596,21 +426,10 @@ class DB:
         )
 
     # --- events -----------------------------------------------------------
-    #
-    # Every one of these helpers takes the connection lock and commits. The docstring on `DB` says
-    # the API runs on several threads and the worker shares the process, and this module *is* the
-    # most concurrent code in it: a `pi` result arrives on the submit listener's thread at the same
-    # moment the worker is writing chapter state. Two threads driving one sqlite3 connection is a
-    # "Recursive use of cursors not allowed" and an HTTP 500, which is a bug report that cannot be
-    # reproduced, and one dropped event is a chapter whose history has a hole in it.
 
     def event(
         self, type_: str, message: str, novel_id: int | None = None, chapter_id: int | None = None
     ) -> None:
-        # `or None`, because 0 means "not about a chapter" in the payload world (`int(x or 0)` is how
-        # every job row is read) and `events.chapter_id` carries a foreign key. A run about a *host* —
-        # the adapter pipeline — has no chapter to point at, and recording the sentence about it should
-        # not be the thing that fails.
         self.write(
             "insert into events(novel_id, chapter_id, type, message, created_at) values(?,?,?,?,?)",
             (novel_id or None, chapter_id or None, type_, message, now()),

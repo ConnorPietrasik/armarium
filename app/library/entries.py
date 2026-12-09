@@ -1,26 +1,4 @@
-"""One glossary entry as a markdown file: frontmatter for the machine, prose for the reader.
-
-The entry is the thing a human wants to read and edit, so it is a file rather than a row:
-`cast/xi-zhi.md` opens in any editor, its body is prose about a person, and the machine fields
-are a small block of `key: value` at the top. No YAML dependency — the block is deliberately
-limited to what an entry needs (`key: value`, `[a, b]` lists, true/false, integers), because a
-full parser is a way for an agent to invent fields nothing reads.
-
-Unknown keys are kept and re-emitted: a human who adds `hair: silver` to a file must not lose it
-the first time the librarian touches that entry.
-
-Two things here decide who may write what, and both exist because a translation agent is
-well-behaved and still gets things wrong. The thorough model in the first live chapter raised
-"mislabeled pronoun" findings about a character whose gender the design had already settled — it
-read chapter 1, which genuinely misleads, and reasoned correctly from it. So:
-
-    locked: [gender, target]   the fields a human has decided; an agent may read, not write
-    ## note                    prose a human owns; an agent may read, not write
-
-Everything else an agent may edit — and it edits *slots*, replacing `## who` rather than appending
-to the file, because a body that accretes "confirmed she/her again, ch 118" is a prompt that grows
-forever, which is the whole cost curve this library was built to flatten.
-"""
+"""One glossary entry as a markdown file: frontmatter for the machine, prose for the reader."""
 
 from __future__ import annotations
 
@@ -34,8 +12,6 @@ from app.text.normalize import word_count
 
 DELIM = "---"
 
-# Machine fields, in the order they are written. Anything else in the block is a human's and is
-# carried through untouched.
 FIELDS = (
     "term",
     "kind",
@@ -50,36 +26,21 @@ FIELDS = (
     "mentions",
 )
 
-# What a name is. A clan, a sword technique, a pill and a mountain are all entries here, and the
-# distinction matters for more than tidiness: a sect has no gender, and a check that forgets that
-# is how a college ended up blamed for a character's pronouns.
 KINDS = ("person", "place", "org", "technique", "item", "term", "other")
 DEFAULT_KIND = "term"
 
-# The fields a decision can be made about. `term` is not one of them: renaming is a new file, and
-# the counters are the index's business, never the file's.
 LOCKABLE = ("target", "literal", "aliases", "gender", "role", "kind")
 
-# `locked: true` means these. It is the pair a chapter can plausibly get wrong and a human cannot
-# afford to have quietly changed.
 DEFAULT_LOCKED = ("gender", "target")
 
 GENDERS = ("male", "female", "neutral", "unknown")
 
-# The prose sections an agent may replace, and what each may hold. `note` is a human's; a section
-# name that is not in AGENT_SLOTS is treated as a human's too, so adding `## habits` protects it
-# without anyone having to configure anything.
 AGENT_SLOTS = ("who", "voice", "ties")
 HUMAN_SLOTS = ("note",)
 
-# An entry is a card, not a dossier. These are the ceilings an agent's write is measured against;
-# a human writing a longer note outranks them, and `index_block()` keeps the prompt short either
-# way by rendering one line per name, not the entry.
 SLOT_WORDS = 80
 ENTRY_WORDS = 200
 
-# A term may be used as a file name when it is word characters, dots and dashes only — which CJK
-# is. `re.UNICODE` matters: `\w` without it strips every Chinese name down to nothing.
 SAFE_NAME = re.compile(r"^[^./\\][\w.\-]{0,59}$", re.UNICODE)
 WORD = re.compile(r"[\w]+", re.UNICODE)
 SECTION = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
@@ -90,14 +51,7 @@ class EntryError(ValueError):
 
 
 def name_list(value) -> tuple[str, ...]:
-    """A list field (`aliases`, and anything like it) as a tuple, however it was written.
-
-    A bare scalar used to reach `Entry` as a string and `tuple(...)` took it one character at a time:
-    `aliases: 青云门` became the three aliases 青, 云 and 门 — each of which matches half the book, and
-    all of which the index then believed and the reader was told about. `[a, b]`, `a, b` and one bare
-    name are all accepted, because a person editing a card writes whichever of those they feel like
-    and the file is meant to stay hand-editable.
-    """
+    """A list field (`aliases`, and anything like it) as a tuple, however it was written."""
     if value is None or value is False:
         return ()
     raw = [value] if isinstance(value, str) else list(value)
@@ -111,9 +65,6 @@ def name_list(value) -> tuple[str, ...]:
 
 
 def lock_fields(value) -> tuple[str, ...]:
-    """Normalise what `locked:` says. A bool means the default pair, a list means exactly those
-    fields, and a name nothing can lock is an error rather than a lock that silently does nothing.
-    """
     if value is None or value is False:
         return ()
     if value is True:
@@ -160,7 +111,6 @@ class Entry:
             self.slug = slug_of(self)
         self.gender = self.gender if self.gender in GENDERS else "unknown"
         if self.kind not in KINDS:
-            # a sect does not have a gender, so gender is dropped as soon as it stops being a person
             self.gender = "unknown"
 
     @property
@@ -201,11 +151,6 @@ def sha256(text: str) -> str:
 
 
 def slug_of(term: str | Entry) -> str:
-    """A stable, readable file name. CJK terms keep their own characters: `西稚.md` is both a
-    valid path and the name a human would look for. Terms that cannot be a file name (slashes,
-    leading dots, leading dashes, control junk) fold to their words plus a digest, and a term
-    whose safe name is already taken by a *different* term gets the same digest suffix so two
-    entries never share a file."""
     word = term.term if isinstance(term, Entry) else str(term)
     base = slug_base(word)
     if SAFE_NAME.match(base or ""):
@@ -228,15 +173,9 @@ def unslug(name: str | Path) -> str:
 
 
 # --- the prose, as sections ------------------------------------------------
-#
-# The body is stored as text and read as sections, so a human's free-form paragraph before the
-# first `##` heading stays exactly where they put it. Preamble and any unrecognised heading are
-# human-owned; `AGENT_SLOTS` is all an agent may replace.
 
 
 def body_slots(body: str) -> dict[str, str]:
-    """The body split into `{"": preamble, "who": ..., "voice": ...}`. The empty key is the text
-    before the first heading, which belongs to whoever typed it."""
     text = str(body or "").strip("\n")
     marks = list(SECTION.finditer(text))
     out: dict[str, str] = {}
@@ -251,9 +190,6 @@ def body_slots(body: str) -> dict[str, str]:
 
 
 def render_body(parts: dict[str, str]) -> str:
-    """Sections back to text, dropping empty ones and keeping the order they were read in: a
-    human's `## habits` stays where they put it instead of drifting to the bottom of the file
-    every time an agent rewrites `## who`."""
     out = []
     for name, value in parts.items():
         text = str(value or "").strip()
@@ -263,14 +199,10 @@ def render_body(parts: dict[str, str]) -> str:
     return "\n\n".join(out)
 
 
-# Known sections, preamble first. Anything else in a body is a human's, and keeps its place.
 SLOT_ORDER = ("", *AGENT_SLOTS, *HUMAN_SLOTS)
 
 
 def set_slot(body: str, name: str, text: str, *, agent: bool = False) -> str:
-    """Replace one section. An agent may only touch `AGENT_SLOTS`, and only within the budget:
-    a librarian that wants to write 300 words about a classmate is telling us something is wrong
-    with the brief, and the answer is an error it can see, not a file that quietly doubles."""
     key = str(name or "").strip().lower()
     if agent and key not in AGENT_SLOTS:
         raise EntryError(
@@ -284,7 +216,6 @@ def set_slot(body: str, name: str, text: str, *, agent: bool = False) -> str:
         raise EntryError(f"## {key} is {word_count(text)} words; an agent's write is capped at {SLOT_WORDS}")
     parts = body_slots(body)
     if key not in SLOT_ORDER:
-        # a section nobody knows: keep it where it was rather than moving it to the end of the file
         marks = list(SECTION.finditer(str(body or "")))
         pos = next((m.start() for m in marks if m.group(1).strip().lower() == key), None)
         if pos is not None and not text:
@@ -325,7 +256,7 @@ def parse(text: str) -> tuple[dict, str]:
             break
         raw = lines[i]
         if not raw.strip() or ":" not in raw or raw.lstrip() != raw:
-            continue  # a stray blank or an indented line: prose, not a field
+            continue
         key, _, val = raw.partition(":")
         key, val = key.strip(), val.strip()
         if not key:
@@ -335,7 +266,6 @@ def parse(text: str) -> tuple[dict, str]:
         else:
             fields[key] = _scalar(val)
     else:
-        # no closing delimiter: treat the whole file as prose rather than invent an entry
         return {}, text.strip("\n")
     return fields, "\n".join(lines[i + 1 :]).strip("\n")
 
@@ -351,7 +281,6 @@ def serialize(entry: Entry) -> str:
         if key == "aliases":
             out.append(f"aliases: [{', '.join(entry.aliases)}]")
         elif key == "literal":
-            # quoted so a value containing `:` survives the round trip through `key: value`
             out.append(f'literal: "{entry.literal}"' if entry.literal else 'literal: ""')
         elif key == "locked":
             out.append(f"locked: [{', '.join(entry.locked)}]" if entry.locked else "locked: []")
@@ -402,8 +331,6 @@ def to_text(entry: Entry) -> str:
 
 
 def read(path: str | Path) -> tuple[Entry, str]:
-    """The entry and the digest of the bytes it was read from — the digest is what makes a
-    later write refuse to clobber something someone else changed."""
     p = Path(path)
     data = p.read_text(encoding="utf-8")
     slug = p.stem if SAFE_NAME.match(p.stem or "") or p.stem else ""
@@ -411,9 +338,6 @@ def read(path: str | Path) -> tuple[Entry, str]:
 
 
 def write(path: str | Path, entry: Entry) -> str:
-    """Write atomically and return the new digest. A half-written entry file is the one failure
-    mode that would poison every later read of a novel's cast, so it is a temp file and a
-    rename, never an in-place truncate."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     text = to_text(entry)
@@ -432,22 +356,7 @@ def patch(
     slots: dict[str, str] | None = None,
     **changes,
 ) -> tuple[Entry, str]:
-    """Change one entry on disk, refusing to lose anyone's work.
-
-    `expect` is the digest the caller read earlier: if the file says otherwise, something else
-    wrote it in between (a human with an editor, the librarian for another chapter) and this call
-    fails loudly instead of overwriting it. That check is not about trust — it is two writers.
-
-    Without `force`, the caller is an agent, and three things stop it:
-
-      * a field named in `locked:` may not be written;
-      * `locked:` itself may not be written — an agent that can lift a lock has no lock;
-      * prose goes through `slots=`, into `who` / `voice` / `ties`, within `SLOT_WORDS`.
-
-    `force=True` is human authority and is passed only by the authenticated UI route and the
-    operator CLI: it may write a locked field, may write any section, and is not measured against
-    the word budget. Locking a field is allowed either way, which is how a decision gets made.
-    """
+    """Change one entry on disk, refusing to lose anyone's work."""
     current, digest = read(path)
     if expect is not None and expect != digest:
         raise EntryError(

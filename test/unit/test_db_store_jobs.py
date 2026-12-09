@@ -34,16 +34,9 @@ def test_schema_matches_the_design_and_defaults_are_seeded(db):
     provider = db.setting("provider")
     assert provider["base_url"].endswith("/v1") and provider["model"]
     assert db.setting("fix_rounds") == 4
-    # The settings that decide *how* work happens, not how much: a site is asked once every
-    # `site_request_gap_s`, and there is exactly one way a chapter gets translated (a `pi` role in
-    # the scraper VM), which is why `provider` has no `runtime` key to drift. These are here because a
-    # default that moved would change the behaviour of every install silently.
     assert provider["roles"] == {}, "no role has a different model out of the box"
     assert db.setting("site_request_gap_s") == 240
-    # Pages per visit: a book with no whole-novel download (292 pages) is a queue of bounded
-    # visits, not one ten-hour job on a box meant to be disposable.
     assert db.setting("scrape_batch") == 25
-    # …and a visit is bounded in seconds as well, below the dispatch timeout the app waits on.
     assert db.setting("scrape_visit_budget_s") == 420
 
 
@@ -71,7 +64,7 @@ def test_extras_coexist_with_numbered_chapters(db, novel):
     again, created = repo.upsert_chapter(db, novel, number=None, title="内容简介", kind="synopsis")
     assert created
     order = repo.chapters_in_order(db, novel)
-    assert [c["kind"] for c in order] == ["chapter", "extra", "synopsis"]  # numbered first, by number
+    assert [c["kind"] for c in order] == ["chapter", "extra", "synopsis"]
 
 
 def test_next_unfinished_is_reading_order(db, novel):
@@ -173,14 +166,12 @@ def test_claim_is_atomic_under_contention(db, novel, chapter):
 
 
 def test_the_novel_being_read_is_claimed_first(db, novel):
-    """Queue order is: priority (reading now), then lowest chapter number. A novel you are
-    reading keeps its next few chapters ahead of every other novel's work."""
     other = repo.create_novel(db, "https://shape-a.example/read/99999/", title="other")
     db.conn.execute("update novels set last_read_number = 1 where id = ?", (novel,))
-    for n in (2, 3, 4):  # novel A: the reader is at chapter 1
+    for n in (2, 3, 4):
         cid, _ = repo.upsert_chapter(db, novel, number=n, title=f"a{n}")
         jobs.enqueue(db, "translate", novel_id=novel, chapter_id=cid)
-    for n in (1, 2):  # novel B: nobody is reading it, and its numbers are lower
+    for n in (1, 2):
         cid, _ = repo.upsert_chapter(db, other, number=n, title=f"b{n}")
         jobs.enqueue(db, "translate", novel_id=other, chapter_id=cid)
 
@@ -267,14 +258,6 @@ def test_store_refuses_unknown_kind(store, novel):
 
 
 def test_a_transaction_begins_only_after_the_lock_is_won(db):
-    """The transaction flag used to be cleared before the lock was taken, and two threads began at once.
-
-    `in_txn` is a fact about a *held lock*, so setting it outside the lock advertised "no transaction
-    is open" from a thread that was about to open one. A second thread that read that, won the lock and
-    began, then met `begin` from the first: "cannot start a transaction within a transaction", raised in
-    whichever thread lost and seen for months as a warning from a thread — the mock VM posting an answer
-    home while the worker claimed a job — rather than as the race it was.
-    """
     errors: list[str] = []
 
     def racer(tag: str) -> None:
@@ -285,7 +268,7 @@ def test_a_transaction_begins_only_after_the_lock_is_won(db):
                         "insert into events(novel_id, chapter_id, type, message, created_at) values(?,?,?,?,?)",
                         (None, None, tag, tag, 0.0),
                     )
-            except Exception as e:  # the whole point is to collect whatever the race produces
+            except Exception as e:
                 errors.append(f"{tag}: {type(e).__name__}: {e}")
 
     threads = [threading.Thread(target=racer, args=(f"t{n}",)) for n in range(4)]
@@ -299,13 +282,7 @@ def test_a_transaction_begins_only_after_the_lock_is_won(db):
 
 
 def test_a_write_from_another_thread_waits_rather_than_joining_the_transaction(db):
-    """A write that joined someone else's transaction would disappear when that transaction rolled back.
-
-    `txn_owner` is a thread identity rather than a boolean for this reason: "a transaction is open" is
-    not an answer to "may I commit this?", and the thread that opened the transaction is the only one
-    whose statements belong in it. Everyone else waits for the lock — which is a short wait, because a
-    transaction is a critical section and nothing that waits for a network belongs inside one.
-    """
+    """A write that joined someone else's transaction would disappear when that transaction rolled back."""
     release = threading.Event()
 
     def writer() -> None:
@@ -316,7 +293,7 @@ def test_a_write_from_another_thread_waits_rather_than_joining_the_transaction(d
     thread.start()
     with db.write_transaction():
         release.set()
-        time.sleep(0.3)  # long enough for the other thread to reach the lock and stop there
+        time.sleep(0.3)
         inside = db.conn.execute("select count(*) c from events where type = 'late'").fetchone()["c"]
     thread.join(timeout=10)
     assert inside == 0, "the other thread's write was enrolled in this transaction"
@@ -325,11 +302,7 @@ def test_a_write_from_another_thread_waits_rather_than_joining_the_transaction(d
 
 
 def test_the_site_ledger_counts_asks_and_says_what_is_due(db):
-    """The pace bound is a number in a setting; this is the arithmetic that turns it into a wait.
-
-    A host is the unit, not a URL: two novels, two chapters, one site being asked twice. And `gap_s=0`
-    means "do not pace", which the test suites of a mock site use out loud rather than by accident.
-    """
+    """The pace bound is a number in a setting; this is the arithmetic that turns it into a wait."""
     assert repo.site_host("https://User@shape-b.example:443/gl/19_b/bkbsP.html?x=1") == "shape-b.example"
     assert repo.site_host("shape-b.example/gl") == "shape-b.example"
     assert repo.site_host("   ") == ""
@@ -337,8 +310,6 @@ def test_the_site_ledger_counts_asks_and_says_what_is_due(db):
     assert repo.site_wait_s(db, "shape-b.example", 3600, ts=1000.0) == 0, "never asked is due now"
     repo.note_site_contact(db, "https://shape-b.example/gl/a.html", gap_s=3600, ts=1000.0)
     wait = repo.site_wait_s(db, "http://shape-b.example/gl/b.html", 3600, ts=1060.0)
-    # Not an exact number on purpose: the wait is the bound plus noise, so the arithmetic test is a
-    # range test, and the range is the noise (`SITE_PACE_JITTER`) rather than a hand-copied constant.
     assert 3600 * 0.75 - 60 <= wait <= 3600 * 1.25 - 60, wait
     assert repo.site_wait_s(db, "mirror.example", 3600, ts=1060.0) == 0, "another host is its own site"
     assert repo.site_wait_s(db, "shape-b.example", 0, ts=1060.0) == 0, "0 means no pacing"
@@ -351,13 +322,7 @@ def test_the_site_ledger_counts_asks_and_says_what_is_due(db):
 
 
 def test_the_pace_noise_is_drawn_once_and_the_wait_therefore_closes(db):
-    """Two properties of the same number, both of which break in ways an operator would call a bug.
-
-    The spread is what keeps a crawl from arriving like clockwork; the *stability* is what lets a paced
-    job ever run. Drawn on every read, the operations table would shift under the operator and a job
-    whose `not_before` had passed could be pushed back to waiting by a fresh draw — a queue that reports
-    itself paced and never drains.
-    """
+    """Two properties of the same number, both of which break in ways an operator would call a bug."""
     waits = []
     for i in range(40):
         host = f"site{i}.example"

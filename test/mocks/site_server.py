@@ -1,17 +1,4 @@
-"""Mock novel site: a **generated** site of shape A, served over HTTP.
-
-Nothing here comes from a real site. The pages are produced by `test/mocks/synthetic_site.py` from a
-seed, so they are byte-identical on every machine, and they deliberately keep the awkward structural
-details a real shape has: absolute download links on hosts that are not the novel host and must be
-discovered rather than constructed, a Referer requirement on the file, a GB18030 + CRLF body behind a
-meta tag that claims gbk, the chapter title repeated as the first paragraph, the U+3000 indent, the
-作者有话要说 block, and an index whose first URL is a synopsis page so the URL number is the chapter
-number plus one.
-
-It also drives the failures the anomaly detector is supposed to catch: a skipped chapter, an
-out-of-order list, an injected watermark, a truncated file, a different book under the same adapter,
-403/429 walls and mirror failover.
-"""
+"""Mock novel site: a **generated** site of shape A, served over HTTP."""
 
 from __future__ import annotations
 
@@ -23,19 +10,12 @@ from test.mocks.http import QuietServer
 from test.mocks.synthetic_site import SYNTH_TITLE, SyntheticSite, pilot_like
 
 BOOK_ID = "27965"
-#: the hosts shape A serves its download from; reserved names, because a mock must not name a real host
 DOWNLOAD_HOSTS = ("dl-one.example", "dl-two.example")
 WATERMARK = "<p>示例水印 www.example-watermark.test 请收藏本站</p>"
 
 
 class MockSite:
-    """A generated shape-A site over real HTTP.
-
-    Defaults to 127.0.0.1 on an ephemeral port, which is what every test wants. It can be told to bind
-    somewhere else instead - `python3 -m test.mocks.site_server --host 192.168.122.1 --port 8931` serves
-    the same pages to a scraper VM, which is the only way to test the guest end to end without touching
-    a real novel site (see deploy/guest/README.md).
-    """
+    """A generated shape-A site over real HTTP."""
 
     def __init__(self, site: SyntheticSite | None = None, *, bind: str = "127.0.0.1", port: int = 0) -> None:
         self.site = site or pilot_like(book_id=BOOK_ID)
@@ -47,17 +27,17 @@ class MockSite:
         self.requests: list[dict] = []
         self._lock = threading.Lock()
         self.faults: dict = {
-            "block_chapters": False,  # bot wall on chapter pages
-            "rate_limit": 0,  # next N chapter requests answer 429
-            "truncated_bulk": False,  # paywall-cut the TXT
-            "watermark": False,  # inject site branding into chapter bodies
-            "drop_chapter": None,  # index list skips a chapter
-            "shuffle_index": False,  # index list out of reading order
-            "swap_novel": False,  # the index is suddenly a different book
-            "first_mirror_down": False,  # pathid=0 fails, pathid=1 works
+            "block_chapters": False,
+            "rate_limit": 0,
+            "truncated_bulk": False,
+            "watermark": False,
+            "drop_chapter": None,
+            "shuffle_index": False,
+            "swap_novel": False,
+            "first_mirror_down": False,
             "require_referer": True,
             "require_pass": True,
-            "no_bulk_link": False,  # landing page links nothing
+            "no_bulk_link": False,
         }
         self._bulk_cache: str | None = None
         self._server: QuietServer | None = None
@@ -68,8 +48,6 @@ class MockSite:
     def bulk_bytes(self) -> bytes:
         raw = self._bulk_raw
         if self.faults["truncated_bulk"]:
-            # A paywall cut, not corrupt bytes: it stops at a chapter boundary, still
-            # valid GB18030, then says so in the site's own words.
             text = raw.decode("gb18030")
             stop = int(len(text) * 0.6)
             boundary = text.rfind("\r\n第", 0, stop)
@@ -131,8 +109,6 @@ class MockSite:
         if m := re.match(r"^/txt/dl-(\d+)\.html$", clean):
             return self._landing(m.group(1))
         if clean.endswith("/e/DownSys/doaction.php"):
-            # The mock keeps the original download host as the first path segment, so the
-            # adapter still sees two distinct mirrors and picks the live one.
             parts = clean.split("/")
             mirror = parts[1] if len(parts) > 2 else ""
             return self._download(query, headers, mirror)
@@ -184,7 +160,7 @@ class MockSite:
         return 200, html.encode("utf-8"), {"content-type": "text/html; charset=utf-8"}
 
     def _synth_chapter(self, n: int) -> str:
-        number = n - 1  # the pilot's off-by-one: 1.html is the synopsis
+        number = n - 1
         sc = next((c for c in self.bulk_doc().chapters if c.number == number), None)
         title = sc.title if sc else f"缺失章节 {number}"
         body = [f"<p>\u3000\u3000{title}</p>"]
@@ -220,8 +196,6 @@ class MockSite:
     def _landing(self, book_id: str) -> tuple[int, bytes, dict[str, str]]:
         del book_id
         html = self.download_html
-        # Point the two download mirrors at this server, keeping which original host each
-        # link stands for, so "discover the link, never construct it" is really exercised.
         for host in DOWNLOAD_HOSTS:
             html = html.replace(f"https://{host}", f"{self.base_url}/{host}")
         if self.faults["no_bulk_link"]:
@@ -237,7 +211,6 @@ class MockSite:
             return 503, b"mirror down", {"content-type": "text/plain"}
         headers_out = {
             "content-type": "application/octet-stream",
-            # HTTP headers are latin-1; a CN filename ships as RFC 5987 with an ASCII fallback.
             "content-disposition": "attachment; filename=\"novel.txt\"; filename*=UTF-8''%E4%BE%8B%E4%B9%A6.txt",
         }
         return 200, self.bulk_bytes(), headers_out
@@ -249,7 +222,7 @@ class MockSite:
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def log_message(self, *args) -> None:  # silence
+    def log_message(self, *args) -> None:
         del args
 
     def do_GET(self) -> None:
@@ -263,7 +236,6 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-# 1x1 jpeg-ish placeholder for cover art (store tests only care about bytes).
 _PNG = bytes.fromhex(
     "ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707"
     "07090908080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c23"
@@ -293,10 +265,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  chapter 1 {site.url('/read/27965/2.html')}")
     print(f"  bulk txt  {site.url('/download/27965')}")
     print("Ctrl-C to stop.")
-    # SIGTERM is how anything with a process table stops this: `deploy/guest/local-loop.sh` kills
-    # what it started, and the default disposition is not reliable here — a run reported "pid 259718
-    # ignored SIGTERM for 10s; killed it". Ctrl-C already worked, so the only thing missing was the
-    # polite way out.
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())

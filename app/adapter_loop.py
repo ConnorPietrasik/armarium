@@ -1,39 +1,4 @@
-"""From "here is a URL" to an active adapter, with a model in the middle and code on both sides.
-
-A site adapter used to be something a person wrote while looking at a site. That does not scale past
-the two sites this system was built against, and it is also the part of the job a model is genuinely
-good at: read a page, find the container, write the parser. What a model is *not* good at is knowing
-when it has invented something, which is the exact failure mode of adapter writing — a selector that
-looks plausible, a chapter number off by one, a download URL that reads like every other download URL
-on the family of sites like this one.
-
-So the shape is: a model drafts, and things that are not models decide.
-
-    adapter_draft    gather evidence -> drafter runs -> *run the draft over the pages* ->
-    adapter_review   a second, different role reads the draft against the pages -> activate
-
-Three rules hold it together, and each of them exists because the naive version of this pipeline is
-dangerous in a specific way:
-
-*   **The pages are the ground truth and they are the app's, not the model's.** `collect_evidence`
-    fetches them (paced, bounded, in the guest), stores the bytes, and hands the agent *text*. The
-    acceptance run then replays the bytes. A drafting agent has no fetch tool and never sees the raw
-    bytes it could have been tempted to write parsers against from memory; the check that follows has
-    both, and does not need an opinion about whether the code is right.
-*   **The draft is executed before it is believed, twice.** Once here, once in the guest
-    (`app/scrape_contract.accept_adapter`, run on both sides). An app that generates code and then
-    ships it because a language model said it looks fine is marking its own homework in a box that
-    then goes and talks to a web server on the owner's IP.
-*   **Nothing here is allowed to spin.** Drafts are bounded (`adapter_rounds`), silence is bounded
-    (`agent_timeout_s`, `agent_redispatch`), the visit is bounded, and when the bound runs out the
-    novel is *parked* with a sentence an operator can act on. An unbounded loop in this pipeline
-    spends money on a model to produce a worse adapter each time.
-
-What it does not do: scrape. Activation re-probes the operator's URL through the guest using the
-adapter that has just been accepted, because a scraper that has never fetched the page a person
-actually pasted has not been tested at all — and then queues an ordinary scrape job. From there the
-novel is on the road every other novel is on.
-"""
+"""From "here is a URL" to an active adapter, with a model in the middle and code on both sides."""
 
 from __future__ import annotations
 
@@ -52,15 +17,9 @@ from app.store import Store
 from app.translate_contract import Job
 from app.vm_client import VMClient, VMError
 
-#: The reference adapters, shipped in the job directory as text. They live in `adapters/examples/`
-#: rather than `test/mocks/` because the pipeline reads them at run time: an app that shipped an
-#: adapter could not otherwise show a model what a good one looks like.
 EXAMPLES = ("shape_a.py", "shape_b.py")
-#: The contract, verbatim, beside them. A model that has to guess an interface invents one, and the
-#: invented one is usually a `dict`.
 CONTRACT_FILE = "contract/adapters_base.py"
 
-#: the pipeline's own file kinds in the object store
 EVIDENCE_KIND = "adapter_evidence"
 DRAFT_KIND = "adapter_drafts"
 CHECK_KIND = "adapter_checks"
@@ -71,13 +30,7 @@ class Pipeline(Exception):
 
 
 def site_id_for(url: str) -> str:
-    """A deterministic site id from a URL's host: `shape-a.example` -> `shape_a_example`.
-
-    Derived rather than chosen because two runs against the same host must produce the same id, and
-    because a human naming a site is how the same site ends up with two adapters. The host is the
-    identity the guest's allowlist and the adapter's own `hosts` both speak, so the id is a spelling
-    of the thing that already decides routing.
-    """
+    """A deterministic site id from a URL's host: `shape-a.example` -> `shape_a_example`."""
     host = (urlparse(url).hostname or "").strip().lower()
     if not host:
         raise Pipeline(f"{url!r} names no host")
@@ -95,12 +48,7 @@ def host_of(url: str) -> str:
 
 
 def _refused(url: str, detail: str) -> Pipeline:
-    """Why the box would not fetch it, in the words an operator can act on.
-
-    The site allowlist is deliberately the operator's and not the pipeline's — an agent reading hostile
-    text must not choose which hosts the box may reach — so a refusal is correct behaviour and the only
-    thing left to get right is the sentence: name the host, name the door, say what to do next.
-    """
+    """Why the box would not fetch it, in the words an operator can act on."""
     host = (urlparse(url or "").hostname or "").lower()
     text = str(detail or "")
     if "allowlist" in text.lower():
@@ -120,13 +68,7 @@ def gather(
     novel_id: int,
     evidence_path: str = "",
 ) -> tuple[dict, str]:
-    """The pages an adapter is to be written against, from the guest, once per novel.
-
-    A round-two draft is shown the *same* evidence it failed on. Re-fetching would be both a second
-    set of requests to a site that has already been asked (the politeness ledger is app-side, but the
-    site's patience is not) and a moving target: a reviewer cannot say "your second attempt fixed the
-    problem" about a different set of pages.
-    """
+    """The pages an adapter is to be written against, from the guest, once per novel."""
     if evidence_path:
         try:
             return json.loads(store.text_of(evidence_path)), evidence_path
@@ -147,9 +89,6 @@ def gather(
     pages = [p for p in (out.get("pages") or []) if isinstance(p, dict)]
     if not any(p.get("text") for p in pages):
         why = str(out.get("stopped") or out.get("error") or "no page carried any text")
-        # A refusal is a different sentence from a failure, and the actionable one is the refusal: the
-        # egress list belongs to the operator, and the pipeline asking for a page the box may not fetch
-        # will keep asking for it every round unless the reason says who has to move.
         joined = " ".join(
             [why]
             + [str(p.get("error") or "") for p in pages]
@@ -163,9 +102,6 @@ def gather(
         novel_id,
         json.dumps({"url": url, "pages": pages, "pacing": out.get("pacing"), "tier": tier}),
     )
-    # The tier belongs in the sentence because it is the explanation when the count is small: one page
-    # on the `safe` tier is the pacer refusing, not an empty site, and a drafter shown one page is being
-    # asked to write an adapter for a book from a paragraph.
     db.event(
         "adapter",
         f"evidence gathered from {url} on the {tier} tier: {len(pages)} page(s)",
@@ -175,13 +111,7 @@ def gather(
 
 
 def page_files(evidence: dict) -> dict[str, str]:
-    """The evidence as an agent can be shown it: HTML as text, and a manifest that says what is what.
-
-    The raw bytes stay in the store. What goes in the job directory is the same characters, decoded,
-    plus `manifest.json` naming each page's URL, status and whether it sat outside the book's own
-    directory. Nothing here is the base64 the replay runs on: an agent that could copy the bytes it
-    was *shown* into a parser test would be a lot easier to fool than one that has to describe them.
-    """
+    """The evidence as an agent can be shown it: HTML as text, and a manifest that says what is what."""
     files: dict[str, str] = {}
     manifest: list[dict[str, Any]] = []
     for i, page in enumerate(evidence.get("pages") or [], start=1):
@@ -249,12 +179,7 @@ def draft_job(
     evidence: dict,
     prior: dict | None = None,
 ) -> Job:
-    """The drafting run's directory: the pages, the contract, two worked examples, and last attempt.
-
-    `prior` is what went wrong the last time — the automated findings and the reviewer's — plus the
-    source that produced them. It goes in whole. A drafter that cannot see the code it is being asked
-    to improve writes a second opinion about the site instead of a second attempt at the file.
-    """
+    """The drafting run's directory: the pages, the contract, two worked examples, and last attempt."""
     files: dict[str, str] = {
         "brief.md": _draft_brief(url=url, site_id=site_id, round_=round_, evidence=evidence, prior=prior),
         "job.json": json.dumps(
@@ -290,19 +215,9 @@ def review_job(
     checks: dict,
     round_: int = 1,
 ) -> Job:
-    """The review run's directory: the draft, its own claims, what the machine saw, and the pages.
-
-    `checks.json` is included so the reviewer is not asked to re-derive what was executed — it is
-    asked what only a reader can see, which is whether the extracted text is the fiction. Samples are
-    the extraction as the pipeline would store it, one file per chapter, so a finding can name one.
-    """
+    """The review run's directory: the draft, its own claims, what the machine saw, and the pages."""
     files: dict[str, str] = {
         "brief.md": _review_brief(url=url, site_id=site_id, checks=checks, round_=round_),
-        # `round` belongs in the job's own identity, not just in the queue row. A job id is a hash of
-        # the files it is made of, so a second round whose redraft came back byte-identical would be
-        # "the same job" — and `record_agent_dispatch` replaces a job id it has already seen, which
-        # quietly deletes the first review from `agent_runs`. The reviewer is also told which round it
-        # is looking at, because "this is the second time anyone has asked" changes what worth saying.
         "job.json": json.dumps(
             {"task": "adapter_review", "url": url, "site_id": site_id, "round": round_}, indent=1
         ),
@@ -381,10 +296,6 @@ def _findings_md(findings: list[dict]) -> str:
 # --- the check -------------------------------------------------------------
 
 
-#: How much evidence a draft has to be *graded* against. One page can be a chapter, a cookie wall, or
-#: the single page a `safe`-tier pacer allowed inside the budget — and a battery run over it produces
-#: blocking findings about a site nobody showed the drafter. Refusing to grade is not leniency: it is the
-#: difference between telling an operator "this model cannot read a site" and "we got one page".
 MIN_GRADED_PAGES = 2
 
 
@@ -398,29 +309,10 @@ def check(
     evidence: dict,
     novel_id: int,
 ) -> dict:
-    """Run the draft over the pages it came from — here *and* in the guest — and merge what they say.
-
-    Both sides run the same function on the same bytes, and the merge is deliberately a concatenation
-    rather than a preference. They are expected to agree, and when they do not the difference is the
-    most interesting thing in the pipeline: same code, same pages, two different answers means one of
-    the two boxes is not the box anyone thinks it is.
-
-    A guest that cannot be reached is reported, not hidden. The install step re-checks the source in
-    the guest anyway, so this is a degraded run rather than an unsafe one — but "we graded this only
-    with the app's own grader" has to be visible, because it is exactly the sentence you want in the
-    log the day something is wrong with a shipped adapter.
-    """
+    """Run the draft over the pages it came from — here *and* in the guest — and merge what they say."""
     pages = [p for p in (evidence.get("pages") or []) if p.get("raw_b64")]
     graded = len(pages) >= MIN_GRADED_PAGES
-    # The tier the walk actually ran on, from the pacer's own report — the sentence a park carries has
-    # to name the thing an operator would change, and the pacing state is keyed by host, not by us.
-    # The tier the walk ran on, as the pass that ran it recorded it: the sentence a park carries has to
-    # name the thing an operator would change, and guessing it from pacing state keyed by host is how it
-    # came out as "named" on the first live run.
     tier = str(evidence.get("tier") or "") or "named"
-    # `run_check` rather than `accept_adapter`: the same bounded runner the guest uses, because a
-    # drafted adapter that loops forever has to be *answered* "it hung" by both sides rather than
-    # hang one of them.
     here = guest_evidence.run_check(
         source,
         pages,
@@ -458,9 +350,6 @@ def check(
         )
     out = {
         "ok": ok,
-        # `graded` is not `ok`. A run over a one-page sample cannot conclude anything, and the pipeline
-        # must not spend its rounds — each one a model call — redrafting against evidence that will not
-        # improve, nor install an adapter whose clean review only means the reviewer saw nothing to see.
         "graded": graded,
         "evidence_pages": len(pages),
         "evidence_tier": tier,
@@ -480,8 +369,6 @@ def check(
         "app_said": here.get("ok"),
         "guest_said": there.get("ok") if there else None,
     }
-    # The samples go to the store whole: the reviewer is shown the extracted text, and a reviewer
-    # handed only the byte count is being asked to judge a summary of the thing under review.
     _, path = store.put_text(CHECK_KIND, novel_id, json.dumps(out | {"samples": here.get("samples")}))
     out["path"] = path
     db.event(
@@ -508,13 +395,7 @@ def enqueue_draft(
     findings: list[dict] | None = None,
     prior_draft: str = "",
 ) -> int | None:
-    """Queue a drafting run. `findings` is the reason a second round exists.
-
-    `prior_draft` is the path of the previous round's stored draft. It rides in the payload rather
-    than being looked up because the store is content-addressed and cannot be searched: a run finds
-    its own history through the job that asked for it, which is also the only honest chain — the
-    object referenced here is literally the one whose findings are attached.
-    """
+    """Queue a drafting run. `findings` is the reason a second round exists."""
     payload = {
         "url": url,
         "site_id": site_id,
@@ -536,11 +417,7 @@ def enqueue_review(
     check_path: str,
     round_: int,
 ) -> int | None:
-    """Queue the review of a draft that survived its checks.
-
-    The paths rather than the content: a reviewer's job directory is assembled at dispatch time out of
-    the same stored bytes the checks ran on, so the thing reviewed is the thing that was executed.
-    """
+    """Queue the review of a draft that survived its checks."""
     return jobs_enqueue(
         db,
         "adapter_review",
@@ -561,11 +438,7 @@ def build_adapter_job(
     site_id: str,
     payload: dict,
 ) -> Job:
-    """Assemble the directory for one adapter run, fetching evidence first if this run needs any.
-
-    Called by the worker, not by the answer handler, because this is the slow half: on the first round
-    it walks the site. Everything else in here is pure assembly from bytes already in the store.
-    """
+    """Assemble the directory for one adapter run, fetching evidence first if this run needs any."""
     round_ = int(payload.get("round") or 1)
     if role == "adapter_reviewer":
         draft = _read_json(store, str(payload.get("draft") or ""))
@@ -642,14 +515,7 @@ def activate(
     drafted_by: str = "",
     drafted_model: str = "",
 ) -> dict:
-    """Make the draft the adapter for this host, then prove it on the URL a person actually pasted.
-
-    Installation is the ordinary door (`adapters_runtime.install`): object store, table row,
-    materialised file, and the same `check_source` an operator's CLI goes through. Then the guest is
-    told, and then — this is the part that is easy to skip — the novel is probed with it. Without that
-    probe, "active" means "passed a test on pages we chose", and the operator's book is where the
-    other meaning gets tested.
-    """
+    """Make the draft the adapter for this host, then prove it on the URL a person actually pasted."""
     try:
         row = adapters_runtime.install(
             db,
@@ -657,15 +523,7 @@ def activate(
             site_id=site_id,
             source=source,
             version=_version_of(source),
-            # The row's host list is what `REGISTRY.for_host` consults on the app side, so a drafted
-            # adapter installed with an empty one is invisible to the next URL for the same site: the
-            # operator pastes a second book and the pipeline drafts a second adapter for a host it already
-            # reads. Measured on the first live activation, where `hosts_json` came back `[]`.
             hosts=tuple(checks.get("hosts") or ([h for h in [host_of(url)] if h])),
-            # The row's host list is
-            # Both provenance fields are the row's own: `pi_session_id` is the only link back to the run
-            # that wrote this file (what it was shown, what it cost, what the reviewer said), and
-            # `install` records the row as agent-drafted *because* that id is present.
             model=drafted_model or None,
             pi_session_id=drafted_by or None,
         )
@@ -687,8 +545,6 @@ def activate(
         try:
             vm.push_adapter(site_id, source, adapter_sha256(source), note=f"novel {novel_id}")
         except VMError as e:
-            # Installed here, missing there: the worker's next pass pushes it again, because the
-            # guest's health reports digests and the sync compares them rather than hoping.
             db.event(
                 "adapter",
                 f"{site_id} installed but not in the guest yet: {e.detail[:160]} "
@@ -699,11 +555,7 @@ def activate(
 
 
 def probe_and_queue(db: DB, vm: VMClient | None, *, novel_id: int, url: str, site_id: str) -> dict:
-    """Probe the operator's URL with the new adapter, store what it found, and queue the scrape.
-
-    Shared with `POST /api/novels` deliberately: an adapter that was drafted for a URL and a probe of
-    that same URL are the same two facts, and two implementations of them is two places to be wrong.
-    """
+    """Probe the operator's URL with the new adapter, store what it found, and queue the scrape."""
     repo.set_novel_adapter(db, novel_id, site_id)
     if vm is None:
         jobs_enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": site_id})
@@ -761,15 +613,7 @@ def _version_of(source: str) -> str:
 
 
 def park(db: DB, novel_id: int, *, rounds: int, findings: list[dict], site_id: str, reason: str = "") -> None:
-    """Stop, say why, and leave it for a person.
-
-    Parking is the correct ending for a model that cannot do the task, and the only unacceptable one
-    is a loop. The caller's `reason` leads when it gives one, because "rounds exhausted" and "the site
-    gave us one page" are different failures with different next moves, and a message that always names
-    the rounds hides the second one — which is the one an operator can actually fix, by looking at the
-    site or re-tuning the evidence tier. The findings follow: the next move is either to read the
-    evidence or to write the adapter by hand, and both need to know what the machine could not see.
-    """
+    """Stop, say why, and leave it for a person."""
     lead = str(reason or "").strip().rstrip(".") or f"stopped after {rounds} round(s)"
     detail = "; ".join(f"{f.get('kind')}: {f.get('detail')}" for f in findings[:3])
     text = f"adapter drafting for `{site_id}` {lead} ({rounds} round(s))."

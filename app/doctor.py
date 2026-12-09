@@ -1,17 +1,4 @@
-"""Doctor — the GREEN list from DESIGN, as code.
-
-Tri-state per check: ok / warn / fail, plus skip with a reason (a check that needs the
-server on a laptop says so instead of lying). `--local` runs the subset that is
-meaningful on a dev box; the server run is what `make doctor` / the panel action uses.
-
-Read-only by design: the doctor never repairs, it tells you what is not true.
-
-The host half — the unit, the libvirt domain and network, the firewall rules the guest needs, the
-ownership of the state directories — lives in `app/doctor_host.py` and runs unless `--local`. It runs
-commands, so every check there answers `skip` with a reason rather than a failure when the tool or the
-privilege is missing: a laptop must not fail a deployment for not being the server, and the server must
-not pass one for a missing rule.
-"""
+"""Doctor — the GREEN list from DESIGN, as code."""
 
 from __future__ import annotations
 
@@ -33,9 +20,6 @@ from app.store import Store
 from app.vm_client import VMClient, VMError
 
 OK, WARN, FAIL, SKIP = "ok", "warn", "fail", "skip"
-
-# Host paths come from configuration (ARMARIUM_PANEL_ENV / _REPO_ENV / _TRAEFIK_DYNAMIC);
-# these names are only the argument defaults so the checks stay readable.
 
 
 @dataclass
@@ -72,20 +56,12 @@ class Report:
 
 
 def _read_env(path: str) -> dict[str, str]:
-    """An env file the doctor may not open, answered as "nothing here" and explained by the caller.
-
-    `parse_env_file` raises, and rightly does when a program was told to read a file and cannot; the doctor
-    is different because it is asking about *two* files that belong to other services and other users —
-    `/opt/panel/.env` is root-owned mode 0600 on the server, and `python -m app.doctor` runs as whoever ran
-    it. A PermissionError there used to end the whole doctor with a traceback about pathlib, on the box
-    where the check matters most, which is the opposite of rule 40's `skip` with a reason: the operator
-    gets no other check, and no line naming the file.
-    """
+    """An env file the doctor may not open, answered as "nothing here" and explained by the caller."""
     from app.env import parse_env_file
 
     try:
         return parse_env_file(path)
-    except OSError:  # PermissionError, a directory in place of the file, an undecodable capture
+    except OSError:
         return {}
 
 
@@ -94,18 +70,11 @@ def check_healthz(db: DB) -> Check:
     return Check("app_healthz", OK if row and row["n"] == 1 else FAIL, "db answers select 1")
 
 
-#: how long a queue loop may go without writing its heartbeat before the doctor says so
 WORKER_STALE_S = 120.0
 
 
 def check_worker(db: DB) -> Check:
-    """Is the queue loop alive? The HTTP server answers happily with nothing running.
-
-    A worker thread that died on its first pass leaves two listeners, a green `/healthz` and a queue
-    that never moves — the failure an operator notices as "it has been translating for six hours" while
-    the numbers do not change. `Worker.run` writes `worker_heartbeat` every fifteen seconds, so the age
-    of that one row is the only honest answer to "is anybody working", and this is the check that reads it.
-    """
+    """Is the queue loop alive? The HTTP server answers happily with nothing running."""
     beat = db.setting("worker_heartbeat") or {}
     if not isinstance(beat, dict) or not beat.get("at"):
         return Check(
@@ -137,9 +106,6 @@ def check_db_writable(db: DB) -> Check:
 
 def check_store(store: Store, *, server: bool, prefix: str = "/models") -> Check:
     if not store.root.is_dir():
-        # Not a failure and not a pass: the store is the service's to create, and a doctor that creates it
-        # (as root, on the server) leaves directories inside a store the service user owns and cannot
-        # write into. So the question is answered with the fact and the fix.
         return Check(
             "blob_store",
             WARN,
@@ -165,16 +131,7 @@ def check_store(store: Store, *, server: bool, prefix: str = "/models") -> Check
 
 
 def check_disk(cfg: Config, store: Store, *, server: bool = True) -> Check:
-    """Free space on the filesystem the object store lives on, against a number the operator chose.
-
-    This is the one capacity fact in the system with a deadline attached to it. The store is immutable
-    for the life of a novel (rule 4) and a fix round writes another candidate rather than editing one,
-    so the tree only grows; `app/purge.py` is the single place bytes come back and it is deliberately
-    manual. Nothing truncates a chapter or caps an output to fit (rule 12), so when the disk is full the
-    next thing that happens is a failed job whose model tokens were already spent, reported as a
-    translation error three screens away from a filesystem. `/healthz` prints `store_free_gb` and always
-    has; printing a number next to no threshold is how it stayed unread.
-    """
+    """Free space on the filesystem the object store lives on, against a number the operator chose."""
     if not store.root.is_dir():
         return Check("disk_space", SKIP, f"{store.root} does not exist yet: nothing to measure")
     try:
@@ -185,8 +142,6 @@ def check_disk(cfg: Config, store: Store, *, server: bool = True) -> Check:
     if floor <= 0:
         return Check("disk_space", SKIP, f"{free} GB free; ARMARIUM_MIN_FREE_GB=0, so this is not judged")
     if free < floor:
-        # Red only on a box that claims to be the server (rule 40), and the number that decided it is in
-        # the sentence either way, so the two printings cannot be confused for each other.
         remedy = "" if server else " (a dev box: a warning, not a fault)"
         return Check(
             "disk_space",
@@ -204,9 +159,6 @@ def check_disk(cfg: Config, store: Store, *, server: bool = True) -> Check:
 
 
 def _role_split(res, provider: Provider) -> str:
-    """` (translator=Qwen4-35B, reviewer=Qwen3.8-27B)` when the roles are split across
-    models: a check that names one model while the prompts run on two is a check that
-    misleads about what translated the chapter."""
     roles = {r: m for r, m in (res.roles or {}).items() if m and m != provider.model}
     if not roles:
         return ""
@@ -232,11 +184,6 @@ def check_edge_key(cfg: Config) -> Check:
         return Check("edge_key", WARN, "unset: dev mode, loopback bind only")
     a, b = _read_env(cfg.panel_env), _read_env(cfg.repo_env)
     if not a or not b:
-        # Which of the two, and whether it is missing or merely private. "not readable here" about a file
-        # that does not exist sends an operator to chmod, on the wrong file, on a box that has not merged
-        # the panel fragments yet — and this is the one check that answers the question a first deploy
-        # cannot answer for itself (do the two sides agree?), so it has to name which silence it is
-        # hearing, the way rule 43's router probe and rule 61's two endings do.
         missing = [
             p for p, got in ((cfg.panel_env, a), (cfg.repo_env, b)) if not got and not os.path.isfile(p)
         ]
@@ -258,16 +205,7 @@ def check_edge_key(cfg: Config) -> Check:
 
 
 def check_submit_address(cfg: Config) -> Check:
-    """The address the guest is told to post its answers to, and whether anything can reach it.
-
-    It is derived from the address this process binds — the only address guaranteed to have a listener —
-    which is right on a laptop and quietly wrong on the server, where Traefik arrives at the docker
-    host-gateway address while the guest arrives over `virbr0`. A wildcard bind is worse still: the URL
-    the guest is handed would be `http://0.0.0.0:8791`, which is the guest's own door. And a loopback
-    bind with a guest configured is the state a fresh install is in before the edge merge, so it is said
-    as a warning with its consequence rather than as a failure: while the app binds loopback, the guest
-    cannot submit anything, and every scrape will fail as "submit failed".
-    """
+    """The address the guest is told to post its answers to, and whether anything can reach it."""
     url, problem = cfg.submit_url()
     if problem:
         return Check("submit_address", FAIL if cfg.vm_ip else WARN, problem)
@@ -294,15 +232,6 @@ def check_submit_address(cfg: Config) -> Check:
 
 
 def check_traefik(cfg: Config) -> Check:
-    """The UI port is the only thing Traefik may route, no router rule may claim the internal submit
-    namespace/port, and the upstream has to name an address something is listening behind.
-
-    The third clause is the one that bites on a first deploy. The app is a host process and Traefik is a
-    container, so the upstream in `armarium.yml` is the docker host-gateway address — and if `.env` still
-    says `ARMARIUM_BIND` is loopback (which is what `.env.example` ships, and right for a laptop), every
-    request 502s with **nothing in the app's log**, because the connection never arrives. A route that
-    points at `127.0.0.1` is the same trap wearing a different hat: that is Traefik's own loopback.
-    """
     path = f"{cfg.traefik_dynamic}/armarium.yml"
     p = Path(path)
     if not p.exists():
@@ -318,9 +247,6 @@ def check_traefik(cfg: Config) -> Check:
     if f":{cfg.port}" not in text and "url:" not in text:
         return Check("traefik_routes", FAIL, f"service does not point at :{cfg.port}")
 
-    # The upstream's *address and port*. Quote-agnostic and prefix-agnostic the way `_virsh_ip` is: a
-    # regex that quietly fails to match would turn "where does the route point" into "nobody asked", so
-    # a file with no readable url is said as a WARN rather than passing on the coarse `:{port}` test.
     m = re.search(r"""url:\s*["']?https?://([^/:\s"']+)(?::(\d+))?""", text)
     if m is None:
         return Check(
@@ -329,11 +255,6 @@ def check_traefik(cfg: Config) -> Check:
             f"only :{cfg.port} is mentioned, but no loadBalancer url could be read out of {path}",
         )
     upstream, upstream_port = m.group(1), m.group(2) or ""
-    # Two placeholder shapes live in this file's history. `__X__` is the panel's own convention, owned
-    # by a sed line in `stack_sync_configs` and legal only in a file that sed rewrites; the route file
-    # is not one of those, so the host and port here are substituted by hand and marked `REPLACE_ME_*`
-    # (a `__` token in here turns the *panel's* doctor red and rolls its whole update back). Either one
-    # reaching Traefik is a 502 with an empty app log, so both are refused here.
     if "__" in upstream or "REPLACE_ME" in upstream:
         return Check(
             "traefik_routes",
@@ -352,8 +273,6 @@ def check_traefik(cfg: Config) -> Check:
     try:
         addr = ipaddress.ip_address(upstream)
     except ValueError:
-        # A name, not an address (a compose service, `host.docker.internal`). Nothing to compare against
-        # `ARMARIUM_BIND`, and guessing would be worse than saying what was seen.
         return Check("traefik_routes", OK, f"only :{cfg.port} is routed, upstream {upstream} (a name)")
     if addr.is_loopback:
         return Check(
@@ -388,8 +307,6 @@ def check_vm(vm: VMClient | None) -> Check:
 
 
 def check_vm_firewall(vm: VMClient | None) -> tuple[Check, Check]:
-    """The guest reports its own nftables state: the proxy must be the only path to a
-    public address, and RFC1918/edge (except the app) blackholed."""
     if vm is None:
         return (Check("vm_firewall", SKIP, "no VM"), Check("vm_firewall_egress", SKIP, "no VM"))
     try:
@@ -427,17 +344,7 @@ def check_allowlist(cfg: Config, db: DB, vm: VMClient | None) -> Check:
 
 
 def check_submit_token(cfg: Config, *, vm: VMClient | None = None) -> Check:
-    """The machine token, in both directions, proven rather than assumed.
-
-    Nothing else in this report asks the question, and every other answer stays plausible without it.
-    An unset `ARMARIUM_SUBMIT_TOKEN` leaves the submit listener answering 403 "disabled" to everything
-    (`app/api/submit.py`), so a guest that was baked with the same empty value crash-loops on start
-    (`app/guest/agent.py` exits 2, and `Restart=always` hides that as flapping rather than as a failure).
-    The app still starts — `Config.missing_for_run()` only insists on the DB and the store — so what a
-    person sees is a UI that works, an Operations page that looks idle, and no chapter that ever moves.
-    `vm` is not used to decide anything; it is accepted so the caller can pass what it passes to
-    `check_vm`, and it names the box whose silence would otherwise be blamed on the box.
-    """
+    """The machine token, in both directions, proven rather than assumed."""
     if not cfg.submit_token:
         if not cfg.vm_ip:
             return Check(
@@ -458,7 +365,6 @@ def check_submit_token(cfg: Config, *, vm: VMClient | None = None) -> Check:
         )
     if vm is None or not cfg.vm_ip:
         return Check("submit_token", OK, f"set ({len(cfg.submit_token)} chars); no VM to ask")
-    # The one proof available over the wire: the guest answers, and it answers *this* token.
     try:
         vm.healthz()
     except VMError as e:
@@ -471,15 +377,7 @@ def check_submit_token(cfg: Config, *, vm: VMClient | None = None) -> Check:
 
 
 def check_allowlist_configured(db: DB) -> Check:
-    """Is any site allowed at all? Separate from `allowlist_sync` on purpose.
-
-    `check_allowlist` answers one question — do the database and the box hold the *same* list — and it
-    correctly answers "yes, both empty" on a fresh install. This answers the other question, which is
-    whether there is anything to scrape: an empty list means the guest's proxy refuses every host, so
-    the first novel an operator pastes queues an adapter draft whose evidence pass is refused at the
-    proxy and fails three layers from its cause. Two facts, two checks: the day they shared one verdict,
-    "in sync" and "configured" kept overwriting each other (see `test_an_empty_applied_allowlist_…`).
-    """
+    """Is any site allowed at all? Separate from `allowlist_sync` on purpose."""
     rows = [str(r["domain"]) for r in repo.allowlist_rows(db)]
     if not rows:
         return Check(
@@ -492,22 +390,10 @@ def check_allowlist_configured(db: DB) -> Check:
 
 
 def check_agent_version(vm: VMClient | None) -> Check:
-    """Is the box that will run the chapter built from the tree that is building the chapter?
-
-    A rebuilt image is not the running guest (rule 26), and this pair was printed at operators for weeks
-    without ever being compared: `local-loop.sh` and `sync.sh` both say `agent 1.7.1` while the checkout
-    says `1.7.2`, and the only reader of the difference was a human scrolling ssh output. It matters
-    because that number is the one handle on which `pi` invocation, which tool allowlist, which briefs and
-    which rendered `models.json` answered a chapter — the same kind of fact the adapter and allowlist
-    digest comparisons above exist to hold, and the reason image 0.2.9 could ship a `models.json.in` whose
-    thinking level the router refuses while every screen reported a healthy guest.
-
-    WARN and not FAIL: a box built from an older tree still runs jobs, and a server updated in the last
-    ten minutes is legitimately ahead of its running disk until `make guest` and a boot catch up.
-    """
+    """Is the box that will run the chapter built from the tree that is building the chapter?"""
     from app.guest import (
         agent as guest_agent,
-    )  # local: the doctor runs app-side and need not load the guest half
+    )
 
     if vm is None:
         return Check("vm_agent_version", SKIP, "no VM")
@@ -535,14 +421,7 @@ def check_agent_version(vm: VMClient | None) -> Check:
 
 
 def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
-    """Can a translation agent, running in the guest, actually reach the model router?
-
-    `model_router` answers "can *this* process reach the router", and for a long time that was
-    green while the guest had no route to it at all — because the agents are designed to run in
-    the scraper VM and the firewall only ever allowed the proxy out. Two different questions,
-    and conflating them is how a system reaches the point where every translate job would fail
-    in a box that reports itself healthy.
-    """
+    """Can a translation agent, running in the guest, actually reach the model router?"""
     if vm is None:
         return Check("vm_agent_router", SKIP, "no VM")
     if not provider.base_url:
@@ -578,11 +457,6 @@ def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
             f"pushed {host}:{port} but the firewall reports {installed!r}: armarium-nft.path is"
             " not reinstalling the rules",
         )
-    # The two digests, both off the one page: what the box was *told* and what `nft` *installed*. The
-    # host/port checks above cannot see an address change (a CDN moves, the resolver answers differently)
-    # and cannot see a reload that never ran, and this field has been written by the installer since the
-    # confinement was built with the reader missing — the shape rule 49 keeps hitting: a fact recorded, a
-    # table nobody reads.
     want = str((info.get("agents") or {}).get("router_sha256") or "").strip().lower()
     got = scrape_contract.installed_router_sha(info)
     if want and not got:
@@ -606,20 +480,6 @@ def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
 
 
 def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
-    """Will a `pi` run in the guest be *accepted* by the router? Not "can it get there" — that is
-    `vm_agent_router`; this is the credential.
-
-    The model key exists twice on purpose (AGENTS rule 43): in the app's environment, and baked into the
-    guest image by `build.sh`, because the box has no path to the panel's secrets. Rotating the fleet key
-    therefore leaves two copies that disagree until someone rebuilds the disk, and until this check
-    existed nothing could see it. `model_router` asks the router with the *new* key and passes;
-    `vm_agent_router` reads the firewall and passes; `agents.key` says only "a string is in the env file".
-    Every chapter then fails with a 401 and the operations page says `failed`, which is rule 43's sentence
-    — "a key the router does not recognise turns every agent run into a 401 that reads like a model
-    problem" — arriving with a green doctor attached to it.
-
-    One `GET /models`, answered by the guest itself, so the answer is about the box that does the work.
-    """
     if vm is None:
         return Check("vm_agent_model_key", SKIP, "no VM")
     if not provider.base_url:
@@ -644,19 +504,10 @@ def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
         "every chapter the moment it is revoked — copy the current value into .env and rebuild (rule 43)"
     )
     if res.get("router_pushed") is False:
-        # Nothing is open towards the router, so the request could not leave: a fresh boot, where
-        # `/var/lib/armarium` is tmpfs and the exception arrives on the worker's first pass. That half is
-        # `vm_agent_router`'s fact and the guest's own sentence says `make sync`. But the digest comparison
-        # needs no network at all, so an unanswered probe still answers the half this check exists for.
         if ours and theirs and ours != theirs:
             return Check("vm_agent_model_key", WARN, drifted)
         return Check("vm_agent_model_key", WARN, reason or "no router exception pushed since this boot")
     if not res.get("ok"):
-        # Three answers and they are not the same severity. A box with no key at all, or a key the router
-        # refuses, is a box that cannot translate one chapter — `check_submit_token` fails on exactly that
-        # reasoning for the machine token (rule 43), and the model key is the same shape: the app keeps
-        # serving the UI and looks merely idle. A box that could not reach the URL at all is the
-        # firewall's, and `vm_agent_router` is already standing there with the digest comparison.
         fatal = res.get("status") in (401, 403) or res.get("key") is False
         return Check(
             "vm_agent_model_key",
@@ -674,23 +525,15 @@ def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
 
 
 def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
-    """What the table says is active, against what this process can actually load.
-
-    An adapter is three things that have to agree - an object in the store, a row saying it is active,
-    and a module that imports - and the interesting failures are the ones where only two of the three
-    agree: a row pointing at an object that was never written, or source that a newer registry refuses
-    to execute. Both would otherwise surface as a scrape job parked with "no adapter for this site".
-    """
+    """What the table says is active, against what this process can actually load."""
     if store is None:
         return Check("adapter_registry", WARN, "no object store: no adapter can be installed")
     try:
         rows = adapters_runtime.active_rows(db)
-        # The read-only half, into a registry that dies with this check: the doctor is asked what the
-        # table can load, not asked to rebuild the service's files as root.
         out = adapters_runtime.materialize(
             db, store, cfg.adapter_dir, adapters_runtime.Registry(), write=False
         )
-    except Exception as e:  # a broken registry must be loud here, not at scrape time
+    except Exception as e:
         return Check("adapter_registry", FAIL, f"{type(e).__name__}: {e}")
     active = {str(r["site_id"]) for r in rows if str(r["state"]) == "active"}
     seen: dict[str, int] = {}
@@ -699,9 +542,6 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
             seen[str(row["site_id"])] = seen.get(str(row["site_id"]), 0) + 1
     twins = sorted(site for site, n in seen.items() if n > 1)
     if twins:
-        # `materialize()` writes one file per site, so two active rows means one of them is a lie about
-        # what the guest is running. `adapters_runtime.install` retires the older row now; this catches a
-        # database that predates that rule, or a row written around it.
         return Check(
             "adapter_registry",
             FAIL,
@@ -725,18 +565,7 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
 
 
 def open_reported_db(cfg: Config) -> tuple[DB, Check | None]:
-    """Open the database the doctor is asked about, and never create it.
-
-    The doctor is a question about state the service owns, and on the server it is run as root
-    (`ufw status` needs it) while the unit runs as `armarium`. Opening a missing SQLite path read-write
-    *creates* the file — root-owned, in a directory the service user owns, at the exact moment the
-    RUNBOOK tells the operator to run the doctor and then start the unit. The service then starts,
-    binds both ports, answers `/healthz`, and cannot write its own queue.
-
-    So a file that is there is opened; a file that is not there is reported, and the checks that want a
-    database run against an empty one in memory. WARN and not FAIL because "the service has not run
-    yet" is the state a fresh install is supposed to be in when the doctor is run for the first time.
-    """
+    """Open the database the doctor is asked about, and never create it."""
     path = (cfg.db_path or "").strip()
     if not path:
         return DB.open(":memory:"), None
@@ -764,19 +593,12 @@ def run(
     domain: str = "armarium-guest",
     service_user: str = "armarium",
 ) -> Report:
-    """`host` is the half that needs this machine's tools — systemctl, virsh, ufw, the ownership of the
-    state directories — and it defaults to "on unless --local", because those are exactly the things the
-    app cannot see from inside its own process and exactly the things that have made a dead deployment
-    look green. `host_runner` is the command runner, injected by any test that would rather answer
-    `virsh` than run it."""
     rep = Report()
     if db is None:
         db, missing = open_reported_db(cfg)
         if missing is not None:
             rep.add_check(missing)
     if store is None:
-        # `create=False`: the doctor asks about the store, it does not lay it down. See `open_reported_db`
-        # for the same argument about the database, one directory away.
         store = Store.open(cfg.store_root or "/tmp/armarium-store", create=False)
 
     rep.add_check(check_healthz(db))
@@ -808,9 +630,6 @@ def run(
 
     want_host = (not local) if host is None else host
     if want_host:
-        # imported here, not at the top: `app.doctor_host` is a module *about* `Check`, and a cycle
-        # between the two is the price of putting the host checks in their own file. It is paid at call
-        # time instead, which is also where the real command runner lives.
         from app.doctor_host import host_checks, shell_runner
 
         for c in host_checks(

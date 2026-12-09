@@ -1,9 +1,3 @@
-/* Armarium SPA. No framework, no build: hash routes over the guarded JSON API.
- *
- * The browser never carries the edge credential — Traefik injects it and Authelia sets
- * Remote-Groups, which is why every fetch here is plain same-origin. If this page loads,
- * the guard let it through.
- */
 "use strict";
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -83,8 +77,6 @@ async function render(fn) {
 /* --- library --------------------------------------------------------------- */
 
 async function library() {
-  // `?archived=1` is the whole of "show me the ones I took off the shelf". They are hidden by default
-  // because that is what archiving means, and one parameter away because nothing here deletes a novel.
   const showArchived = location.hash.includes("archived=1");
   const novels = await api("/api/novels" + (showArchived ? "?archived=1" : ""));
   const form = h("form", {
@@ -96,11 +88,6 @@ async function library() {
       out.textContent = "probing through the scraper VM…";
       try {
         const r = await api("/api/novels", { body: { url } });
-        // The three things that can be true about a first novel are not the same sentence, and on a
-        // fresh install two of them are the whole story: nothing can read the site yet (an agent is
-        // drafting an adapter), and the host is not on the allowlist, so the guest's proxy will refuse
-        // the work that is now queued. "recorded" said neither, and the operator found out later, in
-        // the novel's own log.
         const bits = [`added #${r.novel_id}`];
         if (r.probe_error) bits.push(`the probe failed: ${r.probe_error}`);
         else if (r.probe) bits.push(`${r.probe.chapters} chapter(s), bulk fetch queued`);
@@ -145,9 +132,6 @@ async function library() {
           h("div", { style: "display:flex;gap:6px;align-items:center;margin-bottom:6px" },
             chip(n.state),
             n.archived ? h("span", { class: "chip" }, "archived") : null,
-            // A flag is the site's fault and usually benign (a bonus chapter number, a title that grew a
-            // 完结 suffix); a failure is ours. Same column, two colours, because a badge that is always
-            // red is a badge nobody reads.
             n.alert === "flag"
               ? h("span", { class: "chip flag small", title: n.error }, "flag")
               : n.alert
@@ -164,9 +148,6 @@ async function library() {
 const TABS = ["chapters", "library", "notes", "anomalies", "activity"];
 
 async function purgeNovel(id, title) {
-  // Ask with the real numbers, not with "are you sure?": the point of deleting is disk, so the dialog has
-  // to say what the disk was and what else goes with it. `/space` is a second round trip for exactly that
-  // reason - a number the server counted, not one this file guessed.
   let s;
   try { s = await api(`/api/novels/${id}/space`); } catch (e) { alert(e.message); return; }
   const mb = (s.bytes / 1048576).toFixed(1);
@@ -220,18 +201,12 @@ async function novel(id, tab = "chapters") {
       }, "Re-queue failed work"),
       h("button", {
         class: "mini",
-        // Off the shelf, not deleted: hidden from the list, no longer polled, no work runs for it, and
-        // every stored chapter still readable. The same button puts it back, which is why there is no
-        // confirmation dialog on a flag that has nothing to lose.
         onclick: async () => {
           const r = await api(`/api/novels/${id}/archive`, { method: "POST", body: { archived: !n.archived } });
           show(tab);
           if (r.archived) location.hash = "#/library";
         },
       }, n.archived ? "Put back on the shelf" : "Archive"),
-      // Only an archived novel can be purged, and that is the whole safety of putting this button here:
-      // there is no way to destroy a book that is still on the shelf, so the destructive control only ever
-      // appears somewhere the operator has already said "I am done with this one".
       n.archived ? h("button", {
         class: "mini danger",
         onclick: () => purgeNovel(id, n.title || n.url),
@@ -342,9 +317,6 @@ async function tabBody(which, n, chapters) {
 }
 
 function addForm(novelId, kinds) {
-  // A name the system keeps mistranslating is one the reader can pin right here: term, what it
-  // becomes, and what it means. A claimed name comes back as an error naming the file to edit,
-  // because two entries for 青云门 and 青云宗 is how one sect gets two English names.
   const term = h("input", { placeholder: "天材阁 (the name in the book)", required: "" });
   const target = h("input", { placeholder: "Tiancai Pavilion (what the translation uses)", required: "" });
   const literal = h("input", { placeholder: "Heavenly Material (what it means)" });
@@ -367,7 +339,6 @@ function addForm(novelId, kinds) {
 }
 
 function entryBlock(novelId, e) {
-  // The body is fetched when the entry is opened: the list stays small even for a cast of 400.
   const editor = h("div", { class: "muted" }, "loading…");
   const open = async () => {
     if (editor.dataset.loaded) return;
@@ -392,9 +363,6 @@ function entryBlock(novelId, e) {
 }
 
 function entryEditor(novelId, e) {
-  // `target` is read-only here on purpose. Once the book spells this name anywhere, changing it is a
-  // rename: it has to re-render the stored chapters and re-queue the ones still in flight, which is
-  // more than an edit to a card and must be reported as what it touched. The Rename button does that.
   const target = h("input", { size: 20, value: e.target, disabled: "" });
   const rename = async () => {
     const to = prompt(`Rewrite every occurrence of ${e.target || e.term} in this novel to:`);
@@ -460,9 +428,6 @@ function entryEditor(novelId, e) {
 const escapeRe = (t) => String(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function nameSpans(text, names, literal) {
-  // The library pinned these spellings, so the reader can ask what one means without leaving the
-  // page. Choosing the literal form is a view: the stored translation is never rewritten and no
-  // candidate pointer moves, because a reader's preference is not a correction.
   if (!text || !names || !names.length) return [text];
   const by = new Map(names.map((n) => [n.target, n]));
   const re = new RegExp(names.map((n) => escapeRe(n.target)).join("|"), "g");
@@ -624,10 +589,6 @@ async function showRaw(ev, chapterId) {
 }
 
 async function showRuns(ev, chapterId) {
-  // What `specs.md` asks for and nothing else on this page answers: the run itself — its state, what
-  // it cost, why it was refused, and the stored objects that hold the job it was handed and the answer
-  // it gave. Fetched on click because a chapter page is read a hundred times and its run history is
-  // opened when something has gone wrong.
   const panel = ev.target.closest(".panel");
   const box = panel.querySelector(".runs");
   ev.target.disabled = true;
@@ -667,8 +628,6 @@ async function showRuns(ev, chapterId) {
 }
 
 async function showArtifact(ev, jobId, a) {
-  // The name travels, never the path: the route resolves it against this run's own row and refuses a
-  // name the row does not have, so there is no way to ask this endpoint for a file by path.
   const host = ev.target.closest("details").querySelector(".artifact");
   if (host.textContent) { host.replaceChildren(); return; }
   const text = await api(
@@ -681,9 +640,6 @@ async function showArtifact(ev, jobId, a) {
 async function ops() {
   const [q, allow, settings] = await Promise.all([api("/api/queue"), api("/api/allowlist"), api("/api/settings")]);
   const counts = q.counts || {};
-  // The one number that says whether anything is *working* the queue: the loop writes a heartbeat every
-  // fifteen seconds, and a page full of `ready` jobs with an old heartbeat is a stopped worker, not a
-  // slow site. `/healthz` cannot tell you this — it is answered by the listener.
   const beat = q.worker_age_s === null || q.worker_age_s === undefined
     ? h("span", { class: "err" }, "no queue loop has reported a heartbeat")
     : q.worker_age_s > 120
@@ -701,27 +657,12 @@ async function ops() {
       if ((settings.politeness_tier || "safe") === t) o.selected = true;
       return o;
     })),
-    // One ask per site per this many seconds. 240 s (plus ±25 % jitter drawn once, at contact time) is
-    // the shipped bound; 0 is "do not pace", which a suite against a mock site has to be able to say out
-    // loud rather than inherit by accident. These fallbacks are the numbers in `app/db.py`'s
-    // DEFAULT_SETTINGS and nowhere else — the settings row always carries them, so the fallback is only
-    // ever shown when the operator has deleted the row, and a stale copy here is a number that lies.
     site_gap: h("input", { value: settings.site_request_gap_s ?? 240, size: 6, type: "number" }),
-    // Pages one visit may fetch. It bounds requests, never chapters stored: a whole-novel file that
-    // already downloaded is kept whole whatever this says.
     scrape_batch: h("input", { value: settings.scrape_batch ?? 25, size: 6, type: "number" }),
-    // Seconds one visit may spend. The guest stops at this and queues the rest, so a site that
-    // serves one page per request arrives as a queue of polite visits, not one hung job.
     visit_budget: h("input", { value: settings.scrape_visit_budget_s ?? 420, size: 6, type: "number" }),
     max_output: h("input", { value: prov.max_output_tokens || "", size: 10,
                              placeholder: "whole window", type: "number" }),
-    // 0 = no client timeout: a thinking model may hold a request open for many minutes
     timeout_s: h("input", { value: prov.timeout_s ?? 1800, size: 6, type: "number" }),
-    // per-role models: the fast one drafts, the thorough one judges. Blank = the model above.
-    // Every role app/llm.py knows about, in pipeline order. Every chapter role is a `pi` run in the
-    // scraper VM, so a model named here is what that role's run is given; a role missing from this list
-    // is a role whose model can only be set by editing the database. `synopsis` is gone because the
-    // role is gone: nothing writes a synopsis table any more.
     role_models: ["translator", "reviewer", "fixer", "librarian", "adapter_drafter", "adapter_reviewer"].map((r) =>
       h("input", { value: (prov.roles || {})[r]?.model || "", size: 16,
                    placeholder: prov.model || "same as model", "data-role": r })),
@@ -739,10 +680,6 @@ async function ops() {
     });
     return out;
   };
-
-  // There is no "who does the work" setting any more, and that is the point: every chapter role is a
-  // `pi` run in the scraper VM, the app never asks the router for a chapter itself, and a select that
-  // offered "chat" was a settings screen offering a path that no longer exists.
 
   return h("section", {},
     h("h1", {}, "Operations"),
@@ -767,8 +704,6 @@ async function ops() {
       q.sites.map((s) => h("tr", {},
         h("td", {}, s.host),
         h("td", {}, new Date(s.last_at * 1000).toLocaleString()),
-        // The number the worker will wait, not a spinner: a paced queue looks like a worker that has
-        // forgotten its job unless the reason is on the same screen as the queue.
         h("td", { class: s.due ? "muted" : "err" }, s.due ? "now" : `${Math.ceil(s.due_in_s / 60)}m`),
         h("td", { class: "num" }, `${s.fetches}`))))
       : h("p", { class: "muted" }, "nothing asked of any site yet"),

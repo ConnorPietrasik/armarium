@@ -1,16 +1,11 @@
-"""Encoding detection for fetched bytes.
-
-Raw bytes are always stored exactly as received; the decode is a declared transform
-recorded in the chapter revision's metadata. GB18030 is the common case for this
-family of CN novel sites (the pilot's bulk TXT is GB18030 + CRLF).
-"""
+"""Encoding detection for fetched bytes."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 
-# gb18030 is a superset of gbk/gb2312, so it goes first among the CN codecs.
+# gb18030 is a superset of the narrower GB codecs, so it has to come first here
 CANDIDATES = ("utf-8", "gb18030", "big5", "utf-16", "cp936")
 
 META_CHARSET = re.compile(rb'<meta[^>]+charset=["\']?\s*([A-Za-z0-9_\-]+)', re.I)
@@ -20,8 +15,8 @@ XML_DECL = re.compile(rb"<\?xml[^>]+encoding=[\"']?([A-Za-z0-9_\-]+)", re.I)
 @dataclass(frozen=True)
 class Decoded:
     text: str
-    encoding: str  # what actually decoded it
-    declared: str | None  # what the page/file claimed, if anything
+    encoding: str
+    declared: str | None
     was_utf8: bool
     replacement_chars: int
 
@@ -32,11 +27,7 @@ def sniff_declared(raw: bytes) -> str | None:
 
 
 def decode_bytes(raw: bytes, prefer: str | None = None) -> Decoded:
-    """Decode with the declared encoding when it works, else try the candidate list.
-
-    Raises ValueError when nothing decodes: never silently substitute U+FFFD, because
-    a mojibake chapter downstream becomes a translation that looks fluent and is wrong.
-    """
+    """Decode with the declared encoding when it works, else try the candidate list."""
     declared = sniff_declared(raw)
     order: list[str] = []
     for enc in (prefer, declared, *CANDIDATES):

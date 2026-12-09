@@ -1,23 +1,4 @@
-"""Renaming a decided name: the one library write that reaches back into the book.
-
-specs.md asks for it in plain words — "if the reader doesn't like the translation of a name and
-wants it changed everywhere". The library file is where a name is decided, and a rename there is a
-human act: it goes through `entries.patch(force=True)`, the same authority the authenticated UI
-route and the CLI have, because a locked field is exactly the field a rename changes.
-
-What a rename may *not* do is re-translate anything. Rule 5 of AGENTS.md and the object store's
-immutability say the same thing from two directions: a stored translation is never rewritten, so a
-rename stores a **new** object with the name replaced, moves the chapter's pointer to it, and leaves
-the old candidate readable forever. That is why a rename is cheap (no model, a regex over text the
-app already has) and why it is safe to offer from the UI.
-
-Only a `final` chapter is re-rendered. Everything else still has a role to run, so it is re-queued
-instead: a candidate that has not survived its reviewer yet will be rewritten with the new spelling
-in front of it anyway, and paying a model to re-type a name is not what this feature is for.
-
-Annotations are character spans, so they are copied onto the new object with re-found offsets — or
-dropped and said out loud. A footnote pointing at the wrong word is worse than a missing one.
-"""
+"""Renaming a decided name: the one library write that reaches back into the book."""
 
 from __future__ import annotations
 
@@ -32,13 +13,7 @@ from app.store import Store
 
 
 def spellings(entry: Entry) -> list[str]:
-    """Every English form the book currently uses for this entry, longest first.
-
-    The longest-first order is the whole of the reason it exists: a rename of `Feng` must not run
-    over `Feng Lord` and leave `Newname Lord` where the two-word form was the decision. The rest of the
-    key is determinism, not tidiness: a set has no order, and the list is what the operator is shown as
-    the rename's report — two runs over the same entry have to name the same forms in the same order.
-    """
+    """Every English form the book currently uses for this entry, longest first."""
     forms = [str(entry.target or "").strip()] + [str(a).strip() for a in entry.aliases]
     return sorted({f for f in forms if f}, key=lambda f: (-len(f), -f.count(" "), f))
 
@@ -50,11 +25,7 @@ def _whole_word(find: str) -> re.Pattern[str]:
 def re_render(
     db: DB, store: Store, novel_id: int, forms: list[str], new_target: str, *, requeue: bool = True
 ) -> dict:
-    """Replace every spelling with `new_target` in the stored text of final chapters.
-
-    Returns the three lists an operator needs: what changed, what was re-queued (a chapter still in
-    flight sees the new name when its role runs), and what held no occurrence at all.
-    """
+    """Replace every spelling with `new_target` in the stored text of final chapters."""
     re_rendered: list = []
     requeued: list = []
     unchanged: list = []
@@ -105,9 +76,6 @@ def re_render(
             translation_id,
             verdict={"re_render": {"target": new_target, "occurrences": hits}},
         )
-        # A note written on the old spelling is rewritten with it; a note that cannot follow is dropped,
-        # and *counted*. A rename that quietly eats the reader's annotations is the kind of thing that
-        # gets noticed a hundred chapters later, by which time nobody can say which rename did it.
         _copied, lost = _reanchor(
             db, translation_id, text, new_text, repo.annotations_for(db, int(row["id"])), forms, new_target
         )
@@ -131,13 +99,7 @@ def _reanchor(
     forms: list[str],
     new_target: str,
 ) -> tuple[int, int]:
-    """Copy annotations onto the re-rendered text, or report the ones that cannot follow.
-
-    A note whose text still appears verbatim is trivial. A note written *on the renamed name*
-    is not: its span no longer exists, so each old spelling inside it is rewritten the same way
-    the body was and the result is looked for once more. Anything still missing is dropped and
-    counted, because a footnote pointing at the wrong word is worse than a missing one.
-    """
+    """Copy annotations onto the re-rendered text, or report the ones that cannot follow."""
     copied = dropped = 0
     for a in old_annotations:
         span = old_text[a["span_start"] : a["span_end"]]
@@ -171,11 +133,7 @@ def _reanchor(
 def rename_target(
     db: DB, store: Store, lib: Library, slug: str, new_target: str, *, requeue: bool = True
 ) -> dict:
-    """Set a new English spelling on one cast entry and carry it through the book.
-
-    `requeue=False` renames the file and the final chapters only; a chapter mid-flight keeps its
-    candidate and gets the new name the next time a role touches it.
-    """
+    """Set a new English spelling on one cast entry and carry it through the book."""
     new_target = str(new_target or "").strip()
     if not new_target:
         return {"ok": False, "reason": "a new target is required"}
@@ -189,8 +147,6 @@ def rename_target(
         return {"ok": False, "reason": f"{slug} is already spelled {new_target!r}"}
 
     forms = spellings(entry)
-    # force: the caller is the authenticated route or the CLI. `target` is precisely the field that
-    # carries a lock, and a rename that refused a locked name would be a rename nobody can use.
     merged, new_digest = patch(path, expect=digest, force=True, target=new_target)
     lib_index.sync(db, lib.novel_id, merged, digest=new_digest, path=path)
     out = re_render(db, store, lib.novel_id, forms, new_target, requeue=requeue)

@@ -1,24 +1,9 @@
 #!/usr/bin/env bash
-# Armarium host -> guest config sync. Deliberately NOT a copy: the guest is told what it is
-# allowed to fetch (the site allowlist) and which adapters to load, by digest, through the same
-# two methods the worker runs on every pass (`Worker.sync_allowlist`, `Worker.sync_adapters`).
-# A script that rsynced these files instead would be a second definition of the contract, and
-# the failure mode of a second definition is that one of them is wrong and both look healthy.
-#
-# It pushes nothing new: it *asks the guest what it holds* and asks the app what it should hold,
-# and only a difference moves. `--dry-run` reports the difference and stops there, which is what
-# to run before a deploy and what the doctor's `--json` consumer can call.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
-# `ARMARIUM_ENV_FILE`: the one name for "which file is the configuration" (build.sh, local-loop.sh,
-# setup.sh --env, deploy/doctor.sh, deploy/update.sh). This script pushes the allowlist and the adapters
-# out of the database named in that file, so a file chosen here rather than inherited is a sync that
-# reconciles one deployment's state into another deployment's guest.
 ENV_FILE="${ARMARIUM_ENV_FILE:-$REPO/.env}"
 if [ -f "$ENV_FILE" ]; then
-  # root:armarium 0640 after deploy/setup.sh — and the machine token this script authenticates with is in
-  # it, so an unreadable file is a missing privilege, not an empty allowlist to push.
   [ -r "$ENV_FILE" ] || { echo "cannot read $ENV_FILE (deploy/setup.sh makes it root:armarium 0640): run this with sudo" >&2; exit 2; }
   echo "  settings from $ENV_FILE"
   while IFS= read -r line || [ -n "$line" ]; do
@@ -34,7 +19,6 @@ PY="${PYTHON:-$REPO/.venv/bin/python}"
 for name in ARMARIUM_VM_IP ARMARIUM_SUBMIT_TOKEN ARMARIUM_DB ARMARIUM_STORE; do
   [ -n "${!name:-}" ] || { echo "$name is unset: this box does not know where its guest or its state are" >&2; exit 2; }
 done
-# Read as root, and SQLite creates what it opens — see the same guard in deploy/update.sh.
 [ -f "$ARMARIUM_DB" ] || { echo "$ARMARIUM_DB does not exist: the service has never run here, and the" \
   "database is its file to create (systemctl start armarium), not this script's as root" >&2; exit 2; }
 DRY=0
@@ -65,9 +49,6 @@ stale = sorted((set(want) - set(have)) | {s for s, d in want.items() if s in hav
 extra = sorted(set(have) - set(want))
 print(f"app expects {len(want)} adapter(s), guest holds {len(have)}; disagrees on: {stale or 'none'}")
 if extra:
-    # Not a sync problem: the box is loading a module this database does not have a row for. That is
-    # either a quarantine the guest has not been told about or a store that moved, and a script that
-    # quietly pushed 0 adapters over it would leave both sides believing they agree.
     print(f"    guest holds, this database does not: {', '.join(extra)} — quarantine it (Operations, or"
           " 'python -m app.adapters_runtime quarantine --site <id>') or restore the row")
 worker = Worker(db, store, vm=vm, adapter_dir=os.environ.get("ARMARIUM_ADAPTER_DIR") or None)

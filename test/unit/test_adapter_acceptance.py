@@ -1,15 +1,4 @@
-"""The acceptance battery a drafted adapter has to pass before anyone believes it.
-
-An adapter is now written by a model, so the pipeline needs a step that is not a model: something that
-*runs* the draft over the pages it was written from and says what came out. These tests are the proof
-that the battery is both satisfiable (the two reference adapters pass it, one per shape) and not
-decorative (a draft that leaves markup in the prose, invents URLs, or paces itself at zero is refused).
-
-The distinction the battery has to keep, and that most of these tests are about: a check can only
-block on what it actually saw. A four-page evidence set from a 291-page book is not the adapter's
-failure, and a gate that blocks on it would reject every correct adapter for the shape it happens to
-be written against.
-"""
+"""The acceptance battery a drafted adapter has to pass before anyone believes it."""
 
 from __future__ import annotations
 
@@ -20,10 +9,6 @@ from pathlib import Path
 import pytest
 
 from adapters.base import Fetched
-
-# Imported and *used* below: `adapters/examples` is what the drafting agent is shown, and this file runs
-# the same modules as text through the acceptance battery. If the two ever disagree, the directory is
-# lying about what is shipped.
 from adapters.examples.shape_a import ShapeAAdapter
 from app import guest_evidence
 from app.fetch import HttpFetcher
@@ -33,8 +18,6 @@ from test.mocks.synthetic_site import paginated_like
 
 BOOK = "27965"
 SEED_A_PATH = f"/read/{BOOK}/2.html"
-# Read as text, not imported: the acceptance battery is handed *source*, exactly as a drafted
-# adapter is, and loading these through the registry is part of what is being tested.
 EXAMPLES = Path(__file__).resolve().parents[2] / "adapters" / "examples"
 SHAPE_A_SOURCE = (EXAMPLES / "shape_a.py").read_text(encoding="utf-8")
 SHAPE_B_SOURCE = (EXAMPLES / "shape_b.py").read_text(encoding="utf-8")
@@ -65,12 +48,7 @@ def _pages(site_fetcher, seed: str, **kw) -> list[dict]:
 
 
 def _canonical(pages: list[dict], origin: str) -> list[dict]:
-    """Re-label the evidence with the shape's own host, bytes untouched.
-
-    The mock serves shape A on 127.0.0.1, and an adapter that correctly refuses to claim localhost is
-    not broken — the harness's address is. The battery's routing check is about a *draft* reaching the
-    wrong site, so the pages arrive here under the host the reference adapter actually declares.
-    """
+    """Re-label the evidence with the shape's own host, bytes untouched."""
     out = []
     for page in pages:
         copy = dict(page)
@@ -101,8 +79,6 @@ def test_evidence_reads_the_seed_then_the_same_directory(evidence_a):
 
 
 def test_evidence_counts_requests_and_honours_the_pace(site):
-    """The bound is on requests, because requests are what the site feels — and the pace still applies
-    while an agent is being handed its evidence, or drafting would be the hole in the politeness story."""
     pace = Pacer()
     with HttpFetcher() as fetch:
         slept: list[float] = []
@@ -111,7 +87,6 @@ def test_evidence_counts_requests_and_honours_the_pace(site):
         host = "127.0.0.1"
         recorded = pace.to_dict().get(host) or {}
         assert int(recorded.get("requests") or 0) == len(first["pages"]), "one request per page, recorded"
-        # a second pass over the same host is not free: the pacer has a schedule now
         second = collect_evidence(fetch, site.url(SEED_A_PATH), limit=2, pacer=pace, sleep=slept.append)
         assert slept, "the second pass waited for the tier's interval instead of hammering"
         assert second["pages"], "waiting is not failing"
@@ -133,7 +108,6 @@ def test_the_shape_a_reference_adapter_passes(evidence_a):
     blocking = [f for f in out["findings"] if f["blocking"]]
     assert out["ok"], blocking
     assert out["loaded"] and out["site_id"] == "shape_a"
-    # Run as a module and run as text have to be the same adapter, selector for selector.
     assert ShapeAAdapter.site_id == out["site_id"]
     assert out["probe"]["title"], out["findings"]
     assert len(out["samples"]) == 3, out["findings"]
@@ -144,8 +118,6 @@ def test_the_shape_a_reference_adapter_passes(evidence_a):
 
 
 def test_the_shape_b_reference_adapter_passes():
-    """One shape passing proves nothing: shape B has no list, no file, and its chrome is inside the
-    prose element, which is exactly where a check that only looks for tags would miss it."""
     pages = {f"{ORIGIN}{path}": raw for path, raw in paginated_like(book_id=STEM, pages=40).paths.items()}
     fetch = DictFetcher(pages)
     seed = f"{ORIGIN}/gl/{STEM}.html"
@@ -165,8 +137,6 @@ def _broken(source: str, old: str, new: str) -> str:
 
 def test_markup_left_in_the_prose_is_a_refusal(evidence_a):
     seed = evidence_a["pages"][0]["url"]
-    # "just return the text of the page": a model writes this when it has not found the container, and
-    # what comes out is the chapter plus the navigation plus the scripts, which reads fine and is wrong
     source = _broken(
         SHAPE_A_SOURCE,
         "        body = extract_blocks(",
@@ -243,8 +213,6 @@ def test_an_unsafe_draft_is_refused_before_it_is_loaded(evidence_a):
 
 
 def test_politeness_is_declared_not_assumed(evidence_a):
-    """An adapter that fetches as fast as it can is the one thing this system exists to avoid, and the
-    tier is a field the model can set to anything, so it is checked like a field and not trusted."""
     seed = evidence_a["pages"][0]["url"]
     for broken, why in (
         (_broken(SHAPE_A_SOURCE, 'Politeness(tier="safe")', 'Politeness(tier="zoom")'), "politeness"),
@@ -260,8 +228,6 @@ def test_politeness_is_declared_not_assumed(evidence_a):
 
 
 def test_an_adapter_that_finds_no_novel_is_refused(evidence_a):
-    """The commonest bad draft is not a crash: it is an adapter that returns an empty list and a title
-    of None, and every later stage would agree that the book is simply short."""
     seed = evidence_a["pages"][0]["url"]
     gutted = _broken(
         SHAPE_A_SOURCE,
@@ -274,15 +240,7 @@ def test_an_adapter_that_finds_no_novel_is_refused(evidence_a):
 
 
 def test_the_isolated_check_says_exactly_what_the_in_process_one_says(evidence_a):
-    """The default runs a draft in a child process; this is the proof that it is the *same* check.
-
-    `run_check` isolates by default now, because what it executes is machine-generated source and the
-    process that would otherwise execute it is the app, holding the edge credential, the machine token
-    and the model key. A sandbox nobody compared to the thing it replaced is exactly the kind of change
-    that quietly grades every draft as a hang for a week. So: same bytes, same seed, both modes, one
-    answer — including the *refusal* answer, because a child that could only reproduce a pass would
-    prove nothing about the findings the pipeline reads.
-    """
+    """The default runs a draft in a child process; this is the proof that it is the *same* check."""
     seed = evidence_a["pages"][0]["url"]
     good = guest_evidence.run_check(SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a")
     assert good["ok"], good["findings"]
@@ -323,12 +281,7 @@ def test_a_draft_that_loops_is_answered_in_both_modes(evidence_a):
 
 
 def test_the_check_child_is_handed_none_of_the_app_secrets(monkeypatch):
-    """The child's environment is the whole point of the subprocess, so it is tested as a control.
-
-    Asserted on the values and not only the names: an env built by copying `os.environ` and deleting a
-    few keys would pass a name check the first time somebody adds a secret, and the thing being kept out
-    of the room is a credential, not a spelling.
-    """
+    """The child's environment is the whole point of the subprocess, so it is tested as a control."""
     for name, value in (
         ("ARMARIUM_EDGE_KEY", "edge-credential"),
         ("ARMARIUM_SUBMIT_TOKEN", "machine-credential"),

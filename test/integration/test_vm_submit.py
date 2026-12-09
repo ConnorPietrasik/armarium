@@ -1,10 +1,4 @@
-"""App <-> scraper-VM contract over real HTTP: dispatch out, raw chapters back.
-
-The VM in these tests is the mock guest (it really runs the adapter and really posts back),
-and the app half is a real uvicorn listener on a loopback port. What is asserted here is
-the shape of the trust boundary: machine token both ways, allowlist owned by the app's DB,
-and a submitted payload that becomes chapters + queued work or a loud rejection.
-"""
+"""App <-> scraper-VM contract over real HTTP: dispatch out, raw chapters back."""
 
 from __future__ import annotations
 
@@ -79,10 +73,9 @@ def test_scrape_submission_lands_as_chapters_and_queued_work(db, store, vm, vm_c
     assert jobs.counts(db)["ready"] == 61, "translation work is queued, in reading order"
     assert [j["chapter_id"] for j in jobs.queue(db, 3)] == [c["id"] for c in chapters[:3]]
 
-    # the raw bytes and the extracted text are both stored, next to each other
     rev = repo.get_revision(db, int(chapters[0]["current_revision"]))
     assert rev["raw_html_path"] and rev["extracted_text_path"]
-    assert "第1章" not in store.text_of(rev["extracted_text_path"])  # title dup stripped
+    assert "第1章" not in store.text_of(rev["extracted_text_path"])
     assert len(store.read_bytes(rev["raw_html_path"], gzipped=True)) > 10_000
     novel = repo.get_novel(db, novel_id)
     assert novel["state"] == "translating", "the scrape is done, the pipeline is in flight"
@@ -137,14 +130,7 @@ def test_rescrape_is_idempotent_and_adds_a_revision(db, store, vm, vm_client, su
 
 
 def test_a_partial_visit_queues_the_rest_of_the_book(db, store, vm, vm_client, submit_server, site):
-    """One visit is not a book.
-
-    A site with no whole-novel download can only be walked a page at a time, and `scrape_batch` - the
-    cap that keeps a visit from becoming a ten-hour job on a disposable box - therefore leaves
-    chapters missing by design. The first submit tells the app the site's own list, so the rest becomes
-    an ordinary scrape job, ordinary on purpose: the pace gate is what puts it an hour away, so nothing
-    new had to be invented to make a book arrive over hours instead of in one hang.
-    """
+    """One visit is not a book."""
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     out = vm_client.dispatch_scrape(
         novel_id=novel_id,
@@ -162,7 +148,6 @@ def test_a_partial_visit_queues_the_rest_of_the_book(db, store, vm, vm_client, s
     assert payload["adapter"] == "shape_a", "and it names its adapter, like every other dispatch"
     assert any("still missing" in e["message"] for e in db.recent_events(20, novel_id))
 
-    # A visit that fetched nothing new must not start a loop with an hour between iterations.
     db.write("delete from jobs where type = 'scrape'")
     vm_client.dispatch_scrape(
         novel_id=novel_id,
@@ -179,11 +164,7 @@ def test_a_partial_visit_queues_the_rest_of_the_book(db, store, vm, vm_client, s
 
 
 def test_the_worker_tells_the_guest_how_long_a_visit_may_take(db, store, vm, vm_client, submit_server, site):
-    """`scrape_visit_budget_s` reaches the guest on every dispatch.
-
-    The bound is only a bound if the box doing the fetching knows it. The app waits two minutes longer
-    than the number it sends, so "the guest stops first" is a property of the pair and not a hope.
-    """
+    """`scrape_visit_budget_s` reaches the guest on every dispatch."""
     db.set_setting("scrape_visit_budget_s", 420)
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     worker = Worker(
@@ -203,19 +184,7 @@ def test_the_worker_tells_the_guest_how_long_a_visit_may_take(db, store, vm, vm_
 
 
 def test_a_scrape_job_that_names_its_pages_gets_those_pages(db, store, vm, vm_client, submit_server, site):
-    """A job's chapter list is an instruction, and the worker used to throw it away.
-
-    The follow-up row `ingest` queues says "pages 4 to 291", and the guest honours a list exactly. But
-    the list travelled in the job payload and `handle_scrape` dispatched without it, so the guest got
-    no list and started at the top - which for a bounded visit means the budget is spent on pages this
-    novel already has, every hour, forever. A 292-page book crawls in place and the queue looks
-    healthy the whole time. Every offline dispatch before this test went through `VMClient` with an
-    explicit list instead of through this handler, which is how it survived.
-    """
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
-    # The site is allowed, because that is the state a scrape needs. The worker pushes the database's
-    # allowlist to the box before dispatching, and a box whose list arrives empty now denies every host
-    # (the real proxy's semantics) instead of fetching whatever it is asked for.
     repo.allowlist_add(db, "127.0.0.1", note="test fixture site")
     jobs.enqueue(
         db,
@@ -242,7 +211,7 @@ def test_a_scrape_job_that_names_its_pages_gets_those_pages(db, store, vm, vm_cl
 
 def test_site_change_parks_the_chapter_instead_of_guessing(db, store, vm, vm_client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
-    site.faults["truncated_bulk"] = True  # paywall-cut TXT: 60% of the novel + an error marker
+    site.faults["truncated_bulk"] = True
     vm_client.dispatch_scrape(
         novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url
     )
@@ -254,12 +223,7 @@ def test_site_change_parks_the_chapter_instead_of_guessing(db, store, vm, vm_cli
 
 
 def _submit(submit_server, novel_id, *, title, author="示例作者", number=1):
-    """One chapter home from the guest, posted the way the guest really posts it.
-
-    Direct to the listener rather than through a dispatch, because what these tests are about is what
-    ingest *does* with the site's own claim about the book - and that claim has to differ from the one
-    the novel was created with, which no honest mock-site fault produces.
-    """
+    """One chapter home from the guest, posted the way the guest really posts it."""
     body = {
         "novel_id": novel_id,
         "adapter": "shape_a@1.0.0",
@@ -288,12 +252,7 @@ def _submit(submit_server, novel_id, *, title, author="示例作者", number=1):
 
 
 def test_a_site_that_turns_out_to_be_a_different_novel_is_flagged(db, store, submit_server):
-    """`specs.md`'s third site glitch: "suddenly giving a totally different novel".
-
-    The comparison has to happen where a submit lands, because that is the only moment the site's own
-    claim is in the same room as the row - and `set_novel_meta` overwrites title and author from it, so
-    this used to be a book renaming itself on the library card with no event and nothing to look at.
-    """
+    """`specs.md`'s third site glitch: "suddenly giving a totally different novel"."""
     novel_id = repo.create_novel(db, "http://127.0.0.1/read/27965/", title="例书", author="示例作者")
 
     out = _submit(submit_server, novel_id, title="别的小说", author="别的作者")
@@ -316,29 +275,18 @@ def test_a_title_that_grew_a_completion_suffix_is_not_a_swapped_novel(db, store,
 
 
 def test_a_flag_a_later_visit_supersedes_comes_off_the_novel(db, store, submit_server):
-    """`novels.error` must be forgettable, or the library card is red forever.
-
-    One flag on visit one - here a swapped title, anywhere else a site whose index carries bonus chapter
-    numbers - used to be reported as a broken book through the rest of its life, including the two
-    hundred clean chapters after it. The badge is on the screen `specs.md` asks for, so a permanent one
-    teaches the operator to ignore the badge.
-    """
+    """`novels.error` must be forgettable, or the library card is red forever."""
     novel_id = repo.create_novel(db, "http://127.0.0.1/read/27965/", title="例书", author="示例作者")
 
     _submit(submit_server, novel_id, title="别的小说", number=1)
     assert anomaly.classify(repo.get_novel(db, novel_id)["error"]) == "flag"
 
-    _submit(submit_server, novel_id, title="别的小说", number=2)  # agrees with the row now: a clean visit
+    _submit(submit_server, novel_id, title="别的小说", number=2)
     assert repo.get_novel(db, novel_id)["error"] is None, "the flag is off, and the card says so"
 
 
 def test_a_clean_visit_never_forgets_a_failure_it_did_not_cause(db, store, submit_server):
-    """The clear is limited to notes the anomaly module wrote, and this is why.
-
-    The same column carries the adapter pipeline's failures and the blocked-site reason. A scrape that
-    happens to succeed says nothing about either, and wiping the sentence that explains a parked novel
-    would be a worse bug than the stale flag the test above fixes.
-    """
+    """The clear is limited to notes the anomaly module wrote, and this is why."""
     novel_id = repo.create_novel(db, "http://127.0.0.1/read/27965/", title="例书", author="示例作者")
     _submit(submit_server, novel_id, title="例书", number=1)
     repo.set_novel_state(db, novel_id, "failed", error="adapter pipeline: the drafter returned nothing")
@@ -351,11 +299,6 @@ def test_a_clean_visit_never_forgets_a_failure_it_did_not_cause(db, store, submi
 
 
 def test_set_novel_state_can_clear_a_reason_it_is_asked_to_clear():
-    """`error=None` means "say nothing", which under coalesce *keeps* the old reason.
-
-    One caller on a success path passed `error=None` meaning the opposite, and no test noticed, because
-    the assertion nobody writes is the one about the absence of a stale error.
-    """
     from app.db import DB
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -410,7 +353,7 @@ def test_blocked_scrape_is_reported_as_blocked_not_retried_forever(db, vm, vm_cl
             novel_id=novel_id, url=site.url(BOOK_URL_TPL), submit_to=submit_server.base_url
         )
     assert exc.value.status == 409, "the guest says the site refused, the app records it as blocked"
-    assert repo.get_novel(db, novel_id)  # novel row still there, state set by the worker
+    assert repo.get_novel(db, novel_id)
 
 
 # --- allowlist --------------------------------------------------------------
@@ -440,14 +383,7 @@ def test_doctor_sees_allowlist_drift_as_a_warning(db, vm, vm_client):
 
 
 def test_doctor_names_a_missing_machine_token_before_it_names_the_guest(db, vm, vm_client):
-    """The token is the one empty setting every other check survives.
-
-    With `ARMARIUM_SUBMIT_TOKEN` unset the submit listener answers 403 to everything and a guest baked
-    with the same empty value exits at startup, while the app starts, serves the UI and looks merely idle.
-    Nothing else in the report asks the question, so `check_vm` gets blamed for a box that was never
-    reachable because the caller had no credential — which is how a first deploy ends up debugging libvirt
-    instead of one blank line in a config file.
-    """
+    """The token is the one empty setting every other check survives."""
     from app.doctor import check_submit_token
 
     cfg = Config(db_path=db.path, submit_token="", vm_ip="127.0.0.1", vm_port=vm.port)
@@ -455,7 +391,6 @@ def test_doctor_names_a_missing_machine_token_before_it_names_the_guest(db, vm, 
     assert out.state == "fail", "a configured guest and no token is a broken system, not a dev box"
     assert "submit listener" in out.detail and "setup.sh" in out.detail
 
-    # the same empty value with no guest configured is a laptop, and a laptop is told rather than failed
     laptop = Config(db_path=db.path, submit_token="")
     assert check_submit_token(laptop).state == "warn"
 
@@ -464,13 +399,7 @@ def test_doctor_names_a_missing_machine_token_before_it_names_the_guest(db, vm, 
 
 
 def test_doctor_says_when_no_site_is_allowed_yet(db):
-    """In sync and configured are two facts, and a fresh install passes only one of them.
-
-    `check_allowlist` correctly reports OK when the database and the box both hold an empty list — that
-    agreement is what `test_an_empty_applied_allowlist_reports_the_digest_of_empty` protects. But a green
-    line reading "0 domain(s) applied", on a box whose proxy then refuses every host, is the last thing an
-    operator reads before pasting a URL that cannot work. So the emptiness gets its own line.
-    """
+    """In sync and configured are two facts, and a fresh install passes only one of them."""
     from app.doctor import check_allowlist_configured
 
     empty = check_allowlist_configured(db)
@@ -493,9 +422,6 @@ def test_doctor_reports_a_dead_vm(db):
 
 
 def test_the_worker_pushes_the_allowlist_the_guest_is_missing(db, store, vm, vm_client, tmp_path):
-    """A novel whose site is not on the guest's list fails with `not on the site
-    allowlist`, which reads like the guest being broken. The app owns the list and the
-    worker is what gets it onto the machine that enforces it."""
     from app.worker import Worker
 
     repo.allowlist_add(db, "www.shape-a.example")
@@ -514,8 +440,6 @@ def test_the_worker_pushes_the_allowlist_the_guest_is_missing(db, store, vm, vm_
 
 
 def test_an_unreachable_guest_does_not_stop_the_worker(db, store, tmp_path):
-    """The guest being down is the doctor's news, not a reason for the worker to stop
-    translating chapters that are already stored."""
     from app.worker import Worker
 
     repo.allowlist_add(db, "www.shape-a.example")
@@ -529,8 +453,6 @@ def test_an_unreachable_guest_does_not_stop_the_worker(db, store, tmp_path):
 
 
 def test_every_dispatch_names_the_adapter_the_novel_was_recorded_with(db, store, vm, vm_client):
-    """`no adapter matches` from the guest, after a probe that worked, is the worst kind of
-    failure: the API named the adapter and the worker did not."""
     from app.worker import Worker
 
     novel_id = repo.create_novel(db, "http://127.0.0.1:9/read/27965/", adapter_id="shape_a")
@@ -546,15 +468,7 @@ def test_every_dispatch_names_the_adapter_the_novel_was_recorded_with(db, store,
 def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(
     db, store, vm, vm_client, tmp_path
 ):
-    """A rebuilt guest has no adapters at all, and a scrape must not spend the site's bound finding that out.
-
-    Adapters are not shipped in the image and the guest's only writable path is tmpfs, so the box comes back
-    from a rebuild or a reboot with no site knowledge whatsoever. The worker's own pass pushes them, but a
-    job can be claimed by anything that calls `tick()` — and a real rebuilt box answered the first scrape
-    with 422 *after* the app had written the site's contact, so the operator saw "site pace: 4m" covering a
-    request that never left the building. The dispatch path now asks the box what it holds, pushes once if
-    the answer is nothing, and re-reads the box rather than believing its own write.
-    """
+    """A rebuilt guest has no adapters at all, and a scrape must not spend the site's bound finding that out."""
     import pathlib as _pathlib
 
     from adapters import examples
@@ -582,13 +496,7 @@ def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(
 
 
 def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, store, tmp_path):
-    """A refusal from the box is not a request to the site, and the pace ledger must know the difference.
-
-    The ledger is written before the dispatch on purpose — a scrape that dies halfway still woke the site,
-    and a ledger that counts only successes retries a site at the rate of its failures. But 400/401/422 is
-    the box refusing to start: no adapter, bad payload, wrong token. Leaving that as "we asked" makes the
-    operator wait out our own bug, which is how a table meant to prove politeness becomes decorative.
-    """
+    """A refusal from the box is not a request to the site, and the pace ledger must know the difference."""
     from app.vm_client import VMError
     from app.worker import Worker
 
@@ -625,7 +533,6 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
         "and the ledger explains itself in the operations view rather than looking broken"
     )
 
-    # The other refusal — the site's own 403 — stays in the ledger, because that request happened.
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
     blocked = Worker(db, store, vm=Refusing(409), adapter_dir=str(tmp_path / "adapters"))
     blocked.handle_scrape(jobs.claim(db, "test", ("scrape",)))
@@ -633,8 +540,6 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
 
 
 def test_the_doctor_asks_whether_the_guest_can_reach_the_router(db, vm, vm_client):
-    """`model_router` being green only ever proved the app could reach the router. The agents run
-    in the guest, so the question that decides whether translation works at all is asked here."""
     provider = Provider(base_url="https://router.example/v1", model="m")
     none = check_agent_router(provider, vm_client)
     assert none.state == "warn" and "no router exception pushed" in none.detail
@@ -643,14 +548,9 @@ def test_the_doctor_asks_whether_the_guest_can_reach_the_router(db, vm, vm_clien
     good = check_agent_router(provider, vm_client)
     assert good.state == "ok" and "router.example:443" in good.detail, good.detail
 
-    # the provider moved in the UI, and the guest is still confined to the old address
     moved = check_agent_router(Provider(base_url="https://other.example/v1", model="m"), vm_client)
     assert moved.state == "warn" and "still confined" in moved.detail
 
-    # pushed, but nothing reinstalled the rules: the file is intent, the ruleset is fact. The window
-    # between them is real on a booted box (`armarium-nft.path` wakes a root unit after the write
-    # answers) and the mock can hold it open, so the check is tested against the shape rather than
-    # against a hand-edited internal.
     vm.router_lag_s = 600.0
     vm_client.push_router("router.example", ["198.51.100.9"], 9999)
     stale = check_agent_router(Provider(base_url="https://router.example:9999/v1", model="m"), vm_client)
@@ -666,20 +566,9 @@ def test_the_doctor_asks_whether_the_guest_can_reach_the_router(db, vm, vm_clien
 
 
 def test_the_doctor_asks_whether_the_router_takes_the_guests_key(vm, vm_client, router, monkeypatch):
-    """Reachable is not usable: the model key exists twice (rule 43), and a panel rotation with no
-    image rebuild leaves the guest presenting a key the router stopped accepting.
-
-    `model_router` asks with the app's new key and passes, `vm_agent_router` reads the firewall and
-    passes, `agents.key` says only that a string is present — and then every chapter fails with a 401
-    that reads like a model problem. This is the one check that can tell those apart, so each of its
-    three answers has to be reachable from a test, against a router that really enforces the key.
-    """
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
     provider = Provider(base_url=router.base_url, model=router.model)
 
-    # Nothing pushed since this boot, and the two keys already differ: the probe cannot leave the box, but
-    # the digest comparison that finds a stale key needs no network, so the check still says the useful
-    # thing instead of reporting a timeout.
     dark = check_agent_model_key(vm_client, provider)
     assert dark.state == "warn" and "not the app's" in dark.detail, dark.detail
 
@@ -690,28 +579,20 @@ def test_the_doctor_asks_whether_the_router_takes_the_guests_key(vm, vm_client, 
     assert "accepted the key baked into the guest" in good.detail
     assert MOCK_KEY not in good.detail, "the sentence is safe to print in a terminal"
 
-    # the image was built before the rotation: the router refuses it, and the answer names the act
     vm.model_key = "a-key-from-the-last-image"
     refused = check_agent_model_key(vm_client, provider)
     assert refused.state == "fail", refused.detail
     assert "401" in refused.detail and "rebuild" in refused.detail, refused.detail
 
-    # and a box with no key at all, which is not the same failure and must not read like one
     vm.model_key = ""
     missing = check_agent_model_key(vm_client, provider)
     assert missing.state == "fail" and "no model key" in missing.detail, missing.detail
 
-    # works, but with a key this app no longer holds: not broken today, broken the day it is revoked.
-    # The mock router takes one key, so this is the shape where both sides are accepted and differ —
-    # which is exactly what a partially-completed rotation looks like, and the reason `fail` is reserved
-    # for a router that has already said no.
     vm.model_key = MOCK_KEY
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "a-key-the-router-has-not-been-told-about-yet")
     other = check_agent_model_key(vm_client, provider)
     assert other.state == "warn" and "not the app's" in other.detail, other.detail
 
-    # and with the egress gone again — the state right after a boot, since the exception lives in tmpfs —
-    # the box says which silence it is rather than timing out
     vm.router_exception = None
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
     unpushed = check_agent_model_key(vm_client, provider)
@@ -727,14 +608,7 @@ def test_the_doctor_asks_whether_the_router_takes_the_guests_key(vm, vm_client, 
 
 
 def test_the_doctor_compares_the_agents_version_with_the_ones_is_dispatching(vm, vm_client, monkeypatch):
-    """The disk behind the code, which nothing compared until now.
-
-    `local-loop.sh` and `deploy/sync.sh` have printed `agent <version>` since the agent path existed, and
-    every one of them prints it for a human to read: a box running an older `pi` invocation, older briefs
-    and an older rendered `models.json` than the tree that is building its jobs answers healthz and looks
-    healthy. Image 0.2.9 is the case — its `models.json.in` named a thinking level the router refuses, so
-    the box could not translate one chapter while reporting itself fine.
-    """
+    """The disk behind the code, which nothing compared until now."""
     from app.doctor import check_agent_version
     from app.guest import agent as guest_agent
 

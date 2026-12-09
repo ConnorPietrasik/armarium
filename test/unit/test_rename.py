@@ -1,8 +1,4 @@
-"""Renaming a decided name: the one library write that reaches back into the book.
-
-The interesting cases are the ones a rename can get quietly wrong: a two-word form that must not be
-half-replaced, a stored object that must not be edited, an annotation whose span no longer exists.
-"""
+"""Renaming a decided name: the one library write that reaches back into the book."""
 
 from __future__ import annotations
 
@@ -45,8 +41,6 @@ def chapter_with_text(db, store, cfg, novel_id, chapter, text, *, state="final",
 
 
 def test_spellings_are_longest_first_and_in_a_stable_order():
-    """The order is a correctness rule (a short form must never run over a long one) and the tie-break is
-    a report rule: the same entry has to produce the same list twice."""
     entry = Entry(term="风", target="Feng", aliases=("Feng Lord", "Lord Feng"))
     assert rename.spellings(entry) == ["Feng Lord", "Lord Feng", "Feng"]
     assert rename.spellings(entry) == rename.spellings(entry)
@@ -79,7 +73,6 @@ def test_a_rename_stores_a_new_object_and_moves_the_pointer(db, store, tmp_path,
     assert store.text_of(repo.get_translation(db, new_id)["target_path"]) == (
         "Sai met Feng Lord at the gate.  Sai said nothing to Ming Ye.\n"
     )
-    # the object the rename replaced is untouched: the store is immutable, and a rename is not a licence
     assert store.text_of(repo.get_translation(db, old_id)["target_path"]).count("Xi Zhi") == 2
     row = repo.get_translation(db, new_id)
     assert row["status"] == "final" and row["model"] == "re-render"
@@ -89,8 +82,6 @@ def test_a_rename_stores_a_new_object_and_moves_the_pointer(db, store, tmp_path,
 
 
 def test_a_two_word_name_is_not_left_half_renamed(db, store, tmp_path, novel, chapter):
-    """`Feng` inside `Feng Lord` is the failure: the book ends up with `Sai Lord` where a two-word
-    decision was made, and nothing downstream can tell that it happened."""
     cfg = Config(db_path=str(db.path), store_root=str(store.root))
     chapter_id, _tid = chapter_with_text(
         db, store, cfg, novel, chapter, "Feng Lord greeted Feng at the gate. Feng Lord again.\n"
@@ -121,8 +112,6 @@ def test_a_chapter_still_being_worked_on_is_queued_not_rewritten(db, store, tmp_
 
 
 def test_annotations_follow_the_rename(db, store, tmp_path, novel, chapter):
-    """A note written on the renamed name has to move with it, and a note written anywhere else comes
-    across untouched. A footnote left pointing at the wrong word is worse than a missing one."""
     cfg = Config(db_path=str(db.path), store_root=str(store.root))
     text = "Xi Zhi met Ming Ye.  Xi Zhi said nothing.\n"
     chapter_id, tid = chapter_with_text(
@@ -160,8 +149,6 @@ def test_annotations_follow_the_rename(db, store, tmp_path, novel, chapter):
 
 
 def test_an_annotation_that_cannot_follow_is_dropped_and_counted(db, store, tmp_path, novel, chapter):
-    """The other half of the promise: nothing is left pointing at the wrong word, and the report says
-    how many were lost."""
     copied, dropped = rename._reanchor(
         db,
         1,

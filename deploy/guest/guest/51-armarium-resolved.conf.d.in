@@ -1,5 +1,4 @@
-# No DHCP means no DNS from a lease: the proxy resolves through this, and the firewall
-# only answers port 53 to the gateway. Substituted by build.sh from .env.
+# The proxy resolves through this. Substituted by build.sh from .env.
 [Resolve]
 DNS=@GUEST_DNS@
 DNSSEC=no

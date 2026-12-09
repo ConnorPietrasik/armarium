@@ -1,10 +1,4 @@
-"""Blob store (the /models/armarium/store tree, bind-mounted into the app).
-
-Content-addressed by sha256, so raw HTML and translations are immutable by
-construction and "current" stays a pointer on the chapter row. Raw is gzipped at rest:
-a 2000-chapter novel is a few hundred MB of text, and root on the server is nearly full,
-which is why this tree lives on /models and never on the root filesystem.
-"""
+"""Blob store (the /models/armarium/store tree, bind-mounted into the app)."""
 
 from __future__ import annotations
 
@@ -14,15 +8,6 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-# model_output holds answers the pipeline could not read, kept because an unreadable
-# answer is the evidence you need to fix why.
-#
-# agent_jobs / agent_events are the same argument about agents: what a `pi` run was shown, and what
-# it did (its own JSONL: tool calls, retries, usage). A chapter that came out wrong is only
-# debuggable after the fact if "it never opened the entry for 明野" is still written down somewhere,
-# and a job directory is a few hundred kilobytes against a novel's raw HTML.
-# `adapters` holds the source of every adapter the app has accepted: the only durable copy of
-# site knowledge, since none of it is committed any more.
 KINDS = (
     "raw",
     "txt",
@@ -33,33 +18,17 @@ KINDS = (
     "agent_jobs",
     "agent_events",
     "adapters",
-    # The adapter pipeline: the pages a draft was written from, the drafts themselves, and the record
-    # of running each one over its own evidence. All three outlive the run that made them — a novel
-    # parked three weeks ago is only debuggable if "what was the model shown, what did it write, what
-    # did it do when executed" are still on disk. None of them is reachable by digest from the reader.
     "adapter_evidence",
     "adapter_drafts",
     "adapter_checks",
 )
 
 
-# What `purge_novel` may remove, which is everything the novel is the only reason for.
-#
-# `adapters` is excluded and the exclusion is the load-bearing part of this list. An adapter is site
-# knowledge, not book knowledge: the `adapters` table has no novel column, the same adapter is used by
-# every novel on that host, and its stored source is the only durable copy there is (none of it is
-# committed). Deleting `adapters/<novel_id>/` because that novel's run drafted it would leave the table
-# pointing at bytes that are gone and take the whole site away from every other novel on it.
 PURGE_KINDS = tuple(k for k in KINDS if k != "adapters")
 
 
 def _novel_dir(root: Path, kind: str, novel_id: int) -> Path:
-    """One novel's directory inside one kind, or ValueError.
-
-    The check is not paranoia about a bad argument from a route: this function is the only place in the
-    codebase that deletes from the store, and a `novel_id` that arrives as `"../2"` or `0` would otherwise
-    be a `rmtree` of somebody else's book or of the kind directory itself.
-    """
+    """One novel's directory inside one kind, or ValueError."""
     if not isinstance(novel_id, int) or isinstance(novel_id, bool) or novel_id <= 0:
         raise ValueError(f"refusing to purge store objects for novel_id {novel_id!r}")
     if kind not in PURGE_KINDS:
@@ -73,9 +42,6 @@ def _novel_dir(root: Path, kind: str, novel_id: int) -> Path:
 @dataclass
 class Store:
     root: Path
-    #: a Store that exists to be *written* creates its kind directories; one that exists to be asked a
-    #: question (the doctor) must not, or a root-run doctor lays down root-owned directories inside a
-    #: store the service user owns and every put after it fails on the mkdir.
     create: bool = True
 
     def __post_init__(self) -> None:
@@ -145,12 +111,7 @@ class Store:
         return sum(f.stat().st_size for f in self.root.rglob("*") if f.is_file())
 
     def novel_space(self, novel_id: int, *, kinds: tuple[str, ...] = PURGE_KINDS) -> dict:
-        """What this novel occupies, without deleting anything.
-
-        A number the operator is shown *before* a purge, because the whole reason the purge exists is disk
-        and a confirmation that does not say how much it gives back is a confirmation about nothing. The
-        answer counts files as they are on disk (gzipped at rest), not the text they hold.
-        """
+        """What this novel occupies, without deleting anything."""
         files = total = 0
         by_kind: dict[str, int] = {}
         for kind in kinds:
@@ -167,14 +128,7 @@ class Store:
         return {"bytes": total, "files": files, "by_kind": by_kind}
 
     def purge_novel(self, novel_id: int, *, kinds: tuple[str, ...] = PURGE_KINDS) -> dict:
-        """Delete every object this novel is the only reason for, and report what that was worth.
-
-        The one destruction in the system, and deliberately not reachable by anything except
-        `app.purge.purge_novel` — which is the thing that checks the novel is archived, that nothing is in
-        flight, and that the operator asked. Objects are named by digest under `<kind>/<novel_id>/`, so a
-        novel's bytes are already one directory each and no reference counting across other novels is
-        needed; the kind that *is* shared across novels (`adapters`) is not in `PURGE_KINDS` at all.
-        """
+        """Delete every object this novel is the only reason for, and report what that was worth."""
         space = self.novel_space(novel_id, kinds=kinds)
         for kind in kinds:
             d = _novel_dir(self.root, kind, novel_id)

@@ -14,33 +14,15 @@ Environment=PYTHONPATH=/opt/armarium
 ExecStart=/usr/bin/python -m app.guest.agent
 Restart=always
 RestartSec=5
-# a scrape can run for an hour at the politeness tier's pace; do not cut it off and make
-# the app re-dispatch work that is already half paid for
+# a scrape runs for as long as the politeness tier takes
 TimeoutStopSec=90
 KillSignal=SIGTERM
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-# ... with one named exception. Strict means the whole filesystem is read-only to this
-# process, which is the right posture for a machine whose only job is to fetch two domains.
-# It also meant every allowlist push failed with `Read-only file system` while the health
-# endpoint cheerfully reported the new list — the agent writes the proxy's config, its
-# politeness state and its journal, all under /var/lib/armarium. Name the exception, or the
-# confinement is a bug dressed as a feature.
+# the agent writes its proxy config, pacing state and journal here
 ReadWritePaths=/var/lib/armarium
-# The cap that decides how many agent runs fit in this box, and the one the app cannot see: the
-# `agent_concurrency` setting asks for a number of simultaneous `pi` runs, and this answers it. Swap off,
-# so the limit is a limit and not an invitation to page the host for ten minutes. A runaway agent should
-# die in its own cgroup and hand the worker a failed job, not find the guest's OOM killer and take the
-# scraper down with it.
-#
-# This value is the *shipped default*. build.sh writes
-# /etc/systemd/system/armarium-agent.service.d/30-memory.conf sized from the guest's RAM
-# (ARMARIUM_GUEST_RAM_MB, 8192 on the server profile), which overrides it — so raising the setting in the
-# UI and rebuilding at 8 GB actually gets the concurrency, instead of hitting a constant chosen for a
-# 4 GB laptop. It is a drop-in and not an in-place edit because the image manifest hashes this file
-# against the checkout to answer "is the VM behind?", and rewriting it during the build would report
-# permanent drift.
+# how many agent runs fit in this box; build.sh overrides it from a drop-in sized to the guest's RAM
 MemoryMax=3G
 MemorySwapMax=0
 ProtectHome=yes
@@ -49,8 +31,6 @@ ProtectKernelTunables=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 CapabilityBoundingSet=
-# the token is in the env file (0600, owned by root) and the state dir is the only write
-# path: the agent has no credentials for anything but the app's submit listener
 ReadOnlyPaths=/etc/armarium/guest.env
 
 [Install]

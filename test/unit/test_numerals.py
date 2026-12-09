@@ -72,8 +72,6 @@ def test_cn_to_int_rejects_junk():
 
 
 def test_url_number_is_not_the_chapter_number():
-    """The pilot proof: 第1章 lives at /read/27965/2.html because 1.html is the synopsis,
-    so ordering by URL would put the synopsis first and be off by one forever."""
     entries = [(2, "第1章 小甲寻家"), (3, "第2章 小乙等待"), (62, "第61章 阿丙归来")]
     by_url = [n for _, n in ((url, parse_chapter_title(title).number) for url, title in entries)]
     assert by_url == [1, 2, 61]

@@ -1,28 +1,4 @@
-"""Does a router exception the app pushed ever get **lost**?
-
-Live only. This is the test that exists because a bug was invisible to every offline gate: a booted
-guest, two pushes about a fifth of a second apart, and the second one never reached the ruleset.
-
-`/guest/router` answers when the intent file is written. The ruleset is installed afterwards by a
-root-run unit that a `path` unit wakes, and that unit used to end by deleting *every* reload request
-in the directory — including the one the second push had just left. So the box kept the first router,
-the file held the second, `agents.router_sha256` disagreed with `firewall.egress.router_sha256` for
-the rest of the boot, and nothing intended to fix it because the app had made the push and believed
-it. Measured on a live guest on 2026-12-09: two of four sequences ended on the wrong router. The fix
-in `deploy/guest/guest/armarium-nftables.sh` converges (re-read the file, keep the request that names
-a decision still outstanding, re-run while there is budget, leave it armed when there is none) and
-lost nought of eight.
-
-Nothing here can be stubbed faithfully. `test/mocks/vm_stub.py` models the delay between intent and
-ruleset (`router_lag_s`) so the *app's* waiting is proved offline, but the race is between two
-activations of a root-run unit inside the box, and a mock that reproduced it would have to be the
-unit. This file is the cheapest thing that can be the unit's replacement, and it is deliberately the
-last thing `make test-live` does rather than something that runs on a laptop.
-
-The second router is a TEST-NET address (RFC 5737: reserved, unroutable), the exception is scoped to
-the agent's own uid and one port, and the real decision is restored in a `finally` — the guest must
-end this file with the hole the app actually wants open, whatever the assertions did on the way.
-"""
+"""Does a router exception the app pushed ever get **lost**?"""
 
 from __future__ import annotations
 
@@ -43,20 +19,13 @@ pytestmark = [
     ),
 ]
 
-#: Unroutable by reservation, so the temporary exception opens nothing a process could use.
 PROBE_HOST = "router.invalid.test"
 PROBE_ADDR = "203.0.113.7"
-#: The bug reproduced on two of four attempts, so three is not a test and thirty is a night. Four
-#: catches a regression without making `make test-live` a firewall benchmark.
 TRIALS = 4
 
 
 def _digests(vm: VMClient) -> tuple[str, str]:
-    """`(digest of the file the app pushed, digest of the ruleset)` — the two facts, kept apart.
-
-    The first is intent written by the same request that wakes the installer; the second is written by
-    the root-run installer out of what `nft` accepted. Everything this file tests is the difference.
-    """
+    """`(digest of the file the app pushed, digest of the ruleset)` — the two facts, kept apart."""
     health = vm.healthz()
     pushed = str((health.get("agents") or {}).get("router_sha256") or "").strip().lower()
     return pushed, scrape_contract.installed_router_sha(health)
@@ -69,7 +38,7 @@ def test_a_burst_of_router_push_ends_on_the_router_that_was_pushed_last(tmp_path
     vm = VMClient(cfg.vm_ip, cfg.vm_port or cfg.port, cfg.submit_token, timeout=8.0)
     try:
         vm.healthz()
-    except Exception as e:  # a live test may skip on an absent box; nothing here catches a real fault
+    except Exception as e:
         pytest.skip(f"no scraper VM answering on {vm.base}: {e}")
 
     if not os.path.exists(cfg.db_path):
@@ -97,8 +66,6 @@ def test_a_burst_of_router_push_ends_on_the_router_that_was_pushed_last(tmp_path
     lost: list[str] = []
     try:
         for trial in range(TRIALS):
-            # A, B, A: the second push is the one the old unit swallowed, and the third is what the
-            # ruleset must end on — a lost push is only visible as the *last* one not landing.
             for want, args in (
                 (real, (host, addrs, port)),
                 (probe, (PROBE_HOST, [PROBE_ADDR], port)),

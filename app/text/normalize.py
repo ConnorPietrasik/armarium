@@ -1,10 +1,4 @@
-"""Declared normalisation transforms.
-
-The raw bytes are immutable; the extracted text is derived by an explicit, ordered
-list of named transforms that an adapter declares, and every applied step (with its
-size delta) goes into the chapter revision's metadata. That is what makes an old
-chapter re-derivable and a cleaning bug auditable instead of folklore.
-"""
+"""Declared normalisation transforms."""
 
 from __future__ import annotations
 
@@ -14,7 +8,6 @@ from dataclasses import dataclass, field
 
 # --- tunable data (site junk, not language rules) ---------------------------------
 
-# Site branding / advertising injected into body text by this family of sites.
 DEFAULT_WATERMARKS: tuple[str, ...] = (
     r"笔趣阁",
     r"天才一秒记住[^\n]{0,30}",
@@ -28,7 +21,6 @@ DEFAULT_WATERMARKS: tuple[str, ...] = (
     r"本章内容系网络转载[^\n]*",
 )
 
-# Markers that mean "the site did not give us the text" (paywall / glue).
 TRUNCATION_MARKERS: tuple[str, ...] = (
     "章节错误",
     "章节报错",
@@ -79,7 +71,6 @@ def _crlf():
 
 @transform("strip_ideographic_indent")
 def _indent():
-    # CN prose is indented with U+3000 IDEOGRAPHIC SPACE runs; the reader does its own indent.
     return lambda t: "\n".join(_IDEOGRAPHIC_INDENT.sub("", ln) for ln in t.split("\n"))
 
 
@@ -112,7 +103,7 @@ def _watermarks(patterns: Sequence[str] | None = None, whole_line_only: bool = T
             if not hits:
                 out.append(ln)
             elif whole_line_only:
-                continue  # junk lines are dropped whole; partial hits are left for anomaly
+                continue
             else:
                 for p in pats:
                     ln = p.sub("", ln)
@@ -130,11 +121,9 @@ def _blanks():
 
 @transform("t2s")
 def _t2s():
-    """Traditional -> Simplified. Optional dependency: a raw chapter keeps its script,
-    the extracted text is normalised, and the step is recorded in revision metadata."""
     try:
         from opencc import OpenCC
-    except ImportError as e:  # pragma: no cover - optional extra
+    except ImportError as e:
         raise RuntimeError("transform 't2s' needs the zh-normalize extra (OpenCC)") from e
     cc = OpenCC("t2s")
     return cc.convert
@@ -191,20 +180,13 @@ def watermark_hits(text: str, patterns: Sequence[str] | None = None) -> list[str
     return hits
 
 
-#: A Chinese character is not a word, but once rendered it is about 0.7 English words, and the
-#: fixtures are mixed: narration in Chinese, the occasional English word inside quoted speech.
 CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 LATIN_WORD = re.compile(r"[A-Za-z0-9']+(?:[-'’][A-Za-z0-9']+)*")
 CJK_WORDS = 0.7
 
 
 def word_count(text: str) -> int:
-    """How many English words this source will make, without translating it.
-
-    The only honest use of this number is a budget for *prose an agent is asked to write* — a cast
-    entry stays a card instead of becoming a log of agreement (`app/library/entries.py`). It is not a
-    throttle: nothing in the translation path measures a chapter against a limit and then cuts it.
-    """
+    """How many English words this source will make, without translating it."""
     cjk = len(CJK.findall(text))
     latin = len(LATIN_WORD.findall(CJK.sub(" ", text)))
     return int(round(cjk * CJK_WORDS + latin))

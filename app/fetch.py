@@ -1,10 +1,4 @@
-"""Plain-HTTP Fetcher (the "plain python http" tier of the adapter contract).
-
-Runs in the scraper VM. The guest proxy is what actually confines egress; the
-allowlist check here is defence in depth so a bug in the proxy config shows up as a
-clean error rather than a successful fetch. `browser=True` is the second tier and is
-only satisfied by an injected browser driver (the VM's per-site chromium profile).
-"""
+"""Plain-HTTP Fetcher (the "plain python http" tier of the adapter contract)."""
 
 from __future__ import annotations
 
@@ -33,15 +27,8 @@ def host_of(url: str) -> str:
 
 @dataclass
 class HttpFetcher:
-    # An empty allowlist means two different things depending on who is asking, and the difference is
-    # the whole gate. The proxy (`deploy/guest/guest/armarium-proxy.py`) treats an empty list as *deny
-    # everything*, which is the only safe reading: the file it reads is seeded empty by the build and
-    # lives on tmpfs, so "empty" is the state of a box that has been told nothing — a rebuild, a reboot,
-    # a failed push. A Python layer that read the same bytes as "no restriction" therefore opened
-    # exactly when the layer beneath it was closed. `enforce` is that reading, and the guest sets it;
-    # `False` remains the default so the unit tests that fetch a loopback mock site need no allowlist.
     allowlist: tuple[str, ...] = ()
-    enforce: bool = False  # True: an empty allowlist denies every host (the proxy's semantics)
+    enforce: bool = False
     timeout: float = DEFAULT_TIMEOUT
     proxy: str | None = None
     browser: BrowserDriver | None = None
@@ -68,7 +55,7 @@ class HttpFetcher:
         if not host:
             raise FetchError(url, None, "no host in url")
         if not (self.enforce or self.allowlist):
-            return  # unchecked: dev/tests against the mock site
+            return
         if not any(host == a or host.endswith("." + a.lstrip(".")) for a in self.allowlist):
             named = "not on the site allowlist" if self.allowlist else "refused: no site allowlist is applied"
             raise FetchError(url, None, f"host {host} {named}")
@@ -81,7 +68,6 @@ class HttpFetcher:
         try:
             r = self._client.get(url, headers=headers)
         except httpx.HTTPError as e:
-            # A timeout is a politeness signal (the site is slow for *us*), not a crash.
             raise Blocked(url, None, f"{type(e).__name__}: {e}") from e
         self.recorded.append({"url": url, "status": r.status_code, "ms": int((time.monotonic() - t0) * 1000)})
         if r.status_code in (401, 403, 429):

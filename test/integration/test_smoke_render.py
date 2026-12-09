@@ -1,15 +1,4 @@
-"""The image's own smoke test has to render the model config the way the runner does.
-
-`deploy/guest/guest/armarium-agent-smoke.sh` is the one thing that answers "does this box run a chapter at
-all" without a database, an app or a novel — which is exactly why its rendering has to come from the same
-code as the real path. It used `sed` on two of `agent-config/models.json.in`'s four placeholders, so the
-file it handed `pi` still held `"contextWindow": @ARMARIUM_PI_CONTEXT@`: `pi` parsed no config, loaded no
-models, and said `Model "armarium/Qwen3.8-27B" not found`. That sentence names the model, so the reading
-everyone reaches for — wrong model name, wrong thinking level, a router that will not serve it — is wrong,
-and the script that exists to prove the box was the thing broken on it.
-
-Nothing here runs the guest: these are the two facts that could not both be true and be unnoticed.
-"""
+"""The image's own smoke test has to render the model config the way the runner does."""
 
 from __future__ import annotations
 
@@ -24,12 +13,7 @@ TEMPLATE = ROOT / "agent-config" / "models.json.in"
 
 
 def test_every_hole_in_the_template_is_one_the_runner_fills():
-    """Add a placeholder to the template without teaching `render_models` about it and this fails.
-
-    The runner fills four and the smoke test filled two; only a gate over the *template* can see that a
-    fifth would be silently unfilled, and a placeholder left in a JSON number field is not a cosmetic
-    problem — it is the file no longer being JSON.
-    """
+    """Add a placeholder to the template without teaching `render_models` about it and this fails."""
     holes = set(re.findall(r"@ARMARIUM_[A-Z0-9_]+@", TEMPLATE.read_text(encoding="utf-8")))
     assert holes == set(guest_agent.PLACEHOLDERS), (
         f"the template asks for {sorted(holes)} and the runner fills {sorted(guest_agent.PLACEHOLDERS)}"

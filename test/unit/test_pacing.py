@@ -1,6 +1,3 @@
-"""Politeness: the one pacing that is enforced, because the egress IP is the home
-server's residential IP shared with every other service here."""
-
 from __future__ import annotations
 
 import pytest
@@ -29,7 +26,7 @@ def pacer() -> Pacer:
 def test_safe_tier_waits_60_to_180_seconds_once_the_domain_is_known(pacer):
     st = pacer.domain("shape-a.example")
     pacer.record_request("shape-a.example")
-    st.requests = 25  # past the "first ~20 of a new domain" doubling
+    st.requests = 25
     st.next_allowed_at = 0
     assert 60 <= pacer.wait_seconds("shape-a.example") <= 180
 
@@ -104,14 +101,7 @@ def test_jitter_is_random_but_bounded(pacer):
 
 
 def test_a_named_tier_is_a_floor_and_never_a_speedup():
-    """A scrape job's tier may slow a host down; it must never make one go faster.
-
-    The pacer in the guest is a file in tmpfs and it outlives the database that asked for the scrape, so
-    a box used for a scratch run at `aggressive` can still be holding that schedule hours later when a
-    real novel configured `safe` arrives. Applying the named tier only to an unseen domain would let the
-    leftover win, and every screen would keep reporting the configured tier while the requests went out at
-    four-second intervals.
-    """
+    """A scrape job's tier may slow a host down; it must never make one go faster."""
     from app.scrape_contract import TIERS
 
     pace = Pacer(politeness=TIERS["aggressive"])
@@ -130,12 +120,7 @@ def test_a_named_tier_is_a_floor_and_never_a_speedup():
 
 
 def test_the_pace_report_names_the_host_that_was_asked():
-    """A visit that walked one site must not report another one's schedule.
-
-    The state dict is keyed by every domain this box has ever met, in insertion order, so "first entry"
-    is a report about an unrelated site. That is not cosmetic: a real scrape of one site reported a
-    leftover domain's tier and interval, with numbers plausible enough to believe.
-    """
+    """A visit that walked one site must not report another one's schedule."""
     from app.scrape_contract import TIERS, pacing_for
 
     pace = Pacer(politeness=TIERS["aggressive"])

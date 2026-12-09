@@ -1,10 +1,4 @@
-"""A second, dependency-light lint over the whole tree.
-
-`make lint` runs ruff *and* this. Two reasons: ruff can be missing on a box where someone
-just wants to check, and a few rules here are project-specific enough that a plugin is
-overkill — errors that must never be swallowed, no stray prints in request handlers, no
-TODO-shaped holes left in a file that ships.
-"""
+"""A second, dependency-light lint over the whole tree."""
 
 from __future__ import annotations
 
@@ -13,8 +7,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DIRS = ("app", "adapters", "test", "deploy")  # deploy/ ships the guest image: it is code
-NO_PRINT_IN = ("app/api", "app/pipeline", "app/text")  # request-path code logs via events
+DIRS = ("app", "adapters", "test", "deploy")
+NO_PRINT_IN = ("app/api", "app/pipeline", "app/text")
 
 
 def python_files() -> list[Path]:

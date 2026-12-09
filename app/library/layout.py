@@ -1,13 +1,4 @@
-"""Where a novel's library lives on disk, and what it is allowed to contain.
-
-The directory is named `<id>-<title-slug>` so someone browsing the disk recognises it, but the
-authoritative path is `novels.library_path` in the database: renaming a novel must not orphan a
-library, and the id prefix means two novels with the same title cannot collide into one directory.
-
-`resolve()` is the one function to trust for "may this path be written". The librarian runs as a
-tool-using agent whose prompt body is scraped text, so its proposed file changes are checked
-against a whitelist here — never inside the VM, which holds no writable copy of the library.
-"""
+"""Where a novel's library lives on disk, and what it is allowed to contain."""
 
 from __future__ import annotations
 
@@ -52,14 +43,10 @@ Things the system cannot decide and a human can. One item per line.
 
 
 class LibraryPath(Exception):
-    """A path the library refuses to be: outside the novel's directory, or not a file type the
-    agents are allowed to write."""
+    """A path the library refuses to be."""
 
 
 def root_beside(store_root: str | Path) -> Path:
-    """The one definition of where the library goes when nobody named a directory: beside the
-    object store. A library full of hand-edited entries belongs with the translations it explains
-    — same filesystem, same backup, same doctor check — and never on the scraper VM's tmpfs."""
     store = str(store_root or "").strip()
     if not store:
         raise ValueError("the library needs ARMARIUM_LIBRARY or ARMARIUM_STORE to say where")
@@ -107,8 +94,6 @@ class Library:
         return Path(path).resolve().relative_to(self.root.resolve()).as_posix()
 
     def ensure(self) -> Path:
-        """Create the layout. Seeds style.md and open-questions.md only when absent: a human who
-        edited them owns them from then on."""
         self.cast_dir.mkdir(parents=True, exist_ok=True)
         self.synopsis_dir.mkdir(parents=True, exist_ok=True)
         if not self.style_path.exists():
@@ -118,8 +103,6 @@ class Library:
         return self.root
 
     def read_all(self) -> tuple[list[tuple[Path, Entry, str]], list[str]]:
-        """Every readable entry, plus one line per file that could not be read. A corrupt entry
-        is reported, never silently dropped: an invisible name is how a novel loses consistency."""
         found: list[tuple[Path, Entry, str]] = []
         broken: list[str] = []
         if not self.cast_dir.exists():
@@ -144,14 +127,7 @@ class Library:
         return None
 
     def resolve(self, rel: str | Path, *, write: bool = False) -> Path:
-        """Turn a path an agent named into a real path, or refuse.
-
-        Whitelist: `cast/<slug>.md`, `synopsis/<digits>.md`, `style.md`, `open-questions.md`.
-        Absolute paths, traversal, anything resolving outside this novel's directory, and
-        symlinks pointing out of it are refused — a novel's text is untrusted input, and an agent
-        that decides to write `../../.ssh/authorized_keys` must be told no by code, not by a
-        prompt.
-        """
+        """Turn a path an agent named into a real path, or refuse."""
         raw = str(rel or "").strip()
         if not raw:
             raise LibraryPath("empty path")
@@ -164,7 +140,7 @@ class Library:
             raise LibraryPath(f"'{raw}': resolves outside {root}")
         try:
             relpath = target.relative_to(root).as_posix()
-        except ValueError as e:  # pragma: no cover - the check above already refused it
+        except ValueError as e:
             raise LibraryPath(f"'{raw}': outside the library") from e
         if relpath in (STYLE, QUESTIONS):
             return target
@@ -191,8 +167,6 @@ class Library:
 
 
 def at(root: str | Path, novel_id: int, *, title: str = "", recorded: str = "") -> Library:
-    """The library for a novel under a root: the path the database recorded if there is one, so a
-    rename never orphans a directory, or a fresh one named `<id>-<title-slug>`."""
     if recorded:
         return Library(int(novel_id), Path(recorded))
     return Library(int(novel_id), Path(root) / dir_name(novel_id, title))

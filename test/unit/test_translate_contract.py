@@ -1,10 +1,4 @@
-"""The translate contract: what a job directory contains, and what comes back.
-
-Offline. `assemble()` runs against a real database and a real library directory; `read_back()` is
-pure, so every refusal — a leaked marker, a paragraph that vanished, Chinese left in the English, a
-locked name spelled a second way, a file nobody asked for — is proven here rather than discovered
-on a live chapter at 3am by a model that charged for the privilege.
-"""
+"""The translate contract: what a job directory contains, and what comes back."""
 
 from __future__ import annotations
 
@@ -107,10 +101,8 @@ def test_a_job_is_the_files_the_agent_is_told_it_has(tmp_path):
     }
     assert job.files["chapter.md"] == SOURCE
     assert "Qingyun Sect" in job.files["index.md"]
-    # The index names the file the agent must open, and the job ships it at exactly that place.
     assert "read cast/青云宗.md" in job.files["index.md"]
     assert job.file_digests["library/cast/青云宗.md"]
-    # A person gets a pronoun and a sect does not; that distinction is the whole reason `kind` exists.
     assert "· he ·" in job.files["index.md"]
     assert "gender unconfirmed" not in job.files["index.md"]
     assert "organisation" in job.files["index.md"]
@@ -133,8 +125,6 @@ def test_the_task_card_is_facts_and_the_role_brief_is_the_instructions(tmp_path)
         provider={"model": "some-model", "thinking": "auto"},
     )
     brief = job.files["brief.md"]
-    # The role's rules are pi's system prompt; a task card that repeats them is a second source of
-    # truth for the same instructions, and one of the two will drift.
     assert "Write: draft.md" in brief
     assert "translator task: chapter 7" in brief
     assert "honorifics" not in brief.lower()
@@ -144,7 +134,6 @@ def test_the_task_card_is_facts_and_the_role_brief_is_the_instructions(tmp_path)
 def test_the_library_that_travels_is_the_chapter_s_not_the_whole_cast(tmp_path):
     db = _db(tmp_path)
     novel_id, lib = _novel(db, tmp_path)
-    # A third entry exists and is fine, but this chapter never names it.
     other = from_text("---\nterm: 天材阁\nkind: org\ntarget: Tiancai Pavilion\n---\n\n## who\nA shop.\n")
     lib.write_text(
         f"cast/{other.slug}.md",
@@ -239,9 +228,6 @@ def test_a_paragraph_that_vanished_is_refused(tmp_path):
 
 
 def test_a_leaked_fence_is_stripped_and_a_stray_marker_is_refused(tmp_path):
-    """The fence the chat pipeline puts around a segment must never reach a reader, and a half a
-    marker (an unpaired one) is a different failure from a whole fenced block: it means the model
-    echoed the instruction, and there is no block to remove."""
     fenced = _draft().replace("clouds.", "clouds. <<<TRANSLATE-BEGIN>>>") + " <<<TRANSLATE-END>>> more"
     result = read_back(_job(tmp_path), {"draft.md": fenced}, source=SOURCE)
     assert "marker" not in [p["kind"] for p in result.problems], result.problems
@@ -254,14 +240,7 @@ def test_a_leaked_fence_is_stripped_and_a_stray_marker_is_refused(tmp_path):
 
 
 def test_a_case_only_difference_is_not_a_second_spelling(tmp_path):
-    """What the spelling check is for is a *different name*, not a different capital.
-
-    A real chapter was refused over 金元宝: the translator had proposed "Gold Ingot" in an earlier chapter,
-    the ledger filed it as a decided spelling, and the next chapter wrote "gold ingot" — because that is
-    what a common noun does mid-sentence. Refusing 26 000 tokens of correct translation to teach the model
-    a capital letter is not enforcement, it is an outage, and the checker's own purpose ("Qingyun Sect" vs
-    "Blue Cloud Sect") is untouched by comparing casefolded.
-    """
+    """What the spelling check is for is a *different name*, not a different capital."""
     result = read_back(
         _job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "qingyun sect"})}, source=SOURCE
     )
@@ -320,8 +299,6 @@ def test_findings_are_lines_and_not_a_json_document():
     assert [f["severity"] for f in findings] == ["blocking", "cosmetic", "blocking"]
     assert findings[0]["paragraph"] == 3 and findings[0]["kind"] == "wrong_gender"
     assert findings[1]["kind"] == "register"
-    # An unknown kind is kept, flagged, and filed under a real one: a finding is not thrown away
-    # because a model invented a category, and it is not allowed to invent a database value either.
     assert findings[2]["unknown_kind"] == "made_up_kind" and findings[2]["kind"] == "addition"
 
 
@@ -333,14 +310,7 @@ def test_compare_is_generous_about_length_and_honest_about_a_stub():
 
 
 def test_a_draft_with_the_names_right_and_the_chapter_missing_is_still_refused(tmp_path):
-    """The length check has to survive its own most convincing failure.
-
-    A stub that copies the decided names out of the index gets the spelling checks for free — the names
-    are in it, the paragraph count is right, there is no Chinese in it — and would be accepted as a
-    translation of a chapter it answered with four words. On a 27-character fixture source the names
-    alone are 40% of the weight and the two checks cannot both be reached, which is why this is a unit
-    test with a chapter of realistic size rather than a line in the integration table.
-    """
+    """The length check has to survive its own most convincing failure."""
     source = "青云宗的山门在云上，风很大。明野站了很久，还是没有上去。\n\n" * 60
     stub = "Chapter One\n\nQingyun Sect\n\nMing Ye"
     job = Job(
@@ -390,10 +360,6 @@ def test_a_reviewer_job_sees_the_draft_and_a_fixer_sees_the_findings(tmp_path):
 
 
 def test_the_role_briefs_and_the_contract_agree_about_the_directories():
-    """`agent-config/roles/*.md` is what pi is *told* the job directory looks like, and
-    `roles.json` is what the runner passes as `--tools`. Both are prose to a model and dead text to
-    a test — until a job ships `library/<term>.md` while the brief says `library/cast/`, and the
-    agent's only choice is to disobey its instructions or fail its task."""
     import json
     import re
 
@@ -408,7 +374,6 @@ def test_the_role_briefs_and_the_contract_agree_about_the_directories():
             assert out in text, f"{name}'s brief never mentions {out}, which is all it may write"
         for tool in role["tools"]:
             assert tool in PI_TOOLS, f"{name} is granted {tool}, which pi 1.8.0 does not declare"
-    # The translator's brief documents the layout the job actually produces.
     translator = (config / "roles" / "translator.md").read_text()
     for named in re.findall(r"^\s{4,}(\S+\.md)", translator, re.M):
         if named.endswith(".md") and "*" not in named:
@@ -421,16 +386,10 @@ def test_the_role_briefs_and_the_contract_agree_about_the_directories():
                 "draft.md",
                 "brief.md",
             }, f"the translator's brief documents a file no job contains: {named}"
-    # `library/` alone would pass this and ship a directory the index never names.
     assert CAST_DIR.rstrip("/") in translator, "the brief must name the directory the job ships"
 
 
 # --- what a run cost ---------------------------------------------------------
-#
-# Shaped from pi's own docs/json.md and docs/message-types.md, because the first live agent chapter
-# reported `0 in / 0 out` for 165 seconds of a thinking model. The runner had been reading
-# `messageUsage` off `turn_end`: pi has never emitted that key, and the offline mock had invented
-# it, so 533 tests watched the arithmetic come out zero and called that green.
 
 
 def _assistant(text: str, use: dict, *, stop: str = "stop") -> list[dict]:
@@ -441,7 +400,6 @@ def _assistant(text: str, use: dict, *, stop: str = "stop") -> list[dict]:
         "usage": use,
         "timestamp": 1_700_000_000_000,
     }
-    # `turn_end` carries the same message: counting it as well would bill every turn twice.
     return [
         {"type": "turn_start"},
         {"type": "message_start", "message": {**message, "content": [], "stopReason": "pending"}},
@@ -464,12 +422,7 @@ def _use(inp: int, out: int, *, reason: int = 0, cache: int = 0) -> dict:
 
 
 def test_model_error_reads_the_sentence_a_refused_call_leaves_behind():
-    """pi exits 0 on a 400 from the router, so the stream is the only place the reason exists.
-
-    The shape is transcribed from a live run (image 0.2.9, 2026-12-09): the refusal rides on the assistant
-    message as `errorMessage`, next to the `model` and `thinkingLevel` that explain it, and nothing above
-    it fails. A reader that only looked at `stopReason` would report "the model wrote nothing".
-    """
+    """pi exits 0 on a 400 from the router, so the stream is the only place the reason exists."""
     refusal = {
         "role": "assistant",
         "content": [],
@@ -505,8 +458,6 @@ def test_usage_adds_every_call_in_the_run_not_just_the_last_one():
         + [{"type": "agent_end", "messages": [], "willRetry": False}, {"type": "agent_settled"}]
     )
     out = usage(stream)
-    # A tool-using run is several model calls and each re-sends the context: the last message's usage
-    # is the last call's cost, and a run counted that way reports a tenth of what the chapter cost.
     assert out["tokens_in"] == 40_000 + 1_024 + 41_000 + 1_024, out
     assert out["tokens_out"] == 4_300, out
     assert out["reasoning_tokens"] == 1_020, out
@@ -538,11 +489,6 @@ def test_a_stream_cut_mid_call_reports_the_usage_it_got_to():
 
 
 def test_no_invented_key_is_read():
-    """The exact bytes of the old bug read as zero, so the shape cannot come back through a mock.
-
-    `turn_end.messageUsage` is what `test/mocks/pi.py` used to emit and what the runner used to
-    read. If anyone reintroduces it, this fails and the mock has to be made honest as well.
-    """
     assert usage([{"type": "turn_end", "messageUsage": {"input": 90_210, "output": 1_234}}]) == {
         "tokens_in": 0,
         "tokens_out": 0,
@@ -554,12 +500,7 @@ def test_no_invented_key_is_read():
 
 
 def test_a_title_line_keeps_its_place_and_loses_its_markup(tmp_path):
-    """The pilot site's extracted text starts with its own title, so the draft's title is a paragraph.
-
-    A `#` in front of it is the model writing markdown into what the reader gets as plain text, so
-    the markup comes off and the line stays — the count is 1:1 with a source that has a title line,
-    and the log says the model needed this at all.
-    """
+    """The pilot site's extracted text starts with its own title, so the draft's title is a paragraph."""
     titled = _draft().replace("Chapter One", "# Chapter One", 1)
     result = read_back(_job(tmp_path), {"draft.md": titled}, source=SOURCE)
     assert result.ok, result.problems
@@ -569,13 +510,7 @@ def test_a_title_line_keeps_its_place_and_loses_its_markup(tmp_path):
 
 
 def test_a_title_written_over_a_source_that_has_none_is_removed(tmp_path):
-    """A heading over prose with no title paragraph is not a paragraph; refusing it is not a fix.
-
-    This is what the first real chapter did — correct translation, `# Chapter 1` on top, refused for
-    "source has 2 paragraphs, the draft has 3". The heading is the one difference with an
-    unambiguous repair, so it is taken off and said out loud; a paragraph that is genuinely missing
-    still refuses, one paragraph below.
-    """
+    """A heading over prose with no title paragraph is not a paragraph; refusing it is not a fix."""
     source = (
         "青云宗的山门在云上，风很大。\n\n"
         "明野站了很久，还是没有上去。他袖中那枚青玉佩忽然发烫起来，烫得他几乎要叫出声来。"
@@ -590,9 +525,6 @@ def test_a_title_written_over_a_source_that_has_none_is_removed(tmp_path):
     assert result.ok, result.problems
     assert not result.files["draft.md"].lstrip().startswith("#"), result.files["draft.md"]
     assert any("removed a title" in n for n in result.notes), result.notes
-    # Settling a heading does not weaken the count. A draft that is a heading and nothing else is not
-    # a translation with a title on it, and it is refused for the paragraph count rather than being
-    # rescued into "Chapter One".
     heading_only = read_back(_job(tmp_path), {"draft.md": "# Chapter One"}, source=source)
     assert not heading_only.ok and any(p["kind"] == "paragraphs" for p in heading_only.problems), (
         heading_only.problems

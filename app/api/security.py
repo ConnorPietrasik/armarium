@@ -1,15 +1,4 @@
-"""Request gates.
-
-No authentication (Authelia does that) is not the same as no credentials: any container
-on the edge segment can address this port, so every request must carry the edge
-credential Traefik injects (clients cannot spoof it — Traefik overwrites the header) and
-the admins group header Authelia sets. Both are re-verified in the app, on every route,
-including SSE streams.
-
-With no edge key configured the app is in dev mode and refuses to bind anything but
-loopback — the same convention Servitor and panel-api use, so "it worked in dev" never
-means "it worked unkeyed".
-"""
+"""Request gates."""
 
 from __future__ import annotations
 
@@ -68,7 +57,7 @@ class EdgeGuard:
     def check(self, headers: Mapping[str, str], client: str | None = None) -> None:
         """Headers must be a case-insensitive mapping (fastapi's Headers works)."""
         if not self.enabled:
-            return  # dev mode: startup already refused a non-loopback bind
+            return
         got = headers.get(EDGE_HEADER, "")
         if not got or not hmac.compare_digest(str(got), self.edge_key):
             raise GuardError(403, "missing or wrong edge key")
@@ -80,8 +69,6 @@ class EdgeGuard:
 
 
 def token_ok(presented: str | None, expected: str | None) -> bool:
-    """Machine token check (both directions use it). Constant time, no bearer prefix games:
-    callers pass the bare token they extracted."""
     if not expected:
         return False
     return bool(presented) and hmac.compare_digest(str(presented), expected)

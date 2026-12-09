@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
-# Close the loop locally: app -> real scraper VM -> its proxy -> the mock site -> back
-# into the app's database. No novel site is contacted, no model is called.
-#
-# This is the row in deploy/guest/README.md that used to say "not yet". It is deliberately
-# a script and not a pytest: it needs the VM to exist, root for nothing, and a network the
-# VM can reach, and a test that silently skips when the VM is off is a test that says
-# nothing. Run it by hand, read the output:
-#
-#   virsh start armarium-guest && ./deploy/guest/local-loop.sh
-#
-# Everything here runs against a throwaway database under var/, not the real one.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,9 +9,6 @@ PY="${ARMARIUM_PY:-$REPO/.venv/bin/python}"
 ENV_FILE="${ARMARIUM_ENV_FILE:-$REPO/.env}"
 [[ -r $ENV_FILE ]] || { echo "no $ENV_FILE (copy .env.example)" >&2; exit 1; }
 eval "$("$PY" "$HERE/parse_env.py" "$ENV_FILE")"
-# Remembered before the throwaway database below replaces it: step 8 asks this file which router and
-# which model the app will really use, so the agent run proves the endpoint this box is configured for
-# instead of one the operator has to retype correctly on a command line.
 REAL_DB="${ARMARIUM_DB:-}"
 
 VM_IP="${ARMARIUM_VM_IP:?ARMARIUM_VM_IP}"
@@ -32,26 +18,15 @@ UI_PORT="${ARMARIUM_PORT:?ARMARIUM_PORT}"
 GUEST_PORT="${ARMARIUM_GUEST_PORT:?ARMARIUM_GUEST_PORT}"
 GUEST_PROXY_PORT="${ARMARIUM_GUEST_PROXY##*:}"
 SITE_PORT="${ARMARIUM_SITE_PORT:-8931}"
-# A fresh directory per run, not a fixed one. A previous run that was killed — mine were, by
-# `timeout`, twice — leaves a `-wal` and a `-shm` behind, and a fresh database beside a stranger's
-# WAL does not fail cleanly: the app died with `sqlite3.OperationalError: disk I/O error` and the
-# loop reported that as "the submit listener never answered", which is a long way from the cause.
 RUN="$(mktemp -d "$REPO/var/loop-test.XXXXXX")"
 BOOK_PATH="/read/27965/"
 NOVEL_URL="http://$HOST_ADDR:$SITE_PORT$BOOK_PATH"
 SITE_HOST="$HOST_ADDR"
 mkdir -p "$RUN"
-# Not inside $RUN: that directory is deleted on exit, and the run prints this path as the place to
-# look when something failed.
 LOG="$REPO/var/loop-test.log"
 : >"$LOG"
 pids=()
 cleanup() {
-  # Bounded, and it says which child would not die. A bare `wait` here hung a finished run for
-  # eleven minutes — every step had printed, including the verdict, and `timeout` was the only
-  # thing that ended it. A proof script that cannot be exited is not a proof script: whoever ran
-  # it saw the last line and had no idea the run was over or that the exit code they eventually
-  # got meant "killed", not "passed".
   for p in "${pids[@]:-}"; do
     [[ -n $p ]] || continue
     kill "$p" 2>/dev/null || continue
@@ -63,14 +38,9 @@ cleanup() {
   done
   wait 2>/dev/null
   rm -rf "$RUN"
-  # The temp directory is gone by now, so the log lives outside it: the run's last line tells the
-  # operator where to look, and a path to a deleted file is not an answer.
   echo "    logs: $LOG"
 }
 trap cleanup EXIT
-# `timeout` and Ctrl-C send a signal, and an EXIT trap does not run for a signal that has no
-# handler: without these two lines a killed loop leaves two uvicorn processes holding 8790/8931 and
-# the next run's app cannot bind.
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
@@ -88,10 +58,6 @@ print(f"    agent {h['agent_version']}, adapters {list(h['adapters'])}, "
       f"{h['domains']} domain(s) allowed, uptime {h['uptime_s']}s")
 PY
 
-# "Is the VM running the code I just changed?" must have an answer that is not 'probably'.
-# The manifest records the digest of every file copied into the image, so the checkout can
-# be compared against it in a second. A warning, not a failure: sometimes the point of the
-# run is the old image.
 if [[ -r $HERE/images/manifest.json ]]; then
   "$PY" - "$HERE/images/manifest.json" "$REPO" <<'PY' || fail "the checkout does not match what the image ships"
 import hashlib, json, pathlib, sys
@@ -131,9 +97,6 @@ curl -fsS -m 3 "http://$HOST_ADDR:$SITE_PORT$BOOK_PATH" >/dev/null 2>&1 \
 echo "    $NOVEL_URL (the generated shape-A site: 62 entries, whole-novel download offered)"
 
 note "1b. the guest's egress ports must include the mock site's port"
-# Production leaves this at 80 443 (deploy/guest/guest/armarium-nftables.sh). A lab test that
-# serves the mock site on an unprivileged port has to say so to the firewall, or every
-# fetch through the proxy dies of a silent timeout and the symptom points at nothing.
 if [[ -f $HERE/guest_key ]] && ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
      -o LogLevel=ERROR -o ConnectTimeout=6 -i "$HERE/guest_key" "root@$VM_IP" true 2>/dev/null; then
   ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
@@ -190,8 +153,6 @@ for _ in $(seq 1 40); do
   grep -q "pushed 1 domain" "$LOG" 2>/dev/null && break
   sleep 0.5
 done
-# wait on the guest's own answer, not on a log line: the worker records events in the
-# database, not on stdout, and "the proxy will take this host" is the only fact that matters
 for _ in $(seq 1 40); do
   guest_domains=$(curl -fsS -m 5 -H "Authorization: Bearer $ARMARIUM_SUBMIT_TOKEN" \
     "http://$VM_IP:$GUEST_PORT/guest/healthz" | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["domains"])' 2>/dev/null || echo 0)
@@ -203,15 +164,11 @@ done
   || fail "the guest still has no allowlist after 20s: the worker's sync did not land"
 
 note "3b. the operator installs an adapter, and the worker carries it to the guest"
-# No site adapter ships in the image and none is in git, so the loop has to install one the way an
-# operator would: through the same door the agent pipeline will use, checked before it is stored. The
-# guest gets it from the worker on its next pass, into tmpfs, and reports the digest it loaded.
 INSTALL_LOG="$RUN/adapter-install.json"
 "$PY" -m app.adapters_runtime install --site shape_a --source adapters/examples/shape_a.py \
   >"$INSTALL_LOG" 2>&1 \
   || fail "the adapter registry refused adapters/examples/shape_a.py: $(tr '\n' ' ' <"$INSTALL_LOG")"
 ADAPTER_DIGEST=$("$PY" -c 'import json;print(json.load(open("'"$INSTALL_LOG"'"))["digest"])' 2>/dev/null || echo "")
-# the probe on /api/novels runs inside the guest, so the guest must hold the adapter before step 4
 for _ in $(seq 1 60); do
   guest_adapters=$(curl -fsS -m 5 -H "Authorization: Bearer $ARMARIUM_SUBMIT_TOKEN" \
     "http://$VM_IP:$GUEST_PORT/guest/healthz" \
@@ -228,7 +185,6 @@ add_body=$(curl -sS --verbose -m 60 -X POST "http://$HOST_ADDR:$UI_PORT/api/nove
   -H "content-type: application/json" -H "x-armarium-edge-key: $ARMARIUM_EDGE_KEY" \
   -H "remote-groups: admins" -d "{\"url\": \"$NOVEL_URL\", \"adapter_id\": \"shape_a\"}")
 printf '%s' "$add_body" >"$RUN/novel.json"
-# a heredoc would steal stdin from the script it is feeding, so the body travels by path
 "$PY" - "$RUN/novel.json" <<'PY' || fail "the guest refused the probe for this novel"
 import json, sys
 
@@ -241,10 +197,6 @@ print(f"    novel {d.get('novel_id')} probed by the guest: {p.get('title')!r}, "
 PY
 
 note "5. waiting for the bulk scrape to come back as text"
-# Politeness is real here: the guest already spoke to this host during the probe, so it
-# waits the tier's interval before the download. That wait is the feature — the whole point
-# of the tier is that a home server IP does not hammer a novel site — so the wait budget is
-# minutes, and progress is printed while it goes by instead of a silent block.
 for i in $(seq 1 96); do
   counts=$("$PY" - <<'PY'
 import os
@@ -346,23 +298,10 @@ else
 fi
 
 note "8. the agent runtime, in the guest (the box the translation agents run in)"
-# The cheap half is `pi --version`. The half worth proving is an agent run: as the unprivileged
-# agent user, reading a chapter with its tools, reaching the router through a firewall whose
-# only internet path is the proxy plus the one exception pushed here.
-#
-# It is still opt-in, because it spends a model call. What is NOT allowed any more is for the run to
-# skip this and then print the same verdict as a run that proved it: AGENTS' Deployment section tells the
-# operator to prove a rebuild with `ARMARIUM_PI_MODEL=<model> deploy/guest/local-loop.sh`, and with only
-# that variable set the old guard skipped on `ARMARIUM_ROUTER_BASE_URL` being empty — so the invocation
-# the deployment notes document did not run the thing the deployment notes say it runs, and the last line
-# of the output still read like a pass. Rules 56 and 57 are this repo's two previous encounters with a
-# proof that skipped and looked fine.
 ROUTER_BASE="${ARMARIUM_ROUTER_BASE_URL:-}"
 ROUTER_MODEL="${ARMARIUM_PI_MODEL:-}"
 PI_PROVED=0
 if [[ -n $ROUTER_MODEL || ${ARMARIUM_PI_RUN:-0} == 1 ]]; then
-  # Fill whatever the operator did not name from the provider row of their own database — the same row
-  # `app.llm.Provider` reads, and the translator role's model, since that is the role a chapter runs as.
   if [[ -z $ROUTER_BASE || -z $ROUTER_MODEL ]]; then
     cfg="$("$PY" - "$REAL_DB" <<'PYCFG'
 import json
@@ -403,8 +342,6 @@ else
   ROUTER_PORT="$("$PY" -c "from urllib.parse import urlsplit as u; p=u('$ROUTER_BASE').port; print(p or (443 if u('$ROUTER_BASE').scheme=='https' else 80))")"
   ROUTER_IPS="$("$PY" -c "import socket; print(','.join(sorted({i[4][0] for i in socket.getaddrinfo('$ROUTER_HOST', None, socket.AF_INET)})))")"
   echo "    pushing what this host resolves $ROUTER_HOST to: $ROUTER_IPS on $ROUTER_PORT"
-  # The guest cannot resolve its way to permission: the app side resolves and pushes numbers, so
-  # a resolver can never decide what this box is allowed to contact.
   "$PY" - "$VM_IP" "$GUEST_PORT" "$ARMARIUM_SUBMIT_TOKEN" "$ROUTER_HOST" "$ROUTER_IPS" "$ROUTER_PORT" <<'PY' || fail "the router push failed"
 import json, sys, time, urllib.request
 ip, port, token, host, addrs, tport = sys.argv[1:7]
@@ -416,15 +353,6 @@ req = urllib.request.Request(
 with urllib.request.urlopen(req, timeout=20) as r:
     out = json.load(r)
 print(f"    guest wrote {out['applied']}")
-# The answer to "is it in effect" is not in this response. `in_effect` is read from the state file
-# the root-run unit writes, and the reload unit runs *after* the agent returns — so this always
-# says "none" on a fresh boot, which is the most misleading thing a check can do: be true and mean
-# the opposite. Ask the agent again after the reload had time to run, and refuse to move on until
-# the answer names the address.
-# The push response reports the state file as it was *before* this push: the reload unit runs after
-# the agent returns. Saying so here, and then asking again, beats printing "none" as if it were a
-# verdict — but the retry loop is bounded, because a reload that never lands is a failure to report
-# and not a reason to sit here.
 for attempt in range(20):
     time.sleep(2)
     with urllib.request.urlopen(
@@ -449,9 +377,6 @@ PY
       -o ConnectTimeout=8 -i "$HERE/guest_key" "root@$VM_IP" \
       "ARMARIUM_ROUTER_BASE_URL='$ROUTER_BASE' ARMARIUM_PI_MODEL='$ROUTER_MODEL' /usr/local/bin/armarium-agent-smoke.sh" \
       2>&1 | sed 's/^/  /' | tee "$RUN/smoke.txt"
-    # Its verdict, not the fact that we ran it. It fails when the agent used none of its tools or
-    # wrote no draft, and a loop that printed those words and then announced its own verdict would
-    # be the same silent green this script exists to avoid.
     grep -q "^  smoke: ok" "$RUN/smoke.txt" || fail "the agent smoke test did not report ok (see above)"
   else
     echo "    no ssh on this host: run the smoke test inside the guest by hand"

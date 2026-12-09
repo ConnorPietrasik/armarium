@@ -1,6 +1,3 @@
-"""The gates: edge key + admins group on every route, machine token both directions,
-and the rule that an unkeyed app may never listen on a network address."""
-
 from __future__ import annotations
 
 import pytest

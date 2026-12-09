@@ -1,9 +1,4 @@
-"""Row helpers. Deliberately thin: SQL you can read, no ORM, no magic.
-
-Revisions and translations are immutable; "current" is a pointer column on the chapter.
-That is what makes "rename this name everywhere later" cheap and a bad translation
-recoverable.
-"""
+"""Row helpers. Deliberately thin: SQL you can read, no ORM, no magic."""
 
 from __future__ import annotations
 
@@ -47,15 +42,7 @@ SITE_PACE_JITTER = 0.25
 
 
 def _next_allowed(at: float, gap_s: int) -> float:
-    """When the next ask is allowed: the bound, plus noise, decided once and stored.
-
-    Two reasons this is computed at the moment of the contact instead of every time somebody asks how
-    long is left. A wait that is re-drawn on every read is a moving goalpost - the operations table
-    would change under the operator's eyes, and a job whose `not_before` had passed could be pushed back
-    to waiting by a fresh draw, which is a queue that never drains while reporting that it is paced. And
-    a request every 240 seconds exactly is the signature a site looks for; noise costs nothing and makes
-    the crawl look like a reader.
-    """
+    """When the next ask is allowed: the bound, plus noise, decided once and stored."""
     if gap_s <= 0:
         return at
     return at + gap_s * (1.0 + random.uniform(-SITE_PACE_JITTER, SITE_PACE_JITTER))
@@ -71,15 +58,7 @@ def site_last_contact(db: DB, host: str) -> float | None:
 
 
 def release_site_wait(db: DB, url_or_host: str) -> bool:
-    """Give a host back the bound it never spent.
-
-    The ledger is written *before* the dispatch, deliberately: a scrape that dies halfway still woke the
-    site, and a ledger that counts only successes lets a broken integration retry a site at the rate of its
-    failures. But a refusal from the scraper box (400/401/422) is a different fact — no request ever left
-    it, because the adapter was not loaded or the payload was wrong. Making the operator wait out a bug on
-    our own machine teaches them the pace table is decorative, so the wait is given back. The fetch count
-    stays: the app did decide to ask, and the history of that decision is what the operations view shows.
-    """
+    """Give a host back the bound it never spent."""
     host = site_host(url_or_host)
     if not host:
         return False
@@ -91,12 +70,7 @@ def release_site_wait(db: DB, url_or_host: str) -> bool:
 def note_site_contact(
     db: DB, host: str, *, job_id: int | None = None, gap_s: int = 0, ts: float | None = None
 ) -> None:
-    """Record that we are about to ask this site for something.
-
-    Called *before* the request, not after it: a scrape that dies halfway still woke the site, and a
-    ledger that only counts successes is a ledger that lets a failing integration retry forever at the
-    rate of its failures, which is the exact opposite of what a pace bound is for.
-    """
+    """Record that we are about to ask this site for something."""
     host = site_host(host)
     if not host:
         return
@@ -123,18 +97,12 @@ def site_wait_s(db: DB, host: str, gap_s: int, *, ts: float | None = None) -> fl
     at = float(ts if ts is not None else now())
     nxt = row["next_at"]
     if nxt is None:
-        # A row written before `next_at` existed (a dev database that has not been migrated yet): the
-        # unbounced bound is still a bound, so fall back to it rather than letting old rows be due now.
         return max(0.0, float(row["last_at"]) + gap_s - at)
     return max(0.0, float(nxt) - at)
 
 
 def site_pace_report(db: DB, *, gap_s: int = 0) -> list[dict]:
-    """What the app last asked of each site, newest first - the ledger, for the operator.
-
-    `gap_s` comes from the caller (the setting) rather than being read here, so the report and the
-    gate that decide the same job cannot disagree about what "due" means.
-    """
+    """What the app last asked of each site, newest first - the ledger, for the operator."""
     rows = db.conn.execute("select * from site_contacts order by last_at desc limit 50").fetchall()
     out = []
     for r in rows:
@@ -153,11 +121,7 @@ def site_pace_report(db: DB, *, gap_s: int = 0) -> list[dict]:
 
 
 def site_host(value: str) -> str:
-    """The netloc a URL asks for, lower case, and nothing else.
-
-    The *site* is what the bound is about, and a site is a host: two URLs on one host are one site
-    being asked twice. Credentials and ports are dropped because neither changes whose server answers.
-    """
+    """The netloc a URL asks for, lower case, and nothing else."""
     text = str(value or "").strip()
     if not text:
         return ""
@@ -184,15 +148,7 @@ def set_novel_state(
     progress: str | None = None,
     clear_error: bool = False,
 ) -> None:
-    """Move the novel's row to `state`, optionally stamping a reason and a progress line.
-
-    `error=None` means "say nothing about the reason", which under `coalesce` *keeps* whatever is
-    already there - the thing a caller on a success path most often does not mean. Passing
-    `clear_error=True` is how a caller says "this novel is no longer in a bad way, forget the reason".
-    It is a separate flag rather than the meaning of `None` because a caller that has just computed
-    `error=reason or None` must keep meaning "leave it alone", and because the anomaly module owns its
-    own notes (`anomaly.clear`) and nothing here should be able to reach past that.
-    """
+    """Move the novel's row to `state`, optionally stamping a reason and a progress line."""
     db.write(
         "update novels set state = ?, error = case when ? then null else coalesce(?, error) end, "
         "progress = coalesce(?, progress) where id = ?",
@@ -201,22 +157,13 @@ def set_novel_state(
 
 
 def set_novel_archived(db: DB, novel_id: int, archived: bool) -> bool:
-    """Take a novel off the shelf, or put it back. Returns False when there is no such novel.
-
-    A flag on the row and nothing else. Nothing is deleted: the object store stays immutable (rule 4),
-    the library files stay where they are, and the chapters stay readable — an archived novel is hidden
-    from the default list and has no work run for it, which is the whole of what the operator asked for
-    when they said "take this one off the list". Un-archiving is the exact inverse, so the act is safe
-    to try.
-    """
+    """Take a novel off the shelf, or put it back. Returns False when there is no such novel."""
     if db.conn.execute("select 1 from novels where id = ?", (novel_id,)).fetchone() is None:
         return False
     db.write("update novels set archived = ? where id = ?", (1 if archived else 0, novel_id))
     return True
 
 
-# The site's own vocabulary for "this is finished". A completed novel is scraped once and
-# never re-polled: there is nothing new to fetch, and re-fetching is how you get blocked.
 COMPLETED_STATUSES = ("已完结", "完结", "完本", "已完成", "completed", "finished")
 
 
@@ -284,16 +231,13 @@ def upsert_chapter(
     kind: str = "chapter",
     adapter_id: str | None = None,
 ) -> tuple[int, bool]:
-    """Idempotent on (novel_id, number, kind): re-probing a novel never duplicates or
-    re-opens a finished chapter."""
+    """Idempotent on (novel_id, number, kind): re-probing a novel never duplicates or re-opens a finished chapter."""
     row = db.conn.execute(
         "select * from chapters where novel_id = ? and number is ? and kind = ?", (novel_id, number, kind)
     ).fetchone()
     if row:
         db.write("update chapters set title = ?, url = ? where id = ?", (title, url, row["id"]))
         return int(row["id"]), False
-    # `db.insert` commits here: a chapter discovered by the worker must be visible to the API's
-    # thread the moment this returns, and the tuple is the answer to "did this probe open anything?"
     return db.insert(
         "insert into chapters(novel_id, number, kind, title, url, state, adapter_id) "
         "values(?,?,?,?,?,'discovered',?)",
@@ -351,7 +295,6 @@ def add_revision(
     ).fetchone()
     if row:
         return int(row["id"])
-    # Same content scraped twice is the same revision, and a new one commits on its own.
     return db.insert(
         "insert into chapter_revisions(chapter_id, created_at, raw_html_path, extracted_text_path, "
         "content_hash, fetch_metadata_json, adapter_version) values(?,?,?,?,?,?,?)",
@@ -423,12 +366,7 @@ def add_translation(
 
 
 def copy_tokens(db: DB, from_translation_id: int, to_translation_id: int) -> None:
-    """Carry a candidate's token counts onto the object it is re-rendered from.
-
-    The counters are informational (rule: nothing throttles on them), but a re-render that reported
-    0/0 would make a renamed chapter look like it had never been translated at all. The work was
-    done once, by the model; the copy is bookkeeping about that same work, not a new cost.
-    """
+    """Carry a candidate's token counts onto the object it is re-rendered from."""
     db.write(
         "update translations set tokens_in = (select tokens_in from translations where id = ?), "
         "tokens_out = (select tokens_out from translations where id = ?) where id = ?",
@@ -486,10 +424,6 @@ def annotations_for(db: DB, translation_id: int) -> list[sqlite3.Row]:
 
 
 # --- agent runs ------------------------------------------------------------------------
-# An agent run is the only kind of work in this system whose input is not reproducible from the
-# database: a `pi` run reads whichever library files exist at that moment, and then the library
-# moves on. So the run keeps its own row — what was dispatched, what came back, what the contract
-# refused and why — beside the pointers it moved.
 
 
 def record_agent_dispatch(
@@ -504,13 +438,6 @@ def record_agent_dispatch(
     job_path: str,
     queue_job_id: int | None = None,
 ) -> None:
-    """Record the dispatch. `insert or replace` because the same chapter dispatched twice is the same
-    job: the id is a hash of the files, and a second run is a retry of the first, not a new job.
-
-    `queue_job_id` is what lets the *answer* close the queue row. A dispatch is not a finished job —
-    the worker is free the moment the guest accepts it — so without this pointer the row would go back
-    to `ready` and the translator would run again, and again, until something failed the contract.
-    """
     db.write(
         "insert or replace into agent_runs(job_id, role, novel_id, chapter_id, revision_id, "
         "library_digest, job_path, queue_job_id, state, dispatched_at) values(?,?,?,?,?,?,?,?,'dispatched',?)",
@@ -519,12 +446,7 @@ def record_agent_dispatch(
 
 
 def get_agent_run(db: DB, job_id: str) -> dict | None:
-    """One run, decoded, as a dict.
-
-    A dict and not a `sqlite3.Row` because the callers are the submit listener and the operations
-    view, both of which read *optional* columns: a guest may answer a run whose novel is not recorded,
-    and `row.get("novel_id")` on a Row raises `AttributeError` — a `None` that arrives as a 500.
-    """
+    """One run, decoded, as a dict."""
     row = db.conn.execute("select * from agent_runs where job_id = ?", (job_id,)).fetchone()
     if row is None:
         return None
@@ -588,14 +510,7 @@ def agent_runs(db: DB, novel_id: int | None = None, *, limit: int = 50) -> list[
 
 
 def chapter_agent_runs(db: DB, chapter_id: int, *, limit: int = 40) -> list[dict]:
-    """Every run this chapter has had, newest first, JSON columns parsed — the rows themselves.
-
-    The chapter page has always shown what a chapter *ended up as* (its candidates) and never the runs
-    that produced it, which is the half `specs.md` asks to be able to see — what the agent was given,
-    what it answered, what the database ended up holding — and the half every promise in this repo
-    rests on: "the refusal is named in `problems_json`" is not a promise while nothing can display
-    `problems_json`. `agent_runs` had no reader at all before this one.
-    """
+    """Every run this chapter has had, newest first, JSON columns parsed — the rows themselves."""
     rows = db.conn.execute(
         "select * from agent_runs where chapter_id = ? order by dispatched_at desc limit ?",
         (chapter_id, limit),
@@ -610,11 +525,7 @@ def chapter_agent_runs(db: DB, chapter_id: int, *, limit: int = 40) -> list[dict
 
 
 def runs_in_flight(db: DB, within_s: float) -> list[dict]:
-    """Agent runs the box may still be working on, newest first.
-
-    `within_s` bounds the list: a run that has been silent for longer than the agent timeout is not
-    in flight, it is lost, and counting it would let one dead guest block the queue forever.
-    """
+    """Agent runs the box may still be working on, newest first."""
     rows = db.conn.execute(
         "select * from agent_runs where state = 'dispatched' and dispatched_at >= ? "
         "order by dispatched_at desc",
@@ -624,13 +535,7 @@ def runs_in_flight(db: DB, within_s: float) -> list[dict]:
 
 
 def latest_agent_run_for_novel(db: DB, novel_id: int, role: str) -> dict | None:
-    """The newest run of this role for this novel, whatever chapter it was about — or none.
-
-    The adapter roles have no chapter: a drafted adapter belongs to a host, and the novel row is what
-    carries the URL that led there. Chapter-keyed guards cannot see those runs at all, which would let
-    the worker dispatch the same draft twice and pay for it twice. Same decoding as
-    `latest_agent_run`, for the same reason.
-    """
+    """The newest run of this role for this novel, whatever chapter it was about — or none."""
     row = db.conn.execute(
         "select * from agent_runs where novel_id = ? and role = ? order by dispatched_at desc limit 1",
         (novel_id, role),
@@ -644,10 +549,7 @@ def latest_agent_run_for_novel(db: DB, novel_id: int, role: str) -> dict | None:
 
 
 def latest_agent_run(db: DB, chapter_id: int, role: str) -> dict | None:
-    """The newest run of this role on this chapter, decoded and as a dict.
-
-    `dict` for the same reason as `get_agent_run`: the callers read optional columns, and a
-    `sqlite3.Row` has no `.get()`."""
+    """The newest run of this role on this chapter, decoded and as a dict."""
     row = db.conn.execute(
         "select * from agent_runs where chapter_id = ? and role = ? order by dispatched_at desc limit 1",
         (chapter_id, role),
@@ -705,8 +607,6 @@ def resolve_findings(db: DB, translation_id: int, iteration: int) -> None:
 
 
 def set_novel_library(db: DB, novel_id: int, path: str) -> None:
-    """Record where a novel's markdown library lives. The database owns this path, not the
-    directory name: a novel gets renamed, the library does not move."""
     db.write("update novels set library_path = ? where id = ?", (path, int(novel_id)))
 
 
@@ -757,8 +657,6 @@ def allowlist_remove(db: DB, domain: str) -> bool:
 
 
 def adapter_rows(db: DB) -> list[sqlite3.Row]:
-    """Every adapter the app knows about, active or not. The registry is what is loaded; this is what
-    was decided, and the doctor's whole job is the difference between the two."""
     return list(db.conn.execute("select * from adapters order by site_id, created_at"))
 
 
@@ -787,11 +685,6 @@ def record_adapter(
     model: str | None = None,
     diff_path: str | None = None,
 ) -> int:
-    # One site, one active adapter. Installing a second source for a site retires the first, because two
-    # active rows for one `site_id` is two digests for one site and `materialize()` can only write one file:
-    # the last writer wins, the guest is pushed whichever digest the sync happened to read, and the operator
-    # reading `GET /api/adapters` sees two rows that cannot both be true. The superseded object stays in the
-    # store, as everything else does — this moves a pointer, it does not delete a fact.
     db.write(
         "update adapters set state = 'superseded' where site_id = ? and state in ('active', 'candidate')",
         (site_id,),
@@ -818,13 +711,7 @@ def record_adapter(
 
 
 def set_novel_adapter(db: DB, novel_id: int, site_id: str) -> None:
-    """Record which adapter owns this novel, on the novel.
-
-    Rule: every dispatch names its adapter, and the novel row is where a scrape job that arrives an hour
-    later — a poll, a follow-up visit, a human pressing Scrape — finds the name. A novel whose adapter is
-    only remembered in the job that created it dispatches probes with a name and scrapes without one,
-    which is the shape where a site works at 21:00 and fails at 21:05.
-    """
+    """Record which adapter owns this novel, on the novel."""
     db.write("update novels set adapter_id = ? where id = ?", (site_id, novel_id))
 
 

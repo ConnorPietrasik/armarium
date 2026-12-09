@@ -1,7 +1,3 @@
-"""Extraction from HTML and splitting of the whole-novel TXT: the two fetch tiers must
-produce the same shape, or the bulk/per-chapter cross-check is comparing different
-things."""
-
 from __future__ import annotations
 
 import pytest
@@ -18,13 +14,9 @@ from app.text.normalize import step
 from app.text.split import count_headings, parse_header, split_bulk
 from test.mocks.synthetic_site import chapter_titles, pilot_like
 
-#: A three-chapter shape-A site: enough to hold a header, a blurb and a bulk slice whose
-#: chapter offsets are worth asserting, small enough to read in a test run.
 _SITE = pilot_like(book_id="27965", chapters=3)
 CHAPTER_HTML = _SITE.text("/read/27965/2.html")
 INDEX_HTML = _SITE.text("/read/27965/")
-# The whole-novel file as the site sends it, then decoded to text with CRLF left in place:
-# adapters declare crlf_to_lf before splitting, so the helpers here do the same.
 BULK_SLICE = _SITE.bulk_text()
 CHAPTER_ONE = chapter_titles(3, "shape-a|titles")[0]
 TRANSFORMS = (
@@ -44,8 +36,6 @@ def test_body_selector_and_heading_are_found():
 
 
 def test_duplicated_title_paragraph_is_not_in_the_body():
-    """The page repeats the <h1> as the first <p>; keeping it would double every title in
-    the reader and in the translation."""
     body = extract_blocks(CHAPTER_HTML)
     assert all(not b.text.startswith("第1章") for b in body.blocks)
 
@@ -75,7 +65,7 @@ def test_signals_report_the_site_shape_for_breakage_triage():
     signals = page_signals(CHAPTER_HTML)
     assert signals["has_content_span"] is True
     assert signals["p_count"] > 10
-    assert "ExampleApp" in signals["ua_markers"]  # the guard script that branches on the UA
+    assert "ExampleApp" in signals["ua_markers"]
 
 
 def test_bulk_split_keeps_header_records():
@@ -106,8 +96,6 @@ def test_bulk_offsets_point_at_the_markers():
 
 
 def test_bulk_chapter_and_page_chapter_are_the_same_shape():
-    """Shape A's own integrity check: the bulk split and the chapter page for 第1章
-    carry the same paragraphs and the same author-note marking."""
     page = extract_blocks(CHAPTER_HTML)
     page = normalize_body(page, TRANSFORMS)[0]
     bulk = blocks_from_text(split_bulk(BULK_SLICE).chapters[0].body)

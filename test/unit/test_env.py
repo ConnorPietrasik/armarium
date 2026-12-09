@@ -1,10 +1,4 @@
-"""`Config` as the only place an address, a port or a path is decided.
-
-The contract gate forbids address and port literals anywhere else, which is only worth anything if the
-one file that is allowed to hold them actually answers the questions the deploy asks — including "what
-URL does the guest get told to post its answers to", which is the one number in this file that can be
-wrong in a way that looks like a dead guest.
-"""
+"""`Config` as the only place an address, a port or a path is decided."""
 
 from __future__ import annotations
 
@@ -13,11 +7,7 @@ from app.env import Config
 
 
 def test_the_submit_url_is_the_address_the_app_listens_on():
-    """The listener is bound to `ARMARIUM_BIND`, so that is the only address worth sending the guest to.
-
-    Deriving it (rather than trusting a second variable to agree) is what keeps `make sync` and the first
-    scrape on a laptop pointed at the same socket the app opened.
-    """
+    """The listener is bound to `ARMARIUM_BIND`, so that is the only address worth sending the guest to."""
     cfg = Config(bind="192.168.122.1", submit_port=8791)
     url, problem = cfg.submit_url()
     assert url == "http://192.168.122.1:8791" and problem == ""
@@ -30,17 +20,10 @@ def test_an_explicit_submit_host_beats_the_bind():
 
 
 def test_a_wildcard_bind_is_refused_rather_than_turned_into_a_url():
-    """`http://0.0.0.0:8791` typed inside the guest is the guest's own door.
-
-    Binding everything is the obvious thing to write on a box that must be reachable from two bridges, and
-    the URL it produces is a syntax that means something else entirely on the other end: every scrape and
-    every chapter comes back as "submit failed: connection refused" on a host whose listener is up and
-    whose report is green. So this is a problem to name, not a URL to hand out.
-    """
+    """`http://0.0.0.0:8791` typed inside the guest is the guest's own door."""
     for wildcard in ("0.0.0.0", "::"):
         url, problem = Config(bind=wildcard).submit_url()
         assert url == "" and "the guest itself" in problem, problem
-        # ... unless the operator names the address the guest must use, which is the fix it offers.
         fixed = Config(bind=wildcard, submit_host="192.168.122.1")
         assert fixed.submit_url() == ("http://192.168.122.1:8791", "")
 
@@ -69,12 +52,7 @@ def test_the_doctor_says_where_the_guest_is_told_to_submit():
 
 
 def _route(tmp_path, upstream: str, *, port: int | None = None) -> str:
-    """A deployed `armarium.yml` holding one upstream, in a directory of its own; returns that directory.
-
-    The port is spelled from `Config().port` rather than typed, so the file under test is a route and not
-    a wiring literal (the contract gate's rule), and each call gets a fresh directory so a test can ask
-    about a box where the file does not exist yet.
-    """
+    """A deployed `armarium.yml` holding one upstream, in a directory of its own; returns that directory."""
     port = port if port is not None else Config().port
     d = tmp_path / f"d{abs(hash((upstream, port)))}"
     d.mkdir(parents=True, exist_ok=True)
@@ -92,12 +70,7 @@ def test_no_route_file_is_a_dev_box_not_a_failure(tmp_path):
 
 
 def test_a_route_may_not_point_at_an_address_the_app_does_not_listen_on(tmp_path):
-    """The app is a host process and Traefik is a container, so the route's upstream is a wiring fact.
-
-    Get it wrong — a `.env` still on the loopback default, or a route left dialling the address from
-    before a renumber — and every request 502s with *nothing in the app's log*, because the connection
-    never arrives. That reads as a broken Traefik rule and costs an evening, so it is said here.
-    """
+    """The app is a host process and Traefik is a container, so the route's upstream is a wiring fact."""
     dyn = _route(tmp_path, "10.0.0.5")
     got = check_traefik(Config(traefik_dynamic=dyn, bind="10.0.0.5"))
     assert got.state == "ok" and "ARMARIUM_BIND" in got.detail, got.detail
@@ -123,12 +96,7 @@ def test_a_route_dialling_loopback_is_the_container_dialling_itself(tmp_path):
 
 
 def test_a_route_dialling_the_wrong_port_or_a_placeholder_fails(tmp_path):
-    """The route file is substituted by hand, so a leftover marker is the operator's mistake, not the panel's.
-
-    Both shapes are refused. `REPLACE_ME_*` is the one this repo ships (the panel's doctor fails a
-    `__X__` token that sits outside its sed targets, so the route file must not carry one); `__X__` is
-    refused too, because a hand-merged file that grew one would make the *panel's* update go red.
-    """
+    """The route file is substituted by hand, so a leftover marker is the operator's mistake, not the panel's."""
     for marker in ("REPLACE_ME_HOST", "__ARMARIUM_HOST__"):
         got = check_traefik(Config(traefik_dynamic=_route(tmp_path, marker), bind="10.0.0.5"))
         assert got.state == "fail" and marker in got.detail, (marker, got.detail)

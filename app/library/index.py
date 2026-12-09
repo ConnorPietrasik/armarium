@@ -1,14 +1,4 @@
-"""Which names occur in a given text — cheaply, in code, with no model in the loop.
-
-The prompt carries an *index*, not the library: one line per name that actually appears in this
-chapter, and the file names to open if the agent wants more. That is what keeps the cost of a
-chapter flat in the size of the cast instead of linear in it (a 400-name cast was 30.8k tokens per
-call when the whole list went in).
-
-Counters (mentions, first/last seen) live here and not in the entry files on purpose: bookkeeping
-must never have to write through a `locked: true` file, and a locked file is one an agent may not
-open for writing at all.
-"""
+"""Which names occur in a given text — cheaply, in code, with no model in the loop."""
 
 from __future__ import annotations
 
@@ -20,9 +10,6 @@ from app.library.entries import DEFAULT_KIND, Entry
 
 PRONOUN = {"male": "he", "female": "she", "neutral": "they", "unknown": "gender unconfirmed"}
 
-# How a non-person name is described in the index line. "sect" reads better than "org", and the
-# entry's own `role` says more than either; this is only the fallback that keeps a clan from being
-# introduced as a person with no gender.
 KIND_LABELS = {
     "place": "place",
     "org": "organisation",
@@ -39,8 +26,6 @@ class Index(Exception):
 
 
 def _count(text: str, name: str) -> int:
-    """How often a name occurs. CJK is counted as a substring because Chinese has no word
-    boundaries; a latin name is matched whole, so "Al" inside "Alice" is not a sighting."""
     if not name:
         return 0
     if CJK.search(name):
@@ -51,12 +36,7 @@ def _count(text: str, name: str) -> int:
 
 
 def occurring(db, novel_id: int, text: str, *, limit: int = 0) -> list[dict]:
-    """Index rows for every entry this text names, most-mentioned first.
-
-    Matching is on any of an entry's names: the source term, its aliases, or its English target —
-    a chapter written entirely about "the junior disciple" still needs the entry for the person
-    that phrase refers to.
-    """
+    """Index rows for every entry this text names, most-mentioned first."""
     if not text:
         return []
     hits: list[dict] = []
@@ -77,16 +57,7 @@ def _names_of(row) -> tuple[str, ...]:
 
 
 def index_block(rows: list[dict], *, limit: int = 0, cast_dir: str = "cast") -> str:
-    """The lines an agent is shown: what is in this chapter, and where to read about it.
-
-    A person gets a pronoun; a sect, a technique and a mountain get their kind, because "gender
-    unconfirmed" on 青云宗 is noise that also invites the model to treat the gender of a building as
-    an open question. A name with a `literal` gets it spelled out, which is what lets a translator
-    keep 天材阁 as "Tiancai Pavilion" without losing that it means "Heavenly Material": the choice of
-    form stays the operator's, and the meaning stays visible.
-
-    Rows are rendered in the order they arrive; the chapter prompt wants them most-mentioned first.
-    """
+    """The lines an agent is shown: what is in this chapter, and where to read about it."""
     shown = rows[:limit] if limit else rows
     out = []
     for r in shown:
@@ -99,7 +70,7 @@ def index_block(rows: list[dict], *, limit: int = 0, cast_dir: str = "cast") -> 
         kind = str(r.get("kind") or DEFAULT_KIND)
         if kind == "person":
             bits.append(PRONOUN.get(str(r.get("gender") or "unknown"), "gender unconfirmed"))
-        elif kind != DEFAULT_KIND:  # `term` is the neutral default and says nothing worth a token
+        elif kind != DEFAULT_KIND:
             bits.append(KIND_LABELS.get(kind, kind))
         if r.get("role"):
             bits.append(str(r["role"]))
@@ -117,13 +88,7 @@ def index_block(rows: list[dict], *, limit: int = 0, cast_dir: str = "cast") -> 
 
 
 def rows(db, novel_id: int, *, order: str = "term") -> list[dict]:
-    """The novel's entries as the index knows them, as plain dicts.
-
-    `order="mentions"` is what a chapter's prompt wants (the names it will use first); the UI list
-    wants them alphabetically. Dicts and not `sqlite3.Row` on purpose: `index_block()` reads them
-    with `.get()`, and a Row raises `AttributeError` at the one moment that matters — the first time
-    a real chapter's prompt is put together, after every offline test has already passed.
-    """
+    """The novel's entries as the index knows them, as plain dicts."""
     sort = "mentions desc, term" if order == "mentions" else "term"
     return [
         dict(r)
@@ -134,13 +99,7 @@ def rows(db, novel_id: int, *, order: str = "term") -> list[dict]:
 
 
 def claims(db, novel_id: int, names, *, except_slug: str = "") -> dict[str, str]:
-    """Which of these names another entry already owns, mapped name → slug.
-
-    This is what stops 青云门 becoming a second entry beside 青云宗, which is how a sect ends up with
-    two files, two mention counts and — the part that looks exactly like the Google-translate
-    complaint — two different English names in the book. A name already claimed is not a new entry,
-    it is an alias on the entry that has it.
-    """
+    """Which of these names another entry already owns, mapped name → slug."""
     wanted = {str(n).strip() for n in names if str(n).strip()}
     if not wanted:
         return {}
@@ -156,11 +115,7 @@ def claims(db, novel_id: int, names, *, except_slug: str = "") -> dict[str, str]
 
 
 def annotations(db, novel_id: int, text: str) -> list[dict]:
-    """The entries whose English spelling appears in this translated text, longest name first.
-
-    This is what lets the reader click "Tiancai Pavilion" and see 天材阁 and "Heavenly Material": the
-    reading view marks up the names the library pinned, and offers the other form of the name
-    without touching the stored translation or moving a pointer."""
+    """The entries whose English spelling appears in this translated text, longest name first."""
     found = []
     for row in rows(db, novel_id):
         display = str(row["target"] or "")
@@ -212,7 +167,7 @@ def sync(db, novel_id: int, entry: Entry, *, digest: str = "", path: str | Path 
             entry.slug,
             entry.gender,
             entry.role,
-            1 if entry.locked else 0,  # any decision made: the fields themselves are in the file
+            1 if entry.locked else 0,
             entry.first_seen,
             entry.last_seen,
             int(entry.mentions or 0),
@@ -245,8 +200,6 @@ def bump(db, novel_id: int, text: str, chapter_number: int) -> list[str]:
 
 
 def rebuild(db, novel_id: int, lib) -> dict:
-    """Files in, rows out. This is the only direction that is allowed to be repeated as often as
-    you like, which is what makes the index a cache rather than a second copy of the truth."""
     found, broken = lib.read_all()
     have = {str(r["term"]) for r in rows(db, novel_id)}
     seen: set[str] = set()

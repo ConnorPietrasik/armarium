@@ -1,15 +1,4 @@
-"""Assembling a job, and what the app owes the queue when a run comes back.
-
-The chat pipeline (`app/pipeline/loop.py`) does the reviewing, the fix rounds and the convergence
-judgement in one function, because it is one model call after another in a single process. The agent
-pipeline cannot: a run is a POST to another machine that answers some minutes later on a different
-listener. So this module owns the two ends the worker actually calls — build the job, then react to
-what came back — and leaves the judgement where it already lives, in the review job.
-
-That split is the migration, not a new architecture. A translator can be a `pi` run in the scraper
-VM while its reviewer is still a completion from this box, and the chapter's path through the system
-is the same either way: a candidate, a review, a status.
-"""
+"""Assembling a job, and what the app owes the queue when a run comes back."""
 
 from __future__ import annotations
 
@@ -19,10 +8,6 @@ from app.library import index as library_index
 from app.store import Store
 from app.translate_contract import Contract, Job
 
-#: How many finished chapters travel with a job. Two, each with its source above its translation:
-#: the translator's job is to continue a Chinese text, so the neighbour's English is what names must
-#: agree with and the neighbour's Chinese is where the echo lives. Three was the old prompt's number
-#: and it bought nothing that two did not already say.
 PREVIOUS_CHAPTERS = 2
 
 
@@ -35,14 +20,7 @@ def build_job(
     chapter_id: int,
     provider: dict | None = None,
 ) -> Job:
-    """The job directory for one role's run of one chapter.
-
-    Everything in it comes from stored state: the chapter's own revision, the two chapters before it
-    that already have a translation, the library files this chapter names. `revision_id` is stamped
-    here and checked on the way back, so a draft cannot be attached to a chapter that has since been
-    re-scraped — a wrong translation that looks finished for ever is the failure mode worth paying a
-    column for.
-    """
+    """The job directory for one role's run of one chapter."""
     chapter = repo.get_chapter(db, chapter_id)
     novel = repo.get_novel(db, novel_id)
     if chapter is None or novel is None:
@@ -56,11 +34,6 @@ def build_job(
     library = agent_result.library_for(db, store, novel_id)
     library.ensure()
     _library_ready(db, library, int(novel_id), int(chapter_id))
-    # The chapter's own names, not the novel's whole cast. `index.md` is a pointer list and
-    # `library/cast/` is the set of files that follow the job, and the whole reason the library
-    # replaced the cast dump is that a chapter pays for the names it mentions and nothing else.
-    # Passing every row here shipped a 60-name index and 60 entry files with a chapter about two of
-    # them, which is the cost curve this subsystem was built to flatten, re-created by a fixture.
     rows = [dict(r) for r in library_index.occurring(db, novel_id, source)]
     prev = _previous(db, store, novel_id, chapter_id)
 
@@ -101,19 +74,7 @@ def _index_rows(db: DB, novel_id: int):
 
 
 def _library_ready(db: DB, library, novel_id: int, chapter_id: int) -> None:
-    """Make the cast directory answer the question the job is about to ask it.
-
-    `library_index` is rebuilt from the files before every dispatch, because the files are the truth
-    and the index is the cache. A chapter must not be shown a line telling it to read an entry
-    somebody deleted by hand, and an entry a human wrote that the index never heard of must reach the
-    chapter.
-
-    There used to be a second self-heal in front of this one, which copied the retired name table
-    into `cast/*.md`. The table is gone, so the files are the only place a name can live and there is
-    nothing left to reconcile them with. What this had to say was an event on the novel and still is:
-    a cast that needs healing on every dispatch is a thing the operator should see, not a detail the
-    worker swallows.
-    """
+    """Make the cast directory answer the question the job is about to ask it."""
     rebuilt = library_index.rebuild(db, novel_id, library)
     bits: list[str] = []
     if rebuilt["stale_removed"]:
@@ -125,13 +86,6 @@ def _library_ready(db: DB, library, novel_id: int, chapter_id: int) -> None:
 
 
 def _previous(db: DB, store: Store, novel_id: int, chapter_id: int) -> list[str]:
-    """The two chapters before this one, in the shape the role briefs describe: Chinese, with the
-    translation underneath.
-
-    Source and target rather than target alone, because the translator's job is to *continue* a
-    Chinese text: the paragraph that rhymes with the next chapter's opening is in the source, and the
-    English beside it is what names must agree with. `PREVIOUS_CHAPTERS` is the whole of the policy.
-    """
     out: list[str] = []
     chapter = repo.get_chapter(db, chapter_id)
     for row in repo.chapters_in_order(db, novel_id, states=("final", "stalled", "candidate")):
@@ -157,8 +111,6 @@ def _open_findings(db: DB, translation_id: int) -> str:
 
 
 def _task_note(role: str, novel, chapter, db: DB) -> str:
-    """Facts the role cannot see for itself: the novel, the chapter number, and — when the library
-    is still empty — what to do about names it is inventing."""
     rows = list(_index_rows(db, int(novel["id"])))
     lines = [
         f"Novel: {novel['title'] or novel['url']} (#{novel['id']}), chapter {chapter['number']} — {chapter['title'] or 'untitled'}.",

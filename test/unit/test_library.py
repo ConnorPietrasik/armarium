@@ -1,8 +1,4 @@
-"""The library: entries as files, the index as a cache, and the rules that keep an agent honest.
-
-There is no name table any more, which is what these tests are for: the files hold the decisions,
-the index is a cache rebuilt from them, and nothing here needs a second place a name can live.
-"""
+"""The library: entries as files, the index as a cache, and the rules that keep an agent honest."""
 
 from __future__ import annotations
 
@@ -50,8 +46,6 @@ def cast(lib: Library, **fields) -> Entry:
 
 
 def test_an_entry_survives_being_written_and_read(lib):
-    """The file is the knowledge, so the round trip has to be exact — including a key nothing in
-    the code knows about, because a human's note is not the librarian's to delete."""
     entry = Entry(
         term="西稚",
         target="Xi Zhi",
@@ -76,8 +70,6 @@ def test_an_entry_survives_being_written_and_read(lib):
 
 
 def test_a_cjk_term_keeps_its_own_file_name(lib):
-    """`西稚.md` is a valid path, greppable, and the name a human would look for. Folding CJK to
-    a digest would make the cast directory unreadable to the only person who can fix it."""
     assert slug_of("西稚") == "西稚"
     assert slug_of("国防生学院") == "国防生学院"
     assert slug_of("Li Wei") == "li-wei"
@@ -85,8 +77,6 @@ def test_a_cjk_term_keeps_its_own_file_name(lib):
 
 
 def test_a_term_that_cannot_be_a_file_name_folds_and_digests():
-    """A term with a slash or a leading dot cannot be a file. Folding the words and appending a
-    digest of the term keeps the name stable across runs and collision-free."""
     a, b = slug_of("../../etc/passwd"), slug_of("../..%2Fetc/passwd")
     assert a != b
     for slug in (a, b, slug_of("..."), slug_of("  ")):
@@ -106,8 +96,6 @@ def test_an_unparseable_file_is_reported_not_dropped(lib):
 
 
 def test_there_is_no_unlock(lib):
-    """A lock is a list of fields now, so "unlock" has no meaning: you pass the fields you want to
-    keep decided, or an empty list. A caller that sends the old word gets told, not guessed for."""
     entry = cast(lib, term="容珏", target="Rong Jue")
     path = lib.entry_path(entry.slug)
     with pytest.raises(EntryError, match="no unlock"):
@@ -116,9 +104,6 @@ def test_there_is_no_unlock(lib):
 
 
 def test_a_decided_field_refuses_an_agent_write(lib):
-    """`locked: [gender, target]` is how an operator says "I decided these". The veto is absolute
-    for those fields; the rest of the entry stays open, because freezing a whole file over one
-    settled pronoun is friction with no point behind it."""
     entry = cast(lib, term="例书", target="Landlord Cat", role="pet", body="A fat orange cat.")
     path = lib.entry_path(entry.slug)
     patch(path, force=True, locked=["target", "gender"])
@@ -128,15 +113,12 @@ def test_a_decided_field_refuses_an_agent_write(lib):
         patch(path, gender="female")
     assert read(path)[0].target == "Landlord Cat"
 
-    # and the rest of the entry is still writable, because nothing was decided about it
     merged, _digest = patch(path, role="cat", slots={"who": "Sleeps on the freezer."})
     assert merged.role == "cat" and merged.slot("who") == "Sleeps on the freezer."
     assert merged.locked == ("target", "gender")
 
 
 def test_a_write_that_races_a_human_is_refused(lib):
-    """The digest read earlier is what makes a stale write fail instead of silently winning. Two
-    librarian passes and an editor open on the same entry is a normal Tuesday."""
     entry = cast(lib, term="杜杰", target="Du Jie", gender="male")
     path = lib.entry_path(entry.slug)
     _old, digest = read(path)
@@ -199,8 +181,6 @@ def test_the_index_block_is_an_index_not_the_library(db, novel):
 
 
 def test_counters_stay_out_of_locked_files(lib, db, novel):
-    """Bookkeeping must never have to write through a lock — which is why mentions live in the
-    index and an entry's bytes are only ever changed by an edit someone meant."""
     entry = cast(lib, term="西稚", target="Xi Zhi", gender="female")
     path = lib.entry_path(entry.slug)
     patch(path, force=True, locked=["gender"])
@@ -214,8 +194,7 @@ def test_counters_stay_out_of_locked_files(lib, db, novel):
 
 
 def test_rebuild_is_the_files_talking(lib, db, novel):
-    """The index is a cache: delete every row, or move to a new machine, and the files rebuild it.
-    A file that disappeared takes its row with it, so a deleted name stops being enforced."""
+    """The index is a cache: delete every row, or move to a new machine, and the files rebuild it."""
     cast(lib, term="西稚", target="Xi Zhi", gender="female")
     cast(lib, term="明野", target="Ming Ye", gender="male")
     lib_index.rebuild(db, novel, lib)
@@ -231,8 +210,6 @@ def test_rebuild_is_the_files_talking(lib, db, novel):
 
 
 def test_the_library_refuses_to_be_anywhere_else(lib):
-    """An agent's prompt body is scraped text. `resolve()` is where "write this file" stops being
-    a suggestion — the whitelist is the library's own files and nothing else."""
     assert lib.resolve("cast/西稚.md").name == "西稚.md"
     assert lib.resolve("synopsis/0002.md").name == "0002.md"
     assert lib.resolve("style.md").name == "style.md"
@@ -269,12 +246,7 @@ def test_writing_through_the_library_is_atomic(lib):
 
 
 def two_names(cfg, novel) -> Library:
-    """A novel with a cast: two entry files and the index rows that cache them.
-
-    This helper used to fill a `glossary` table, and the tests around it watched names cross from
-    the table into files. The table is deleted, so the fixture writes what a librarian or a human
-    writes now, and what is under test is the card and its row in the cache.
-    """
+    """A novel with a cast: two entry files and the index rows that cache them."""
     lib = for_novel(cfg, int(novel), title="例书")
     lib.ensure()
     db = DB.open(cfg.db_path)
@@ -300,8 +272,6 @@ def two_names(cfg, novel) -> Library:
 
 
 def test_rebuild_is_idempotent_and_a_decision_survives_it(cfg, novel):
-    """The rebuild runs before every dispatch, so running it twice must write no bytes, and a
-    decided field must not move because a stale cache row said something else."""
     lib = two_names(cfg, novel)
     db = DB.open(cfg.db_path)
     first = rebuild_novel(db, lib)
@@ -325,8 +295,6 @@ def test_rebuild_is_idempotent_and_a_decision_survives_it(cfg, novel):
 
 
 def test_rebuild_reports_an_entry_it_cannot_read(cfg, novel):
-    """An invisible name is how a novel loses consistency, so an unreadable file is named and the
-    run fails: the count of the good ones is not allowed to be the whole report."""
     lib = two_names(cfg, novel)
     (lib.cast_dir / "西稚.md").write_text("target: [unclosed\n", encoding="utf-8")
     out = rebuild_novel(DB.open(cfg.db_path), lib)
@@ -335,8 +303,6 @@ def test_rebuild_reports_an_entry_it_cannot_read(cfg, novel):
 
 
 def test_a_row_with_no_file_behind_it_is_dropped_not_invented(cfg, novel):
-    """Files in, rows out — the one direction that is allowed. A deleted card means the name is
-    gone, and the cache must stop telling chapters otherwise."""
     lib = two_names(cfg, novel)
     db = DB.open(cfg.db_path)
     lib.entry_path("明野").unlink()
@@ -346,12 +312,7 @@ def test_a_row_with_no_file_behind_it_is_dropped_not_invented(cfg, novel):
 
 
 def test_the_migrate_bridge_gives_a_legacy_row_a_card_and_then_refuses_to_drop_it(cfg, novel):
-    """A database that predates the library still has a `glossary` table with names in it.
-
-    `--import` gives each row a card; `--retire` refuses while a row has no card, because "the
-    migration just worked" on the machine it was written on is how a name decided in October
-    disappears in December.
-    """
+    """A database that predates the library still has a `glossary` table with names in it."""
     lib = for_novel(cfg, int(novel), title="例书")
     lib.ensure()
     db = DB.open(cfg.db_path)
@@ -374,7 +335,6 @@ def test_the_migrate_bridge_gives_a_legacy_row_a_card_and_then_refuses_to_drop_i
     assert (out["created"], out["kept"]) == (1, 0)
     text = lib.entry_path("青云宗").read_text(encoding="utf-8")
     assert "On the mountain." in text and "locked: [target" in text, "a decided row stays decided"
-    # the alias that names the same sect is owned by this card, so it can never be a second file
     assert lib_index.claims(DB.open(cfg.db_path), int(novel), ["青云门"]) == {"青云门": "青云宗"}
 
     assert migrate.retire(db, cfg)["ok"], "the table is empty of names now, so it may go"
@@ -382,8 +342,6 @@ def test_the_migrate_bridge_gives_a_legacy_row_a_card_and_then_refuses_to_drop_i
 
 
 def test_the_library_path_follows_the_database_not_the_title(cfg):
-    """Renaming a novel must not orphan its library, so the recorded path wins over the name the
-    directory would otherwise get."""
     lib = for_novel(cfg, 7, title="例书")
     lib.ensure()
     assert lib.root.name == "7-例书"
@@ -398,9 +356,6 @@ def test_the_library_lives_beside_the_store_unless_told_otherwise(cfg, tmp_path)
 
 
 def test_a_decided_field_still_answers_to_the_human_who_decided_it(lib):
-    """The lock stops agents, not the owner. The UI writes with `force` because its caller is
-    behind the edge key and the admins group; without that, deciding a field would freeze out the
-    one person allowed to change it — and the next thing they try would be an error message."""
     entry = cast(lib, term="容珏", target="Rong Jue", body="## who\nElder brother.")
     path = lib.entry_path(entry.slug)
     patch(path, force=True, locked=["gender"])
@@ -415,8 +370,6 @@ def test_a_decided_field_still_answers_to_the_human_who_decided_it(lib):
 
 
 def test_the_cli_rebuilds_every_novel_and_says_what_it_read(monkeypatch, novel, cfg, capsys):
-    """`python -m app.library.reconcile --all` is the operator's command, so its exit codes and its
-    account of what it touched are behaviour, not decoration."""
     lib = two_names(cfg, novel)
     monkeypatch.setenv("ARMARIUM_DB", cfg.db_path)
     monkeypatch.setenv("ARMARIUM_STORE", cfg.store_root)
@@ -474,8 +427,6 @@ def test_sections_replace_and_do_not_append(lib):
 
 
 def test_a_note_the_preamble_and_an_unknown_heading_are_a_humans(lib):
-    """`## note`, the text before the first heading, and any heading nobody recognised: an agent
-    may read them and not write them, so protecting prose needs no configuration."""
     body = "Written by hand.\n\n## habits\nTall, quiet.\n\n## note\nShe/her from ch 4 evidence."
     entry = cast(lib, term="西稚", target="Xi Zhi", body=body)
     path = lib.entry_path(entry.slug)
@@ -491,8 +442,6 @@ def test_a_note_the_preamble_and_an_unknown_heading_are_a_humans(lib):
 
 
 def test_an_agents_write_is_measured(lib):
-    """An entry is a card. A librarian that wants 300 words about a classmate is telling us the
-    brief is wrong, and the answer is an error it can see, not a file that doubles again."""
     entry = cast(lib, term="吴敏", target="Wu Min", body="## who\nTall.")
     path = lib.entry_path(entry.slug)
     with pytest.raises(EntryError, match=str(SLOT_WORDS)):
@@ -500,7 +449,7 @@ def test_an_agents_write_is_measured(lib):
     assert "word" not in path.read_text(encoding="utf-8"), "a refused write writes nothing"
     with pytest.raises(EntryError, match="ceiling"):
         patch(path, slots={name: " ".join("x" for _ in range(SLOT_WORDS)) for name in AGENT_SLOTS})
-    patch(path, force=True, slots={"note": " ".join("human" for _ in range(400))})  # theirs to write
+    patch(path, force=True, slots={"note": " ".join("human" for _ in range(400))})
 
 
 def test_only_a_human_changes_what_is_decided(lib):
@@ -516,8 +465,6 @@ def test_only_a_human_changes_what_is_decided(lib):
 
 
 def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
-    """ "gender unconfirmed" on 青云宗 is noise, and worse it tells the model the gender of a building
-    is an open question. A name gets its kind; a person gets a pronoun; `term` says nothing at all."""
     seeded(
         db,
         novel,
@@ -544,16 +491,12 @@ def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
     assert "- 灵石 → spirit stones — read" in block, "`term` is the neutral default and gets no label"
     assert "明野 → Ming Ye · he" in block
 
-    # through the real row path too, not only hand-built dicts: `rows()` is what step 4 hands to
-    # `index_block()` for a live chapter, and a sqlite3.Row has no `.get()`
     rendered = lib_index.index_block(lib_index.rows(db, novel, order="mentions"))
     assert rendered.splitlines()[0].startswith("- 明野 → Ming Ye · he"), rendered
     assert {r["kind"] for r in lib_index.rows(db, novel)} == {"person", "org", "technique", "term"}
 
 
 def test_the_other_form_of_a_name_is_recorded_and_indexed(db, novel, lib):
-    """天材阁 pinned as "Tiancai Pavilion" is a choice with a cost, and the literal is what keeps the
-    cost visible: the reader gets it in the margin, the agent gets it in the index line."""
     entry = cast(
         lib, term="天材阁", kind="org", target="Tiancai Pavilion", literal="Heavenly Material", role="shop"
     )
@@ -571,8 +514,6 @@ def test_the_other_form_of_a_name_is_recorded_and_indexed(db, novel, lib):
 
 
 def test_two_surface_forms_of_one_name_cannot_become_two_entries(db, novel, lib):
-    """The Google-translate complaint, in library form: 青云宗 and 青云门 are one sect, and two files
-    means two English names in the book. A claimed name is an alias, not a new entry."""
     sect = cast(lib, term="青云宗", kind="org", target="Qingyun Sect", aliases=("青云门",))
     write(lib.entry_path(sect.slug), sect)
     lib_index.rebuild(db, novel, lib)
@@ -585,13 +526,7 @@ def test_two_surface_forms_of_one_name_cannot_become_two_entries(db, novel, lib)
 
 
 def test_the_public_name_survives_being_lazy():
-    """`app.library.note_new_names` is resolved on purpose, not imported at module level.
-
-    The ledger writes through `app.db`, and the scraper guest's module list has no `app/db.py` — so an
-    eager import in this package's `__init__` makes `import app.library` unreachable from inside the
-    box, which is how the image build died at its own import check once already. A plain "tidy the
-    imports back up" edit would undo that with nothing offline to notice except this assertion.
-    """
+    """`app.library.note_new_names` is resolved on purpose, not imported at module level."""
     import app.library as library
 
     assert "note_new_names" in library.__all__
@@ -604,14 +539,6 @@ def test_the_public_name_survives_being_lazy():
 
 
 def test_a_bare_alias_is_one_name_and_not_one_name_per_character():
-    """`aliases: 青云门` used to become the three aliases 青, 云 and 门.
-
-    `Entry` normalised `aliases` with `tuple(...)`, which takes a string one character at a time, and
-    the frontmatter parser handed a bare scalar through as a string — so a card written by hand, or by
-    a librarian that did not know to write brackets, gave the index three one-character names, each of
-    which matches half the book. A list field now reads `[a, b]`, `a, b` and one bare name alike,
-    because this file format is meant to stay hand-editable.
-    """
     assert entries.from_text("---\nterm: 明野\naliases: 青云门\n---\n").aliases == ("青云门",)
     assert entries.from_text('---\nterm: 明野\naliases: 老明, "Old Zhou"\n---\n').aliases == (
         "老明",

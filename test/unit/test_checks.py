@@ -1,14 +1,4 @@
-"""Code-side checks that do not need a model.
-
-Anomaly detection is the one that runs on every chapter the guest brings home: a site that served a
-different novel, a paywall-truncated body, a duplicated page. It is deterministic on purpose — the
-alternative is asking a model whether the text looks wrong, in a pipeline whose model is the thing
-that has to read the text next.
-
-The pronoun attributer, the tolerant JSON parser and the edit-only fixer used to be in here. They
-were the completion path's machinery (JSON in, JSON out, spans to splice), and the path is deleted,
-so they went with it: a `pi` role answers with files and edits them itself.
-"""
+"""Code-side checks that do not need a model."""
 
 from __future__ import annotations
 
@@ -61,12 +51,7 @@ def test_a_different_novel_is_detected():
 
 
 def test_a_title_that_grew_is_the_same_book():
-    """Appending 完结 / (Completed) / a volume marker to the same title is not a swapped novel.
-
-    The strict `!=` this replaced fired on every book that finished, which is the commonest innocent
-    change a site makes to its own title - and a flag that fires on the commonest innocent thing is a
-    flag the operator learns to skip.
-    """
+    """Appending 完结 / (Completed) / a volume marker to the same title is not a swapped novel."""
     assert anomaly.check_identity({"title": "例书"}, {"title": "例书（完结）"}) == []
     assert anomaly.check_identity({"title": "例书 第一卷"}, {"title": "例书"}) == []
     assert [a.kind for a in anomaly.check_identity({"title": "例书"}, {"title": "别的书"})] == [

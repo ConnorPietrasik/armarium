@@ -1,23 +1,3 @@
-"""Reference adapter for shape A: an index that lists every chapter, one page per chapter, and a
-whole-novel TXT on two mirrors. Lives in `test/mocks/` because no site knowledge belongs in the shipped
-package (`DESIGN.md`: adapters are built per site at runtime by the agent pipeline); what is kept here is
-the *shape* the generic machinery must survive, so `adapters/base.py`, `app/text/*` and the scrape
-contract are all tested against a site that does not exist.
-
-What shape A proves:
-
-* the URL number is NOT the chapter number (`/read/27965/1.html` is a synopsis page, so 第1章 lives at
-  `/2.html`) — reading order comes from parsed titles, never from URLs;
-* one "site" is several hosts (text host, two download mirrors, a differently spelled cover host), so
-  `hosts` is a list and the guest allowlist takes domains;
-* the whole-novel file sits behind a landing page carrying a per-novel token: the link is scraped and
-  never constructed, and the file answers only with a Referer;
-* the file is GB18030 + CRLF with a header block and the author's notes, which are kept as records.
-
-`test/mocks/synthetic_site.py:pilot_like` generates the pages this parses. If one of them changes
-shape, the other must change with it — that pair is the fixture now.
-"""
-
 from __future__ import annotations
 
 import re
@@ -51,8 +31,6 @@ from app.text.split import split_bulk
 SITE_ID = "shape_a"
 ADAPTER_VERSION = "1.0.0"
 
-# Text host, two download mirrors, cover host (spelled differently on purpose — that
-# is how this site ships it), plus the apex/wap aliases the pages advertise.
 HOSTS: tuple[str, ...] = (
     "shape-a.example",
     "www.shape-a.example",
@@ -61,7 +39,6 @@ HOSTS: tuple[str, ...] = (
     "cover.shape-a.example",
 )
 
-# One UA per site (DESIGN: politeness is a UA and a header fingerprint, not a retry policy).
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) ArmariumExampleAgent/1.0 (shape A reference)"
 
 READ_RE = re.compile(r"/read/(\d+)(?:/(\d+)\.html)?")
@@ -72,8 +49,6 @@ DOWNLOAD_PAGE_RE = re.compile(r'href="(/txt/dl-(\d+)\.html)"')
 BULK_LINK_RE = re.compile(r'href="(https?://[^"]*/e/DownSys/doaction\.php[^"]*)"')
 TAG_RE = re.compile(r"^\s*([\u4e00-\u9fff ·]{2,8})\s*[·]\s*([\u4e00-\u9fff]{2,6})\s*[·]")
 
-# Declared transforms for extracted text of this site. Chapter pages arrive UTF-8/LF;
-# the bulk TXT arrives GB18030/CRLF and the decode is recorded as its own transform.
 TRANSFORMS: tuple[Step, ...] = (
     step("crlf_to_lf"),
     step("strip_zero_width"),
@@ -88,11 +63,9 @@ class ShapeAAdapter:
     adapter_version = ADAPTER_VERSION
     hosts = HOSTS
     user_agent = USER_AGENT
-    needs_browser = False  # plain HTTP works for index/chapter/bulk; kept for the JS-wall fallback
+    needs_browser = False
     politeness = Politeness(tier="safe")
     transforms = TRANSFORMS
-    # The chapter body lives in <span id="Content" class="f20"> on every text host. Declared
-    # here so fixtures and the doctor can assert the site's shape without reading code.
     body_tag = "span"
     body_attrs = (("id", "Content"),)
 
@@ -147,7 +120,6 @@ class ShapeAAdapter:
             )
         if numbered and numbered[0].number != 1:
             warnings.append(f"first parsed chapter number is {numbered[0].number}, not 1")
-        # The pilot's own proof: URL number is exactly number+1 because 1.html is the synopsis.
         if any(self._url_num(c.url) == c.number for c in numbered[:5]):
             warnings.append("URL numbers align with chapter numbers here — re-verify the offset rule")
 
@@ -230,8 +202,6 @@ class ShapeAAdapter:
     # --- bulk tier ---------------------------------------------------------
 
     def bulk_links(self, fetch: Fetcher, meta: NovelMeta) -> tuple[BulkLink, ...]:
-        """Discover the download links. The per-novel `pass` token in them is opaque:
-        constructing one is not supported, so a landing-page change is a hard failure."""
         landing = meta.extra.get("download_url")
         if not landing:
             return ()
@@ -251,7 +221,7 @@ class ShapeAAdapter:
             tried.append(link.url)
             try:
                 got = self._get(fetch, link.url, referer=referer)
-            except FetchError as e:  # a dead mirror is data: record it, try the next host
+            except FetchError as e:
                 tried[-1] = f"{link.url} ({type(e).__name__})"
                 continue
             if got.status >= 400 or len(got.body) < 512:
@@ -291,8 +261,6 @@ class ShapeAAdapter:
         raise Blocked(tried[-1], None, f"no download link yielded a novel file (tried {len(tried)})")
 
     def bulk_chapters(self, bulk: BulkDownload) -> list[Chapter]:
-        """Bulk split -> Chapter objects in the same shape as chapter() yields, so the
-        cross-check and the reader see one representation from either tier."""
         out: list[Chapter] = []
         for sc in bulk.doc.chapters:
             body, transforms = normalize_body(blocks_from_text(sc.body), self.transforms)
@@ -311,7 +279,7 @@ class ShapeAAdapter:
                         "bulk_marker": sc.marker_line,
                         "bulk_offset": sc.offset,
                         "empty": not body.blocks,
-                        "raw_ref": True,  # bytes are the whole file, stored once per novel
+                        "raw_ref": True,
                     },
                 )
             )

@@ -1,9 +1,4 @@
-"""Model transport against the mock router: preflight gate, key handling, retries.
-
-The gate that matters here is the one the DESIGN insists on: a wrong base URL or a
-missing model must leave the jobs queued with a visible reason — never a silent
-translation somewhere else.
-"""
+"""Model transport against the mock router: preflight gate, key handling, retries."""
 
 from __future__ import annotations
 
@@ -130,10 +125,6 @@ def test_settings_roundtrip_keeps_the_key_out_of_the_database(db, router):
 
 
 # --- reasoning models -----------------------------------------------------------------
-# Measured against the real router on a chapter-length task: with thinking enabled it
-# used 40 000/40 000 output tokens on one chapter and still returned no text, and
-# chat_template_kwargs.thinking_budget was ignored outright. So thinking control is not a
-# nicety here — with thinking on, translation simply does not happen.
 
 
 def _prov(router, **kw) -> Provider:
@@ -150,9 +141,6 @@ def _prov(router, **kw) -> Provider:
     )
 
 
-#: A chapter-length source, not a toy "hi". The behaviour under test (whether reasoning is asked
-#: for, and what happens when it eats the whole answer) depends on how much prompt the budget has
-#: to leave room for, so the fixture looks like the thing the router will really be sent.
 TR_PROMPT = [
     {"role": "system", "content": "Translate the Chinese into English. Keep paragraph structure."},
     {
@@ -169,8 +157,6 @@ def keyed(monkeypatch):
 
 
 def test_nothing_is_turned_off_by_default(router, keyed):
-    """auto is the default: the first ask sends no reasoning knobs at all, because turning
-    the model's thinking off is a capability cut and not this app's call to make."""
     LLM(_prov(router)).chat(TR_PROMPT, max_tokens=100)
     body = router.requests("radiance")[0]["body"]
     assert "enable_thinking" not in body.get("chat_template_kwargs", {})
@@ -205,9 +191,6 @@ def test_thinking_on_never_sends_the_knobs_and_the_failure_names_the_setting(rou
 
 
 def test_the_request_asks_for_everything_the_window_leaves_free(router, keyed):
-    """Sending no max_tokens is not "uncapped" — servers apply a 16-token default of their
-    own. So the ask is named: the advertised window minus a pessimistic prompt estimate,
-    and a named cap from settings wins when the operator writes one."""
     prov = _prov(router)
     llm = LLM(prov)
     llm.chat(TR_PROMPT)
@@ -268,18 +251,15 @@ def test_a_role_can_use_its_own_model(router, monkeypatch):
     llm.chat(msgs(), role="translator", max_tokens=64)
     llm.chat(msgs(), role="reviewer", max_tokens=64)
     llm.chat(msgs(), max_tokens=64)
-    # The wire carries a model and a prompt and nothing else — a router has no idea which role
-    # wrote the prompt — so this is the whole observable: which model each role's call reached.
     asked = [r["model"] for r in router.requests()]
     assert "Qwen4-35B" in asked and "Qwen3.8-27B" in asked, asked
     assert "radiance" in asked, "an unnamed role uses the configured model"
-    # the reviewer's own thinking=off reached the wire, the translator's did not
     bodies = {r["model"]: r["body"] for r in router.requests()}
     assert bodies["Qwen3.8-27B"].get("chat_template_kwargs", {}).get("enable_thinking") is False
     assert "chat_template_kwargs" not in bodies["Qwen4-35B"]
 
 
-def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):  # no network
+def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):
     from app.llm import Provider
 
     p = Provider.from_settings(
@@ -291,11 +271,7 @@ def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):  # no
                 "translator": {"model": "Qwen4-35B", "concurrency": 99, "temperature": 1.7},
                 "reviewr": {"model": "typo"},
                 "fixer": {"model": ""},
-                # not a role any more: no job type and no brief, so `_role_overrides` must drop it
-                # rather than keep a setting that nothing can ever use
                 "synopsis": {"thinking": "sideways", "model": "Qwen4-35B"},
-                # A real role, not a spare name: a final chapter queues a librarian, so a novel whose
-                # filing runs on the expensive model is an operator's mistake, not a mystery.
                 "librarian": {"model": "cheap-librarian"},
             },
         }
@@ -312,9 +288,6 @@ def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):  # no
         "reviewer": "radiance",
         "fixer": "radiance",
         "librarian": "cheap-librarian",
-        # The adapter roles are in this list because every role the operator can set a model for has to
-        # be in it: a drafted adapter is written by one of them, and a role quietly running on the
-        # default model is the bug this function exists to make visible.
         "adapter_drafter": "radiance",
         "adapter_reviewer": "radiance",
     }
@@ -339,9 +312,6 @@ def test_preflight_names_the_role_that_asked_for_a_model_that_is_not_there(route
 
 
 def test_a_bare_model_name_is_a_valid_role_override():
-    """`{"translator": "Qwen4-35B"}` is what anyone editing the settings JSON by hand will
-    write. Requiring the dict form and silently dropping the string would be a trap of the
-    same kind this filter exists to close."""
     from app.llm import Provider
 
     p = Provider.from_settings(
@@ -352,9 +322,6 @@ def test_a_bare_model_name_is_a_valid_role_override():
 
 
 def test_timeout_s_0_means_the_client_never_gives_up():
-    """A model that thinks before it translates can hold a request open for longer than any
-    number this repo would pick, and a client that hangs up mid-answer loses a chapter that
-    was going to answer. 0 means: no client-side bound."""
     import httpx
 
     from app.llm import Provider

@@ -1,12 +1,4 @@
-"""Purging a novel: the one act that destroys stored bytes, so every guard on it is tested here.
-
-The store is immutable while a novel exists, and that is not a rule that can be relaxed — a superseded
-translation and a refused model answer are why a chapter is fixable after the fact. What it can mean is
-that finishing a book lets you take it off the drive, which is what `app/purge.py` is: an archive gate, an
-in-flight refusal, and a deletion that stops short of the things a novel does not own (its site's adapter,
-its site's politeness wait). The tests are written around what must *survive*, because the interesting
-failure of a delete is not that it failed, it is that it succeeded too broadly.
-"""
+"""Purging a novel: the one act that destroys stored bytes, so every guard on it is tested here."""
 
 from __future__ import annotations
 
@@ -18,8 +10,6 @@ from app.store import Store
 
 
 def _run(db, novel_id, chapter_id, job_id, state="done"):
-    """One agent run, written the way the dispatch writes it (a run row outlives the novel's own rows,
-    which is exactly why the purge has to delete it by hand)."""
     db.write(
         "insert or replace into agent_runs(job_id, role, novel_id, chapter_id, state, dispatched_at)"
         " values(?,?,?,?,?,?)",
@@ -29,11 +19,7 @@ def _run(db, novel_id, chapter_id, job_id, state="done"):
 
 @pytest.fixture
 def filled(db, store, chapter):
-    """A novel with a chapter, stored raw + text, a library directory and one agent run.
-
-    Written through the same calls the pipeline uses, so the byte totals the purge reports are for objects
-    that really were put there and not for files this test invented.
-    """
+    """A novel with a chapter, stored raw + text, a library directory and one agent run."""
     novel_id, chapter_id = chapter
     _run(db, novel_id, chapter_id, "0" * 40)
     lib = root_beside(store.root) / f"{novel_id}-novel"
@@ -52,12 +38,7 @@ def _novel_dirs(store: Store, novel_id: int) -> list:
 
 
 def test_a_novel_on_the_shelf_cannot_be_purged(ui_client, db, store, filled):
-    """The archive is what makes a delete button safe to leave in the interface.
-
-    A purge is the only thing in this system that removes bytes somebody paid model hours for, so it is
-    reachable only from a novel the operator has already taken off the shelf. That indirection is not
-    ceremony: it means the destructive control never appears next to a book that is still being read.
-    """
+    """The archive is what makes a delete button safe to leave in the interface."""
     novel_id = filled["novel_id"]
     assert (store.root / "raw" / str(novel_id)).is_dir(), "the fixture really stored something"
     out = ui_client.delete(f"/api/novels/{novel_id}")
@@ -68,12 +49,7 @@ def test_a_novel_on_the_shelf_cannot_be_purged(ui_client, db, store, filled):
 
 
 def test_a_purge_refuses_while_work_is_in_flight(ui_client, db, store, filled):
-    """Rows a worker is about to write into cannot be deleted underneath it.
-
-    `update.sh` already refuses to restage the app while agent runs are open, for the same reason: the
-    guest answers asynchronously, and an answer that arrives at a novel which no longer exists is either a
-    500 or a silent write, neither of which is a thing you want to discover about a delete.
-    """
+    """Rows a worker is about to write into cannot be deleted underneath it."""
     novel_id = filled["novel_id"]
     ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": True})
 
@@ -85,7 +61,6 @@ def test_a_purge_refuses_while_work_is_in_flight(ui_client, db, store, filled):
     assert out.status_code == 409 and "in flight" in out.json()["error"]
     assert repo.get_novel(db, novel_id) is not None, "a refusal changes nothing"
 
-    # the same refusal for a run the guest has not answered yet, which no `claimed` row would show
     jobs.finish(db, int(claimed.id), ok=False, error="parked for the test", park=True)
     db.write(
         "insert into agent_runs(job_id, role, novel_id, state, dispatched_at) values(?,?,?,?,?)",
@@ -124,23 +99,15 @@ def test_purging_reclaims_everything_the_novel_owned(ui_client, db, store, fille
     assert db.conn.execute("select count(*) from chapters where novel_id = ?", (novel_id,)).fetchone()[0] == 0
     assert _novel_dirs(store, novel_id) == [], f"some kind survived: {_novel_dirs(store, novel_id)}"
     assert any("purged novel" in e["message"] for e in db.recent_events(20)), "and the event says so"
-    # events are per-novel and cascade, so the purge row is deliberately not attached to the dead novel
     assert db.conn.execute("select novel_id from events where type = 'purge'").fetchone()[0] is None
 
 
 def test_purging_leaves_alone_what_the_novel_does_not_own(ui_client, db, store, filled):
-    """The interesting failure of a delete is that it succeeds too widely.
-
-    Three things a novel is connected to but does not own: another novel's bytes on the same host, the
-    adapter its run drafted (site knowledge, no novel column on its table, nothing in git), and the
-    politeness ledger (an ask that happened is a fact about the *site*, and wiping it would let delete +
-    re-add become a way to scrape a host faster than the bound allows).
-    """
+    """The interesting failure of a delete is that it succeeds too widely."""
     novel_id = filled["novel_id"]
     other = repo.create_novel(db, "https://shape-a.example/read/11111/", title="another book")
     _digest, other_raw = store.put_raw(other, b"<div>somebody else's book</div>")
 
-    # an adapter drafted by this novel's run: the store path carries the novel id, the table does not
     _ad, adapter_path = store.put_text("adapters", novel_id, "class Site:\n    site_id = 'shape-a'\n")
     db.write(
         "insert into adapters(site_id, adapter_version, hosts_json, state, source, created_at, diff_path)"
@@ -165,12 +132,7 @@ def test_purging_leaves_alone_what_the_novel_does_not_own(ui_client, db, store, 
 
 
 def test_the_library_directory_of_another_novel_is_never_in_range(db, store, filled):
-    """`library_path` comes out of a database row, and a row that lies must not become an `rmtree`.
-
-    The guard is that the directory has to sit directly under the library root *and* be named after the
-    novel being purged. A row pointing at another novel's directory, or at the library root itself, gets no
-    deletion at all — the novel's rows and objects still go, because those are addressed by id.
-    """
+    """`library_path` comes out of a database row, and a row that lies must not become an `rmtree`."""
     novel_id = filled["novel_id"]
     other = repo.create_novel(db, "https://shape-a.example/read/11111/", title="another book")
     assert other != novel_id
@@ -205,11 +167,7 @@ def test_purging_a_novel_with_nothing_stored_still_clears_the_rows(ui_client, db
 
 
 def test_the_store_refuses_to_be_told_to_purge_everything(tmp_path):
-    """`rmtree(store/raw/2)` is one bad argument away from `rmtree(store/raw)`.
-
-    These are the arguments a route could plausibly hand over by accident — a novel id that is a string
-    from JSON, a zero from a missing field, a caller asking for the one kind that is shared across novels.
-    """
+    """`rmtree(store/raw/2)` is one bad argument away from `rmtree(store/raw)`."""
     s = Store.open(tmp_path / "store")
     s.put_raw(7, b"<p>seven</p>")
     for bad in (0, -1, "7", None, True):

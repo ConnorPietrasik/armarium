@@ -1,12 +1,4 @@
-"""Ingest: what happens to a scrape result when it arrives from the VM.
-
-The VM owns fetching (and is the only thing with internet egress). The app owns the
-store and the index, so a submit carries the bytes back and everything downstream —
-revisions, anomalies, the job queue — is derived here, in one place, idempotently.
-
-Idempotence matters more than speed here: a submit may be replayed after a crash, and
-replaying must never duplicate a chapter, a revision or a job.
-"""
+"""Ingest: what happens to a scrape result when it arrives from the VM."""
 
 from __future__ import annotations
 
@@ -23,14 +15,7 @@ from app.store import Store
 
 
 def known_names(db: DB, novel_id: int) -> list[str]:
-    """Every name the library already owns for this novel, terms and aliases together.
-
-    `anomaly.check_name_coverage` asks whether a chapter that mentions nobody in the book is a
-    chapter of this book at all (the site-glitch-that-served-a-different-novel case). The library
-    index is the cache of what the cast files decided, and it is app-side and cheap — the table the
-    names used to come from is gone, and the guest never sees this list anyway: it travels inside the
-    job directory, which the app builds.
-    """
+    """Every name the library already owns for this novel, terms and aliases together."""
     names: list[str] = []
     for row in lib_index.rows(db, novel_id):
         names.append(str(row.get("term") or "").strip())
@@ -47,7 +32,7 @@ class ScrapePayload:
     novel_id: int | None = None
     source_url: str | None = None
     adapter: str | None = None
-    mode: str = "chapters"  # chapters | bulk
+    mode: str = "chapters"
     meta: dict[str, Any] = field(default_factory=dict)
     chapters: list[dict] = field(default_factory=list)
     bulk_b64: str | None = None
@@ -116,13 +101,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
 
     if payload.meta:
         status = payload.meta.get("status")
-        # Ask before telling. The probe just re-read the site's own claim about which book this is, and
-        # `set_novel_meta` below overwrites the stored title with it - so without this comparison a site
-        # that swapped the novel, renamed it, or served an interstitial page instead silently renames the
-        # book on the library card, with no event and nothing for a person to look at. `specs.md` names
-        # "suddenly giving a totally different novel" as one of the three things to catch, and this is the
-        # only point in a visit where the answer is already in hand. The write still happens: a site that
-        # really did rename its book should be reflected, and the flag is what makes it visible.
         drift = anomaly.check_identity(
             {"title": novel["title"], "author": novel["author"]},
             {"title": payload.meta.get("title"), "author": payload.meta.get("author")},
@@ -185,8 +163,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         if raw is not None:
             _, raw_path = store.put_raw(novel_id, raw)
         elif entry.get("raw_ref") and bulk_digest:
-            # Chapters split out of the TXT point at the one stored bulk blob instead of
-            # each keeping their own copy of the same bytes.
             raw_path = str(store.path_for("bulk", novel_id, bulk_digest, "bin.gz"))
 
         tdigest, txtpath = store.put_text("txt", novel_id, text)
@@ -205,12 +181,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         )
         repo.set_current_revision(db, chapter_id, rev_id, content_hash=tdigest, word_count=len(text))
         repo.set_chapter_state(db, chapter_id, "extracted")
-        # Progress this visit = *text that was not already here*. `created` counts new rows, and on a site
-        # whose chapter list the probe already discovered a first crawl creates nothing: the six chapters
-        # it fetched were rows waiting to be filled, and gating the follow-up visit on `created` dead-ended
-        # a real 291-chapter book at six while reporting "this visit added none". A poll that re-fetches a
-        # chapter and gets the same bytes is still not progress, which is why this is a hash comparison and
-        # not a count of what arrived: a chapter re-stored identically must not restart an endless crawl.
         stored += int(had["current_revision"] is None or had["content_hash"] != tdigest)
 
         history = [
@@ -252,7 +222,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
     if payload.pacing:
         db.event("politeness", f"{payload.pacing}", novel_id=novel_id)
 
-    # Where the novel stands now, in the words the library list shows.
     counts = jobs.counts(db)
     pending = counts.get("ready", 0) + counts.get("running", 0)
     rows = db.conn.execute(
@@ -269,32 +238,18 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         progress=f"{total} chapters stored, {done} done, {pending} queued"
         + (f", {parked} parked" if parked else ""),
     )
-    # Nothing this visit complained about, and the row still carries a complaint from an earlier one.
-    # A scrape is the only evidence that an anomaly is over, and without this the badge on the library
-    # card never comes off: `missing_numbers` on a site that lists bonus chapters, or a title the site
-    # later grew a 完结 suffix on, would be reported as a broken book through the rest of its life.
     if not anomalies_seen:
         anomaly.clear(db, novel_id)
 
     db.write("update novels set last_poll = ? where id = ?", (repo.now(), novel_id))
     db.event(
         "scrape",
-        # What the visit *did*, not what the row count looked like. "3 unchanged" was the number of rows
-        # that already existed, and a first crawl of a site whose chapter list the probe already discovered
-        # is three rows that already existed and now hold text — the sentence read as a wasted visit, which
-        # is the same misreading that made the follow-up queue think a 291-chapter book had stalled at six.
         f"submit {payload.mode}: +{created} new row(s), {max(0, stored - created)} chapter(s) got their text, "
         f"{max(0, len(payload.chapters) - stored)} already had this text"
         + (f", {parked} parked" if parked else ""),
         novel_id=novel_id,
     )
 
-    # A capped visit is not a finished book. The first visit is the moment the app learns the site's
-    # own list, so from then on it can say exactly which numbers were offered and which are missing,
-    # and the next visit is an ordinary scrape job the pace gate puts an hour away. Without this a
-    # site with no whole-novel download (a page-per-chapter site: 292 pages, one request each) gets one
-    # batch and then sits in `translating` forever, which reads as a stalled worker instead of as a
-    # book that costs one request per page.
     missing = _still_missing(db, novel_id, payload)
     if missing and stored:
         jobs.enqueue(
@@ -303,16 +258,11 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             novel_id=novel_id,
             payload={
                 "url": novel["url"],
-                # The bare site id, as every dispatch must name it: the submit body carries
-                # `sshuku@1.0.0`, and the guest looks its adapter up by id alone.
                 "adapter": novel["adapter_id"] or (payload.adapter or "").partition("@")[0] or None,
                 "mode": "chapters",
                 "chapters": missing,
             },
         )
-        # One row, both facts: *why* this visit ended (page cap or time budget, in the guest's own
-        # words) and *what happens next*. "291 chapters missing" with no reason beside it reads like a
-        # bug in the fetch, and the fetch was simply told to stop while it was being polite.
         stopped = str(payload.meta.get("visit_stopped") or "")
         db.event(
             "scrape",
@@ -322,8 +272,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             novel_id=novel_id,
         )
     elif missing:
-        # This visit added nothing and the list still says there is more. Re-queueing would be a loop
-        # with an hour between iterations, so the book waits for a person instead.
         db.event(
             "scrape",
             f"{len(missing)} chapter(s) still missing and this visit stored no text; nothing queued - "
@@ -344,12 +292,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
 
 
 def _still_missing(db: DB, novel_id: int, payload: ScrapePayload) -> list[int]:
-    """Chapter numbers the site lists that this novel does not have yet.
-
-    Only a `chapters` submit can be partial: a bulk submit arrives with the whole file, and the list
-    it carries is the list that was just stored. The answer is ordered, because it doubles as the
-    chapter list of the follow-up dispatch and a page fetch should walk the book forwards.
-    """
+    """Chapter numbers the site lists that this novel does not have yet."""
     listed = payload.meta.get("chapters_list") or []
     if str(payload.mode) != "chapters" or not listed:
         return []
