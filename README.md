@@ -57,9 +57,9 @@ The app has not been run behind Traefik or Authelia (the scripts in `deploy/port
 ```
 make venv        # creates .venv
 make check       # check that no contract is violated
-make test        # 309 tests that don’t require VM, model or network
+make test        # 349 tests that don’t require VM, model or network
 make test-live   # needs ARMARIUM_LIVE=1 plus a booted guest and a real router; never part of `make test`
-make integration # 301 tests that don’t require VM, model or network (mock site, mock router, mock VM)
+make integration # 328 tests that don’t require VM, model or network (mock site, mock router, mock VM)
 make lint        # python lint
 make doctor-local  # checks things locally that don’t require server/VM/model access
 ```
