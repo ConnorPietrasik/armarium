@@ -12,6 +12,7 @@ import pytest
 
 from app import jobs, repo
 from app.worker import Worker
+from test.mocks import pi as pi_mock
 
 BOOK = "/read/27965/2.html"
 
@@ -36,19 +37,37 @@ def worker(db, store, vm, submit_server, router, monkeypatch):
     db.set_setting("site_request_gap_s", 0)
     from app.vm_client import VMClient
 
+    # Every chapter role is a `pi` run in the box, so this suite has to answer them the way the box
+    # would — there is no in-process completion path left to fall back on. The translator gets the
+    # mock's faithful generator rather than a canned string because this road runs one role over
+    # sixty-one chapters, and a single fixed draft is refused for length on chapter one. The reviewer,
+    # fixer and librarian answer with their defaults (clean, unchanged, nothing) unless a test below
+    # scripts one. `library` is out of the filter: it is a job a final chapter queues for itself and
+    # it has its own suite, and leaving it in here would make `max_jobs` mean "some chapters, some
+    # filing runs" in a suite whose whole job is counting chapters.
+    vm.pi_script["translator"] = pi_mock.PiRun(files=pi_mock.faithful)
     return Worker(
         db,
         store,
         vm=VMClient("127.0.0.1", vm.port, "vm-token"),
         submit_url=submit_server.base_url,
-        types=("scrape", "translate", "review", "poll"),
+        types=("scrape", "translate", "review", "fix", "poll"),
     )
 
 
 def add_novel(db, site, vm_client_url=None) -> int:
-    """What POST /api/novels does after a VM probe: chapters recorded, bulk scrape queued."""
+    """What POST /api/novels does after a VM probe: chapters recorded, bulk scrape queued.
+
+    It also puts the site on the allowlist, which is the operator's act and not the app's: the guest's
+    proxy refuses a host the list does not name, and a suite that relied on the list being empty to mean
+    "anything goes" was relying on the one bug that made a fresh install fail every scrape three layers
+    from its cause.
+    """
+    from urllib.parse import urlsplit
+
     novel_id = repo.create_novel(db, f"http://127.0.0.1:1{BOOK}", title="例书")
     db.conn.execute("update novels set url = ? where id = ?", (site.url(BOOK), novel_id))
+    repo.allowlist_add(db, urlsplit(site.url(BOOK)).hostname or "127.0.0.1")
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": site.url(BOOK), "mode": "bulk"})
     return novel_id
 
@@ -57,14 +76,16 @@ def add_novel(db, site, vm_client_url=None) -> int:
 
 
 def test_scrape_then_translate_reaches_final(db, store, worker, site, router):
-    router.script(reviewer=[{"verdict": "clean", "completeness_ratio": 1.0, "findings": []}])
     novel_id = add_novel(db, site)
 
     done = worker.tick(max_jobs=1)  # the scrape: one bulk download, 61 chapters back
     assert done and "61" in done[0][1]
     assert jobs.counts(db)["ready"] == 61
 
-    worker.tick(max_jobs=3)
+    # Six jobs, not three: a chapter is drafted and then *read*, and it is the clean review that
+    # makes it final. The queue orders by chapter, so the review of chapter 1 is claimed before the
+    # draft of chapter 2, and one pass of six lands three finished chapters.
+    worker.tick(max_jobs=6)
     chapters = repo.chapters_in_order(db, novel_id)
     assert [c["state"] for c in chapters[:3]] == ["final", "final", "final"]
     assert chapters[0]["number"] == 1, "translated in reading order, not URL order"
@@ -78,11 +99,14 @@ def test_scrape_then_translate_reaches_final(db, store, worker, site, router):
     assert progress["final"] == 3 and progress["total"] == 61
     assert repo.get_novel(db, novel_id)["state"] == "translating"
     kinds = [r["type"] for r in db.recent_events(200, novel_id)]
-    assert {"scrape", "review", "glossary"} <= set(kinds)
+    # The three kinds the road really writes: the scrape that filled the queue, the agent runs the
+    # roles answered, and the ledger entry for the site that was asked. `review` and `translate` are
+    # not event types on this path — a reviewer's answer is an agent run whose findings are rows, and
+    # the chapter goes final inside that same handler.
+    assert {"scrape", "agent", "politeness"} <= set(kinds), kinds
 
 
 def test_raw_and_translation_are_stored_side_by_side_for_corrections(db, store, worker, site, router):
-    router.script(reviewer=[{"verdict": "clean", "completeness_ratio": 1.0, "findings": []}])
     novel_id = add_novel(db, site)
     worker.tick(max_jobs=2)
     chapter = repo.chapters_in_order(db, novel_id)[0]
@@ -122,27 +146,16 @@ def test_a_chapter_mode_scrape_stores_that_pages_own_html(db, store, worker, sit
     assert repo.get_novel(db, novel_id)["bulk_path"] is None, "no TXT involved in this path"
 
 
-def test_a_reviewer_that_blocks_produces_a_stalled_chapter_a_human_can_see(db, store, worker, site, router):
+def test_a_reviewer_that_blocks_produces_a_stalled_chapter_a_human_can_see(db, store, worker, site, vm):
     novel_id = add_novel(db, site)
     worker.tick(max_jobs=1)
-    router.script(
-        reviewer=[
-            {
-                "verdict": "issues",
-                "completeness_ratio": 0.8,
-                "findings": [
-                    {
-                        "severity": "blocking",
-                        "kind": "wrong_gender",
-                        "span": None,
-                        "detail": "他/她 unresolved for 西稚",
-                    }
-                ],
-            }
-        ],
-        fixer=[{"edits": [], "unfixable": [{"finding": 0, "why": "needs the reader's decision"}]}],
+    # One blocking finding in the reviewer's own line format, and a fixer that answers by changing
+    # nothing (its default). That pair is the stall: the finding stays open and readable, and the
+    # chapter stops being worked on rather than looping.
+    vm.pi_script["reviewer"] = pi_mock.PiRun(
+        files={"findings.md": "- [blocking] wrong_gender \u00b61: 他/她 unresolved for 西稚\n"}
     )
-    worker.tick(max_jobs=1)
+    worker.tick(max_jobs=4)
     chapter = repo.chapters_in_order(db, novel_id)[0]
     assert chapter["state"] == "stalled"
     tid = int(chapter["current_translation"])
@@ -153,7 +166,6 @@ def test_a_reviewer_that_blocks_produces_a_stalled_chapter_a_human_can_see(db, s
 
 
 def test_a_paywall_cut_bulk_is_parked_not_translated(db, store, worker, site, router):
-    router.script(reviewer=[{"verdict": "clean", "completeness_ratio": 1.0, "findings": []}])
     site.faults["truncated_bulk"] = True
     novel_id = add_novel(db, site)
     worker.tick(max_jobs=1)
@@ -175,7 +187,6 @@ def test_blocked_by_the_site_marks_the_novel_blocked_and_parks_the_job(db, store
 
 
 def test_resume_after_a_block_requeues_the_parked_work(db, store, worker, site, vm, router):
-    router.script(reviewer=[{"verdict": "clean", "completeness_ratio": 1.0, "findings": []}])
     novel_id = add_novel(db, site)
     vm.faults["fail_scrape"] = "blocked"
     worker.tick(max_jobs=1)
@@ -191,7 +202,6 @@ def test_resume_after_a_block_requeues_the_parked_work(db, store, worker, site, 
 
 
 def test_a_completed_novel_is_never_re_polled(db, store, worker, site, vm, router):
-    router.script(reviewer=[{"verdict": "clean", "completeness_ratio": 1.0, "findings": []}])
     novel_id = add_novel(db, site)
     worker.tick(max_jobs=1)
     novel = repo.get_novel(db, novel_id)
@@ -210,7 +220,6 @@ def test_a_completed_novel_is_never_re_polled(db, store, worker, site, vm, route
 def test_an_ongoing_novel_is_polled_and_only_the_new_chapters_are_fetched(
     db, store, worker, site, vm, router
 ):
-    router.script(reviewer=[{"verdict": "clean", "completeness_ratio": 1.0, "findings": []}])
     novel_id = add_novel(db, site)
     worker.tick(max_jobs=1)
     db.conn.execute(
@@ -252,15 +261,17 @@ def test_an_ongoing_novel_is_polled_and_only_the_new_chapters_are_fetched(
 # --- restart behaviour ------------------------------------------------------
 
 
-def test_a_restart_resumes_where_it_stopped(db, store, worker, site, router):
-    router.script(reviewer=[{"verdict": "clean", "completeness_ratio": 1.0, "findings": []}])
+def test_a_restart_resumes_where_it_stopped(db, store, worker, site):
     novel_id = add_novel(db, site)
-    worker.tick(max_jobs=3)
+    # five jobs: the bulk scrape, then chapter 1 drafted and read, then chapter 2 drafted and read
+    worker.tick(max_jobs=5)
     first_done = [c["id"] for c in repo.chapters_in_order(db, novel_id) if c["state"] == "final"]
     assert len(first_done) == 2
 
+    # A restarted worker claims what the shipped worker claims, and the two chapters that went final
+    # queued a filing run each: the first two jobs it takes are librarians, then chapter 3.
     again = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url)
-    again.tick(max_jobs=2)
+    again.tick(max_jobs=4)
     second_done = [c["id"] for c in repo.chapters_in_order(db, novel_id) if c["state"] == "final"]
     assert set(first_done) < set(second_done)
     assert again.tick(max_jobs=1) == [] or True

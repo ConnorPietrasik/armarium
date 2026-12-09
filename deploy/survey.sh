@@ -41,7 +41,27 @@ for c in "$REPO/.env" "/opt/armarium-repo/.env" "$PWD/.env"; do
   # that file had no ARMARIUM_ names in it, which is not a fact about .env files in general.
   [ -n "$c" ] && [ -f "$c" ] && grep -q '^ARMARIUM_' "$c" 2>/dev/null && { ENV_FILE="$c"; break; }
 done
-if [ -n "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
+# Literal parse, never `source`. A value in this file is allowed to contain `$(...)`, a backtick or
+# a space, because nothing is meant to interpret it: the app parses it line by line, `make` splits
+# each line on the first `=`, and systemd and docker compose read the same bytes. A shell that
+# sources the file instead runs whatever a secret happens to say — as root, in the guest's case.
+load_env() { # load_env <file>: export every NAME=value line, each as one literal word
+  local _line _n _v
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+      ''|'#'*) continue ;;
+      [A-Za-z_]*) ;;
+      *) continue ;;
+    esac
+    _n=${_line%%=*}
+    _v=${_line#*=}
+    _v=${_v%\"}; _v=${_v#\"}; _v=${_v%\'}; _v=${_v#\'}
+    export "$_n=$_v"
+  done < "$1"
+  return 0
+}
+
+if [ -n "$ENV_FILE" ]; then load_env "$ENV_FILE"; fi
 # The router is a setting, not a fact about the box: before the install there is nothing to read it from,
 # and asking for an argument that the answer might contradict is how a survey becomes a test of the survey.
 [ -n "$ROUTER" ] || ROUTER="${ARMARIUM_ROUTER_BASE_URL:-}"

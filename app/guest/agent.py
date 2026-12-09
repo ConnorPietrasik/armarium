@@ -493,11 +493,19 @@ class Guest:
 
     def fetcher(self) -> HttpFetcher:
         """Every request this guest makes goes through here: allowlist first, proxy second,
-        and the firewall behind both."""
+        and the firewall behind both.
+
+        Deny-by-default. An empty allowlist is not "no restriction": it is "nothing has been pushed
+        to this box", which is exactly what a rebuilt or rebooted guest looks like, because
+        /var/lib/armarium is tmpfs and the file is seeded empty by the build. The proxy reads that
+        absence as deny, so this layer has to read it the same way — two layers that answer the same
+        question differently is how one broken layer becomes an open box.
+        """
         allow = tuple(self.allowlist)
         if not allow and self.site_base:
+            # dev/test only: the mock site is served on a laptop port and has no pushed allowlist
             allow = (scrape_contract.host_of(self.site_base),)
-        return HttpFetcher(allowlist=allow, proxy=self.proxy)
+        return HttpFetcher(allowlist=allow, proxy=self.proxy, enforce=True)
 
     # --- the four endpoints ------------------------------------------------
 

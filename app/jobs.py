@@ -38,6 +38,9 @@ READING_PRIORITY = 0
 DEFAULT_PRIORITY = 5
 # How far ahead of the reader's position the same novel keeps its boost.
 AHEAD_OF_READER = 3
+# What an archived novel's parked jobs say in `last_error`, and the only thing `requeue_archived`
+# matches on. A prefix rather than a lookup table so the reason stays readable in the operations view.
+ARCHIVED_PREFIX = "archived:"
 
 
 @dataclass(frozen=True)
@@ -230,11 +233,56 @@ def park(db: DB, job_id: int, reason: str) -> None:
     )
 
 
+def park_ready_for_novel(db: DB, novel_id: int, reason: str) -> int:
+    """Park what is waiting for one novel, and nothing that is in flight.
+
+    Archiving a novel must not throw away work that is already being paid for, so `claimed` rows are left
+    alone: the worker finishes them and posts them home as usual. What this stops is the work that has not
+    started, which is the only kind an archive can still prevent.
+    """
+    return db.changed(
+        "update jobs set state = 'parked', claimed_by = null, finished_at = ?, last_error = ? "
+        "where novel_id = ? and state = 'ready'",
+        (now(), reason[:400], novel_id),
+    )
+
+
+def requeue_archived(db: DB, novel_id: int) -> int:
+    """Un-do exactly what `park_ready_for_novel` did for an archive, and no more.
+
+    `requeue_failed` would also wake jobs a reviewer parked as unfixable, and a chapter that stalled on a
+    blocking finding restarting itself because somebody un-archived the novel is a surprise nobody asked
+    for. So the match is on the reason this module writes, not on the state alone.
+    """
+    return db.changed(
+        "update jobs set state = 'ready', claimed_by = null, finished_at = null, last_error = null, "
+        "not_before = null where novel_id = ? and state = 'parked' and last_error like ?",
+        (novel_id, f"{ARCHIVED_PREFIX}%"),
+    )
+
+
 def release_stale(db: DB, older_than_s: float) -> int:
     return db.changed(
         "update jobs set state = 'ready', claimed_by = null, not_before = null "
         "where state = 'claimed' and claimed_at < ?",
         (now() - older_than_s,),
+    )
+
+
+def release_claims_by(db: DB, claimed_by: str) -> int:
+    """Give back the jobs *this* worker was holding when it last died.
+
+    `release_stale` waits an hour, and rightly so: a job in flight is a job somebody is paying for, and
+    a second worker taking it over while the first is still running would pay twice. But the process
+    that claimed them is gone and `claimed_by` names it, so a restart does not have to wait out the
+    hour for its own rows. Without this, a deploy that happened mid-chapter left the queue looking busy
+    and running nothing for an hour, which reads as a hung system and invites exactly the manual
+    `requeue_failed` that double-translates a chapter.
+    """
+    return db.changed(
+        "update jobs set state = 'ready', claimed_by = null, not_before = null "
+        "where state = 'claimed' and claimed_by = ?",
+        (claimed_by,),
     )
 
 
@@ -303,11 +351,13 @@ POLL_INTERVAL_S = 24 * 3600  # the daily re-poll, for ongoing novels only
 
 def poll_due(db: DB, *, interval: int = POLL_INTERVAL_S, ts: float | None = None) -> list[sqlite3.Row]:
     """Novels the site might have added a chapter to. A completed novel is never in this
-    list: bulk-once, and it is only re-scraped when someone clicks it."""
+    list: bulk-once, and it is only re-scraped when someone clicks it. Nor is an archived one:
+    taking a novel off the shelf is how the operator says "stop asking that site about this"."""
     now = ts if ts is not None else time.time()
     return list(
         db.conn.execute(
-            "select * from novels where complete = 0 and state not in ('paused', 'blocked') "
+            "select * from novels where complete = 0 and archived = 0 "
+            "and state not in ('paused', 'blocked') "
             "and (last_poll is null or last_poll < ?) order by coalesce(last_poll, created_at)",
             (now - interval,),
         )

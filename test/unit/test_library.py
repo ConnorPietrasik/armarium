@@ -1,30 +1,31 @@
-"""The library: entries as files, the index as a cache, and the rules that keep an agent honest."""
+"""The library: entries as files, the index as a cache, and the rules that keep an agent honest.
+
+There is no name table any more, which is what these tests are for: the files hold the decisions,
+the index is a cache rebuilt from them, and nothing here needs a second place a name can live.
+"""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
-from app import repo
+from app.db import DB
 from app.env import Config
-from app.library import entries
+from app.library import entries, migrate
 from app.library import index as lib_index
 from app.library.entries import (
     AGENT_SLOTS,
     SLOT_WORDS,
     Entry,
     EntryError,
-    has_human_prose,
-    merge_fields,
     patch,
     read,
     serialize,
     slug_of,
     write,
 )
-from app.library.export import export_main, export_novel, import_novel
 from app.library.layout import Library, LibraryPath, for_novel, root_for
+from app.library.reconcile import main as reconcile_main
+from app.library.reconcile import rebuild_novel
 
 
 @pytest.fixture
@@ -143,42 +144,6 @@ def test_a_write_that_races_a_human_is_refused(lib):
     with pytest.raises(EntryError, match="changed since it was read"):
         patch(path, expect=digest, gender="female")
     assert read(path)[0].role == "senior disciple"
-
-
-def test_merging_knowledge_adds_and_never_erases():
-    """What the librarian is allowed to do: accumulate. Aliases union, an empty proposal cannot
-    blank a known field, prose appends, counters add."""
-    old = Entry(
-        term="吴敏",
-        target="Wu Min",
-        aliases=("Min",),
-        gender="female",
-        role="classmate",
-        body="Tall.",
-        mentions=9,
-    )
-    new = Entry(
-        term="吴敏",
-        target="",
-        aliases=("Fat Girl",),
-        gender="unknown",
-        role="",
-        body="Likes instant noodles.",
-        mentions=4,
-        first_seen=7,
-    )
-    merged = merge_fields(old, new)
-    assert merged.target == "Wu Min" and merged.gender == "female" and merged.role == "classmate"
-    assert merged.aliases == ("Min", "Fat Girl")
-    assert merged.body == "## who\nTall.\n\nLikes instant noodles.", "prose with no section goes to who"
-    assert merge_fields(merged, new).body == merged.body, "and saying it again does not say it twice"
-    assert merged.mentions == 13 and merged.first_seen == 7
-    assert merged.slug == old.slug
-
-
-def test_a_gender_known_later_replaces_unknown():
-    merged = merge_fields(Entry(term="甲", gender="unknown"), Entry(term="甲", gender="male"))
-    assert merged.gender == "male"
 
 
 # --- the index --------------------------------------------------------------
@@ -300,71 +265,120 @@ def test_writing_through_the_library_is_atomic(lib):
     assert not list(lib.synopsis_dir.glob("*.tmp")), "a temp file left behind means a crash mid-write"
 
 
-# --- moving the table into files --------------------------------------------
+# --- the files are the only place a name lives --------------------------------
 
 
-def two_names(db, novel):
-    repo.upsert_glossary(
-        db, novel, "西稚", target="Xi Zhi", aliases=["Xizhi"], gender="female", role="classmate"
+def two_names(cfg, novel) -> Library:
+    """A novel with a cast: two entry files and the index rows that cache them.
+
+    This helper used to fill a `glossary` table, and the tests around it watched names cross from
+    the table into files. The table is deleted, so the fixture writes what a librarian or a human
+    writes now, and what is under test is the card and its row in the cache.
+    """
+    lib = for_novel(cfg, int(novel), title="例书")
+    lib.ensure()
+    db = DB.open(cfg.db_path)
+    for entry in (
+        Entry(
+            term="西稚",
+            target="Xi Zhi",
+            aliases=("Xizhi",),
+            gender="female",
+            role="classmate",
+            body="## who\nRoommate. The one who laughs first.",
+        ),
+        Entry(
+            term="明野",
+            target="Ming Ye",
+            gender="male",
+            body="## who\nThe protagonist. Never, ever she.",
+        ),
+    ):
+        digest = write(lib.entry_path(entry.slug), entry)
+        lib_index.sync(db, int(novel), entry, digest=digest, path=str(lib.entry_path(entry.slug)))
+    return lib
+
+
+def test_rebuild_is_idempotent_and_a_decision_survives_it(cfg, novel):
+    """The rebuild runs before every dispatch, so running it twice must write no bytes, and a
+    decided field must not move because a stale cache row said something else."""
+    lib = two_names(cfg, novel)
+    db = DB.open(cfg.db_path)
+    first = rebuild_novel(db, lib)
+    assert first["entries"] == 2 and first["broken"] == [] and first["stale_removed"] == []
+    before = lib.entry_path("明野").read_text(encoding="utf-8")
+    assert "The protagonist" in before
+
+    again = rebuild_novel(db, lib)
+    assert again["entries"] == 2 and again["stale_removed"] == []
+    patch(
+        lib.entry_path("西稚"),
+        force=True,
+        locked=["gender"],
+        body="Roommate. Decided: she.\n",
     )
-    repo.upsert_glossary(
-        db, novel, "明野", target="Ming Ye", gender="male", notes="The protagonist. Never, ever she."
+    third = rebuild_novel(db, lib)
+    assert third["entries"] == 2
+    assert lib.entry_path("明野").read_text(encoding="utf-8") == before, "a rebuild writes nothing"
+    assert read(lib.entry_path("西稚"))[0].locked == ("gender",)
+    assert "Decided: she" in lib.entry_path("西稚").read_text(encoding="utf-8")
+
+
+def test_rebuild_reports_an_entry_it_cannot_read(cfg, novel):
+    """An invisible name is how a novel loses consistency, so an unreadable file is named and the
+    run fails: the count of the good ones is not allowed to be the whole report."""
+    lib = two_names(cfg, novel)
+    (lib.cast_dir / "西稚.md").write_text("target: [unclosed\n", encoding="utf-8")
+    out = rebuild_novel(DB.open(cfg.db_path), lib)
+    assert out["entries"] == 1
+    assert len(out["broken"]) == 1 and "西稚.md" in out["broken"][0]
+
+
+def test_a_row_with_no_file_behind_it_is_dropped_not_invented(cfg, novel):
+    """Files in, rows out — the one direction that is allowed. A deleted card means the name is
+    gone, and the cache must stop telling chapters otherwise."""
+    lib = two_names(cfg, novel)
+    db = DB.open(cfg.db_path)
+    lib.entry_path("明野").unlink()
+    out = rebuild_novel(db, lib)
+    assert out["entries"] == 1 and out["stale_removed"] == ["明野"]
+    assert [r["term"] for r in lib_index.rows(db, lib.novel_id)] == ["西稚"]
+
+
+def test_the_migrate_bridge_gives_a_legacy_row_a_card_and_then_refuses_to_drop_it(cfg, novel):
+    """A database that predates the library still has a `glossary` table with names in it.
+
+    `--import` gives each row a card; `--retire` refuses while a row has no card, because "the
+    migration just worked" on the machine it was written on is how a name decided in October
+    disappears in December.
+    """
+    lib = for_novel(cfg, int(novel), title="例书")
+    lib.ensure()
+    db = DB.open(cfg.db_path)
+    db.conn.execute(
+        "create table glossary (novel_id integer, term text, target text, aliases_json text,"
+        " gender text, role text, notes text, locked integer, gender_evidence_chapter integer,"
+        " source text)"
     )
-    return db
-
-
-def test_export_is_idempotent_and_cannot_launder_a_decision(cfg, lib, db):
-    """Export runs after every chapter without ceremony, so running it twice must be a no-op, and a
-    decision must not be beatable by writing the new value into the table and running the export."""
-    two_names(db, lib.novel_id)
-    first = export_novel(db, lib)
-    assert (first["created"], first["updated"], first["unchanged"]) == (2, 0, 0)
-    assert "The protagonist" in lib.entry_path("明野").read_text(encoding="utf-8")
-
-    second = export_novel(db, lib)
-    assert (second["created"], second["updated"], second["unchanged"]) == (0, 0, 2)
-
-    path = lib.entry_path("西稚")
-    patch(path, force=True, locked=["gender"], body="Roommate. Decided: she.\n")
-    third = export_novel(db, lib)
-    assert third["created"] == 0 and third["updated"] == 0 and third["unchanged"] == 2
-    assert "Decided: she" in path.read_text(encoding="utf-8")
-
-
-def test_export_records_the_gender_evidence_a_human_needs(cfg, lib, db):
-    repo.upsert_glossary(db, lib.novel_id, "西稚", target="Xi Zhi", gender="female")
-    db.conn.execute("update glossary set gender_evidence_chapter = 7 where term = '西稚'")
+    db.conn.execute(
+        "insert into glossary values (1, '青云宗', 'Qingyun Sect', "
+        "'[\"\u9752\u4e91\u95e8\"]', 'unknown', 'sect', 'On the mountain.', 1, 4, 'user')"
+    )
     db.conn.commit()
-    export_novel(db, lib)
-    body = lib.entry_path("西稚").read_text(encoding="utf-8")
-    assert "Gender evidence: chapter 7" in body
+    assert migrate.pending(db) == {int(novel): 1}
 
+    refused = migrate.retire(db, cfg)
+    assert not refused["ok"] and "--import" in refused["reason"], "a name with no card is not dropped"
 
-def test_the_files_round_trip_back_into_the_table(cfg, lib, db):
-    two_names(db, lib.novel_id)
-    export_novel(db, lib)
-    db.conn.execute("delete from glossary where novel_id = ?", (lib.novel_id,))
-    db.conn.commit()
-    out = import_novel(db, lib)
-    assert out["imported"] == 2
-    rows = {r["term"]: dict(r) for r in repo.glossary_rows(db, lib.novel_id)}
-    assert rows["西稚"]["target"] == "Xi Zhi" and rows["西稚"]["gender"] == "female"
-    assert "protagonist" in rows["明野"]["notes"].lower()
-    assert "Xizhi" in rows["西稚"]["aliases_json"]
+    out = migrate.import_novel(db, lib)
+    assert (out["created"], out["kept"]) == (1, 0)
+    text = lib.entry_path("青云宗").read_text(encoding="utf-8")
+    assert "On the mountain." in text and "locked: [target" in text, "a decided row stays decided"
+    # the alias that names the same sect is owned by this card, so it can never be a second file
+    assert lib_index.claims(DB.open(cfg.db_path), int(novel), ["青云门"]) == {"青云门": "青云宗"}
 
-
-def test_a_locked_entry_comes_back_as_the_operators_own(cfg, lib, db):
-    """Importing a locked file writes it as `source: user, locked: 1`, which is the existing
-    pipeline's way of saying the machine may not overwrite this."""
-    two_names(db, lib.novel_id)
-    export_novel(db, lib)
-    patch(lib.entry_path("明野"), force=True, locked=["gender"])
-    db.conn.execute("delete from glossary where novel_id = ?", (lib.novel_id,))
-    db.conn.commit()
-    import_novel(db, lib)
-    row = repo.glossary_rows(db, lib.novel_id)
-    mine = [dict(r) for r in row if r["term"] == "明野"][0]
-    assert mine["locked"] == 1 and mine["source"] == "user"
+    assert migrate.retire(db, cfg)["ok"], "the table is empty of names now, so it may go"
+    assert migrate.pending(DB.open(cfg.db_path)) == {}
 
 
 def test_the_library_path_follows_the_database_not_the_title(cfg):
@@ -400,46 +414,46 @@ def test_a_decided_field_still_answers_to_the_human_who_decided_it(lib):
 # --- the operator command ----------------------------------------------------
 
 
-def test_the_cli_exports_every_novel_and_says_what_it_wrote(monkeypatch, db, novel, cfg, capsys):
-    """`python -m app.library.export --all` is the operator's command, so its exit codes and its
+def test_the_cli_rebuilds_every_novel_and_says_what_it_read(monkeypatch, novel, cfg, capsys):
+    """`python -m app.library.reconcile --all` is the operator's command, so its exit codes and its
     account of what it touched are behaviour, not decoration."""
-    two_names(db, novel)
+    lib = two_names(cfg, novel)
     monkeypatch.setenv("ARMARIUM_DB", cfg.db_path)
     monkeypatch.setenv("ARMARIUM_STORE", cfg.store_root)
-    monkeypatch.setenv("ARMARIUM_LIBRARY", str(Path(cfg.store_root).parent / "library"))
-    assert export_main(["--all"]) == 0
+    monkeypatch.setenv("ARMARIUM_LIBRARY", str(lib.root.parent))
+    assert reconcile_main(["--all"]) == 0
     printed = capsys.readouterr().out
-    assert "2 created" in printed and "0 kept as decided" in printed
-    assert (Path(cfg.store_root).parent / "library" / "1-例书" / "cast" / "西稚.md").exists()
+    assert f"{lib.novel_id}: 2 entries" in printed and "cache agrees with the files" in printed
 
     capsys.readouterr()
-    assert export_main(["--novel", "1"]) == 0
-    assert "2 unchanged" in capsys.readouterr().out, "the second run changes nothing"
+    assert reconcile_main(["--novel", str(novel)]) == 0
+    assert "2 entries" in capsys.readouterr().out, "the second run says the same thing, changes nothing"
 
 
-def test_the_cli_refuses_without_the_paths_it_needs(monkeypatch, cfg, capsys):
+def test_the_cli_fails_loudly_on_an_unreadable_entry(monkeypatch, novel, cfg, capsys):
+    lib = two_names(cfg, novel)
+    (lib.cast_dir / "西稚.md").write_text("target: [unclosed\n", encoding="utf-8")
+    monkeypatch.setenv("ARMARIUM_DB", cfg.db_path)
+    monkeypatch.setenv("ARMARIUM_STORE", cfg.store_root)
+    monkeypatch.setenv("ARMARIUM_LIBRARY", str(lib.root.parent))
+    assert reconcile_main(["--all"]) == 1
+    err = capsys.readouterr().err
+    assert "unreadable" in err and "西稚.md" in err
+
+
+def test_the_cli_refuses_without_the_paths_it_needs(monkeypatch, capsys):
     monkeypatch.delenv("ARMARIUM_DB", raising=False)
     monkeypatch.delenv("ARMARIUM_STORE", raising=False)
-    assert export_main(["--all"]) == 2
+    assert reconcile_main(["--all"]) == 2
     assert "ARMARIUM_DB" in capsys.readouterr().err
 
 
-def test_the_cli_says_so_when_there_is_nothing_to_do(monkeypatch, db, cfg, capsys):
+def test_the_cli_says_so_when_there_is_nothing_to_do(monkeypatch, cfg, capsys):
     monkeypatch.setenv("ARMARIUM_DB", cfg.db_path)
     monkeypatch.setenv("ARMARIUM_STORE", cfg.store_root)
-    assert export_main(["--all"]) == 1
+    DB.open(cfg.db_path)
+    assert reconcile_main(["--all"]) == 1
     assert "no novels" in capsys.readouterr().err
-
-
-def test_the_cli_imports_files_back(monkeypatch, db, novel, cfg, capsys):
-    two_names(db, novel)
-    monkeypatch.setenv("ARMARIUM_DB", cfg.db_path)
-    monkeypatch.setenv("ARMARIUM_STORE", cfg.store_root)
-    monkeypatch.setenv("ARMARIUM_LIBRARY", str(Path(cfg.store_root).parent / "library"))
-    export_main(["--all"])
-    capsys.readouterr()
-    assert export_main(["--all", "--import"]) == 0
-    assert "2 row(s)" in capsys.readouterr().out
 
 
 # --- sections, budgets, and what a lock actually covers ----------------------
@@ -499,36 +513,6 @@ def test_only_a_human_changes_what_is_decided(lib):
     with pytest.raises(EntryError, match="not a lockable field"):
         patch(path, force=True, locked=["genger"])
     assert read(path)[0].locked == ("gender",)
-
-
-def test_keep_locked_reports_rather_than_silently_choosing(cfg, lib, db):
-    """A table and a file that disagree about a decided field is something the operator should see.
-    The file wins, and says so — which is the whole reason a lock cannot be laundered by writing the
-    new spelling into the table and running the export."""
-    two_names(db, lib.novel_id)
-    export_novel(db, lib)
-    patch(lib.entry_path("明野"), force=True, locked=["target"], target="Ming Ye")
-    repo.upsert_glossary(db, lib.novel_id, "明野", target="Min-Yeh", gender="male", role="The protagonist.")
-    out = export_novel(db, lib)
-    assert read(lib.entry_path("明野"))[0].target == "Ming Ye", "the decision held"
-    assert out["decided"] == ["明野"] and len(out["conflicts"]) == 1
-    assert "target is decided as 'Ming Ye'" in out["conflicts"][0]
-
-    # and a merge never rewrites a field the file already has, decided or not: the file is the
-    # truth now, and export only adds to it
-    repo.upsert_glossary(db, lib.novel_id, "明野", target="Ming Ye", gender="male", role="cat")
-    assert read(lib.entry_path("明野"))[0].role == "The protagonist."
-
-
-def test_merging_prose_does_not_drop_a_humans_other_sections():
-    """The preamble may be converted into `## who` — it is prose about the person, and no librarian
-    can write a preamble — but a section a human added beside it is not collateral."""
-    old = Entry(term="吴敏", target="Wu Min", body="Written by hand.\n\n## habits\nTall, quiet.")
-    merged = merge_fields(old, Entry(term="吴敏", body="Likes instant noodles."))
-    assert "Tall, quiet." in merged.slot("habits")
-    assert "Written by hand." in merged.slot("who") and "instant noodles" in merged.slot("who")
-    assert merged.body.count("## habits") == 1
-    assert merge_fields(merged, Entry(term="吴敏", body="Likes instant noodles.")).body == merged.body
 
 
 def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
@@ -598,42 +582,6 @@ def test_two_surface_forms_of_one_name_cannot_become_two_entries(db, novel, lib)
     }
     assert lib_index.claims(db, novel, ["青云宗"], except_slug="青云宗") == {}
     assert lib_index.claims(db, novel, ["落霞谷"]) == {}
-
-
-def test_a_merge_reaches_the_file_when_nobody_decided_the_field(cfg, lib, db):
-    """A lock protects one field; it is not an excuse to discard the whole merge.
-
-    `keep_locked` used to hand back the old entry whenever nothing was locked, so an unlocked entry
-    never gained an alias, a role or a gender learned in a later chapter and `export_novel` called
-    that `unchanged`. The cast of a running book is supposed to get *more* accurate as chapters go
-    on, and this was the quiet way it never did.
-    """
-    two_names(db, lib.novel_id)
-    export_novel(db, lib)
-    repo.upsert_glossary(
-        db,
-        lib.novel_id,
-        "西稚",
-        target="Xi Zhi",
-        aliases=["Xizhi", "Little Zhi"],
-        gender="female",
-        role="a roommate",
-    )
-
-    out = export_novel(db, lib)
-    assert out["updated"] == 1, out
-    text = lib.entry_path("西稚").read_text(encoding="utf-8")
-    assert "Little Zhi" in text and "a roommate" in text, text
-
-
-def test_human_prose_is_anything_an_agent_does_not_own(lib):
-    """The preamble, `## note` and a heading nobody recognises are a person's; `who` is not."""
-    assert not has_human_prose(Entry(term="明野", body="## who\nOutside the gate.\n"))
-    assert has_human_prose(Entry(term="明野", body="Decided in chapter one, by hand.\n"))
-    assert has_human_prose(Entry(term="明野", body="## note\nNever she.\n"))
-    assert has_human_prose(Entry(term="明野", body="## habits\nSmiles before he lies.\n")), (
-        "a heading no agent owns is a human's, with no configuration to remember it"
-    )
 
 
 def test_the_public_name_survives_being_lazy():

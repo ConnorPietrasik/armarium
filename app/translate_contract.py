@@ -33,14 +33,14 @@ from app import agent_config
 from app.library import index as library_index
 from app.library.layout import CAST as _CAST_DIR_NAME
 from app.library.layout import Library
-from app.pipeline import prompts
 
 # Job types that name an agent role one-for-one. `translate` is a translator run and `review` is a
 # reviewer run; the *runtime* says whether that run is a completion or an agent, so a role is cut
 # over by settings and not by a code change. `library` is the librarian run: it is not asked for by a
 # human pressing a button but queued by the chapter loop when a chapter becomes `final`, because the
 # names a chapter learned are worth filing while the chapter is still the freshest thing anyone knows
-# about them. `synopsis` has no job type and no role brief — it stays a completion until it has one.
+# about them. `synopsis` has no job type and no brief, so it is not a role; a novel's synopsis is
+#: scraped site text (`novels.synopsis`), and a chapter-level summary an agent writes is a library file.
 JOB_ROLE = {
     "translate": "translator",
     "review": "reviewer",
@@ -138,11 +138,14 @@ LIBRARY_MOVED = "the library moved during the run"
 MAX_SOURCE_BYTES = 2_000_000
 MAX_FILE_BYTES = 1_000_000
 MAX_LIBRARY_FILES = 800
-# From the prompt module, not typed again here: the chat pipeline and the agent pipeline must not
-# be able to disagree about what a segment fence looks like, and a marker the app forgets to strip
-# is a line of `<<<TRANSLATE-BEGIN>>>` sitting in a chapter a human will read.
-MARKERS = (prompts.SEGMENT_BEGIN, prompts.SEGMENT_END)
-_MARKED = re.compile(rf"{re.escape(prompts.SEGMENT_BEGIN)}[\s\S]*?{re.escape(prompts.SEGMENT_END)}")
+# The segment fence. The app strips a leaked marker out of a returned file, and a marker it forgets
+# to strip is a line of `<<<TRANSLATE-BEGIN>>>` sitting in a chapter a human will read — so the two
+# strings live here, next the code that removes them, and the mock guest and the mock router import
+# them rather than typing them again.
+SEGMENT_BEGIN = "<<<TRANSLATE-BEGIN>>>"
+SEGMENT_END = "<<<TRANSLATE-END>>>"
+MARKERS = (SEGMENT_BEGIN, SEGMENT_END)
+_MARKED = re.compile(rf"{re.escape(SEGMENT_BEGIN)}[\s\S]*?{re.escape(SEGMENT_END)}")
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff]")
 # The lines a role appends to declare something it had to decide. They are data for the librarian,
 # not prose for the reader, so they are read out of the file and never reach a stored candidate.

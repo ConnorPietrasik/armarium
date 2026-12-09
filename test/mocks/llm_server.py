@@ -1,21 +1,33 @@
 """Mock model router — OpenAI-compatible, scripted, recording.
 
-The stub-only path for the whole pipeline: the driver, the convergence loop, the token
-counters, the preflight gate and the error paths are all testable without inference.
-Gates assert router-side (a request arrived, with the right Bearer/model/system contract)
-so a test cannot pass while the transport is actually broken.
+Stdlib only, because the whole suite has to run with no network, no VM, no model and no server.
 
-Stdlib only. Same-port control surface (never on the /v1 surface):
-  POST /mock/script    {"translator": [...], "reviewer": [...], ...}
+What it fakes is an OpenAI-compatible **router**, and it fakes only what the app can still ask of
+one now that every chapter role is a `pi` run in the scraper VM: `GET /v1/models` (with
+`max_model_len`, which is where the app learns a window) and `POST /v1/chat/completions`, which the
+preflight probe and the anomaly continuity probe are the only callers of.
+
+It keys on the **model**, never on a role name. That is not a simplification, it is the wire: an
+OpenAI router is told a model and a prompt and has no idea that one prompt came from the reviewer and
+another from the fixer. The mock used to guess a role out of the system prompt (`"Reviewer — task
+contract" in system`) and script itself accordingly, which quietly invented an interface the real
+router does not have — and it stopped being true the moment the prompt files it sniffed were deleted.
+A test that wants per-role behaviour scripts the model that role is configured with.
+
+  POST /mock/script    {"radiance": [...], ...}      queued answers per model (last entry repeats)
   GET  /mock/requests  recorded requests
   POST /mock/reset     clear the log + restore defaults
-  POST /mock/faults    {"models": [...], "status": {...}, "malformed": {...}, "latency_ms": n}
+  POST /mock/faults    {"models": [...], "status": {...}, "malformed": {...},
+                        "reasoning_eats": {...}, "latency_ms": n}
+
+A scripted answer may be a string (sent as the assistant text), a dict with `raw` (sent verbatim,
+with `status`), or any other dict (serialised as JSON text, which is what a model that answers in
+JSON looks like on the wire).
 """
 
 from __future__ import annotations
 
 import json
-import re
 import threading
 import time
 import uuid
@@ -24,90 +36,20 @@ from typing import Any
 
 from test.mocks.http import QuietServer
 
-ROLES = ("translator", "reviewer", "fixer", "synopsis")
-ROLE_MARKERS = {
-    "Translator — task contract": "translator",
-    "Reviewer — task contract": "reviewer",
-    "Fixer — task contract": "fixer",
-    "Synopsis — task contract": "synopsis",
-}
-STUB_PARAGRAPHS = 6
-# The mock's key. Tests set the same value in the env var the app resolves, so a missing
-# or wrong key is a real 401 path, not a skipped assertion.
+#: The mock's key. Tests set the same value in the env var the app resolves, so a missing
+#: or wrong key is a real 401 path, not a skipped assertion.
 MOCK_KEY = "mock-llm-key"
+#: what an unscripted call answers. Short, non-empty and plain: the preflight probe needs a
+#: completion, and `anomaly.continuity_probe` wants one word, so a test that cares about the
+#: verdict scripts one instead of trusting this.
+DEFAULT_ANSWER = "stub answer"
 
 
-def detect_role(messages: list[dict]) -> str:
-    system = " ".join(m.get("content", "") for m in messages if m.get("role") == "system")[:400]
-    for marker, role in ROLE_MARKERS.items():
-        if marker in system:
-            return role
-    return "synopsis"
-
-
-def user_blob(messages: list[dict]) -> str:
-    return "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
-
-
-def extract_section(blob: str, heading: str) -> str:
-    m = re.search(rf"### {re.escape(heading)}[^\n]*\n(.*?)(?=\n### |\Z)", blob, re.S)
-    return m.group(1).strip() if m else ""
-
-
-# The app asks for one segment of a long chapter at a time and puts the rest of the chapter
-# in the prompt as context. The mock honours the markers, which is what makes the offline
-# suite able to prove the app asked for a span: if the app ever forgets to delimit, or the
-# model is asked for the whole chapter again, the paragraph counts stop adding up here.
-SEG_BEGIN = "<<<TRANSLATE-BEGIN>>>"
-SEG_END = "<<<TRANSLATE-END>>>"
-
-
-def asked_for(blob: str) -> str:
-    """The text the translator was actually told to render."""
-    section = extract_section(blob, "source chapter")
-    if SEG_BEGIN in section and SEG_END in section:
-        return section.split(SEG_BEGIN, 1)[1].split(SEG_END, 1)[0].strip()
-    return section
-
-
-def stub_translation(source: str) -> str:
-    """Deterministic 'translation': paragraph-aligned stub lines carrying a slice of the
-    source, so a test can assert alignment, byte-identical untouched paragraphs, and that
-    an edit landed exactly where the finding pointed."""
-    paras = [p for p in source.split("\n") if p.strip()][:STUB_PARAGRAPHS]
-    out = []
-    for i, p in enumerate(paras, 1):
-        body = p[2:] if p.startswith(">") else p
-        marker = "> " if p.startswith(">") else ""
-        out.append(f"{marker}P{i}: {body[:28].strip()} [stub]")
-    return "\n\n".join(out) if out else "P1: empty [stub]"
-
-
-def default_response(role: str, blob: str) -> dict:
-    if role == "translator":
-        text = stub_translation(asked_for(blob))
-        return {
-            "translation": text,
-            "annotations": [
-                {
-                    "span": f"P1: {asked_for(blob).splitlines()[0][:28].strip()} [stub]"
-                    if asked_for(blob)
-                    else "P1: empty [stub]",
-                    "kind": "idiom",
-                    "source_term": "stub",
-                    "note": "stub annotation",
-                }
-            ],
-            "glossary_candidates": [
-                {"term": "西稚", "target": "Xizhi", "kind": "name", "gender": "female", "notes": "stub"}
-            ],
-            "notes_for_reviewer": "",
-        }
-    if role == "reviewer":
-        return {"verdict": "clean", "completeness_ratio": 1.0, "findings": []}
-    if role == "fixer":
-        return {"edits": [], "annotations_added": [], "unfixable": []}
-    return {"summary": "stub summary"}
+def asked_for(body: dict) -> str:
+    """The user text of a request — what the app actually sent, for a test to assert on."""
+    return "\n".join(
+        str(m.get("content", "")) for m in (body.get("messages") or []) if m.get("role") == "user"
+    )
 
 
 class MockRouter:
@@ -118,7 +60,7 @@ class MockRouter:
         self.key = MOCK_KEY
         self._lock = threading.Lock()
         self._requests: list[dict] = []
-        self._script: dict[str, list[Any]] = {r: [] for r in ROLES}
+        self._script: dict[str, list[Any]] = {}
         self._faults: dict[str, Any] = {
             "models": [model],
             "status": {},
@@ -158,14 +100,12 @@ class MockRouter:
 
     # --- scripting --------------------------------------------------------
 
-    def script(self, **per_role: list[Any]) -> None:
-        """Queue responses per role. When a queue empties, its last entry repeats, so
-        'reviewer reports blocking twice then clean' is a two-entry script."""
+    def script(self, **per_model: list[Any]) -> None:
+        """Queue responses per model. When a queue empties, its last entry repeats, so
+        "answers twice then goes quiet" is a two-entry script."""
         with self._lock:
-            for role, items in per_role.items():
-                if role not in ROLES:
-                    raise KeyError(f"unknown role {role!r}")
-                self._script[role] = list(items)
+            for model, items in per_model.items():
+                self._script[model] = list(items)
 
     def faults(self, **kw) -> None:
         with self._lock:
@@ -174,7 +114,7 @@ class MockRouter:
     def reset(self) -> None:
         with self._lock:
             self._requests = []
-            self._script = {r: [] for r in ROLES}
+            self._script = {}
             self._faults = {
                 "models": [self.model],
                 "status": {},
@@ -184,10 +124,11 @@ class MockRouter:
             }
             self._eaten = {}
 
-    def requests(self, role: str | None = None) -> list[dict]:
+    def requests(self, model: str | None = None) -> list[dict]:
+        """Recorded requests, optionally only those that asked for `model`."""
         with self._lock:
             out = list(self._requests)
-        return [r for r in out if role is None or r["role"] == role]
+        return [r for r in out if model is None or r["model"] == model]
 
     # --- serving ----------------------------------------------------------
 
@@ -200,9 +141,9 @@ class MockRouter:
         if headers.get("authorization", "") != self._expected_auth():
             return 401, {"error": "bad key"}
         messages = body.get("messages") or []
-        role = detect_role(messages)
+        asked = str(body.get("model") or "")
         rec = {
-            "role": role,
+            "asked_for": asked,
             "model": body.get("model"),
             "max_tokens": body.get("max_tokens"),
             "temperature": body.get("temperature"),
@@ -210,26 +151,27 @@ class MockRouter:
             "headers": dict(headers),
             "body": body,
             "chars_in": sum(len(m.get("content", "")) for m in messages),
+            "user_text": asked_for(body),
             "system_head": next(
                 (m.get("content", "")[:60] for m in messages if m.get("role") == "system"), ""
             ),
         }
         with self._lock:
             self._requests.append(rec)
-            status = int(self._faults["status"].get(role, 200))
-            malformed = bool(self._faults["malformed"].get(role))
+            status = int(self._faults["status"].get(asked, 200))
+            malformed = bool(self._faults["malformed"].get(asked))
             latency = int(self._faults.get("latency_ms", 0))
-            queue = self._script.get(role) or []
+            queue = self._script.get(asked) or []
             payload = queue.pop(0) if len(queue) > 1 else (queue[0] if queue else None)
         if latency:
             time.sleep(latency / 1000)
         if status != 200:
             return status, {"error": {"message": f"scripted {status}"}}
         if payload is None:
-            payload = default_response(role, user_blob(messages))
+            payload = DEFAULT_ANSWER
         if malformed:
             return 200, {"choices": [{"message": {"content": '{"translation": "truncated'}}]}
-        eaten = self._eaten_for(role, body)
+        eaten = self._eaten_for(asked, body)
         if eaten:
             return 200, self._openai("", body, model=body.get("model") or self.model, length=True)
         if isinstance(payload, str):
@@ -240,8 +182,8 @@ class MockRouter:
             json.dumps(payload, ensure_ascii=False), body, model=body.get("model") or self.model
         )
 
-    def _eaten_for(self, role: str, body: dict) -> bool:
-        """reasoning_eats=N (or {"translator": N}): answer N calls per role with the shape
+    def _eaten_for(self, model: str, body: dict) -> bool:
+        """reasoning_eats=N (or {"radiance": N}): answer N calls per model with the shape
         a reasoning model gives when the thinking consumed the whole output budget - HTTP
         200, finish_reason "length", no content, all the tokens in reasoning.
 
@@ -252,11 +194,11 @@ class MockRouter:
         if ctk.get("enable_thinking") is False or body.get("reasoning_effort") == "none":
             return False
         eats = self._faults.get("reasoning_eats") or 0
-        limit = int(eats.get(role, 0)) if isinstance(eats, dict) else int(eats)
+        limit = int(eats.get(model, 0)) if isinstance(eats, dict) else int(eats)
         with self._lock:
-            if self._eaten.get(role, 0) >= limit:
+            if self._eaten.get(model, 0) >= limit:
                 return False
-            self._eaten[role] = self._eaten.get(role, 0) + 1
+            self._eaten[model] = self._eaten.get(model, 0) + 1
             return True
 
     def _openai(self, content: str, body: dict, *, model: str | None = None, length: bool = False) -> dict:
@@ -330,7 +272,7 @@ class _Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return self._send(400, {"error": "bad json"})
         if self.path == "/mock/script":
-            router.script(**{k: v for k, v in data.items() if k in ROLES})
+            router.script(**data)
             return self._send(200, {"ok": True})
         if self.path == "/mock/faults":
             router.faults(**data)

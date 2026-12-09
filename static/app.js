@@ -83,7 +83,10 @@ async function render(fn) {
 /* --- library --------------------------------------------------------------- */
 
 async function library() {
-  const novels = await api("/api/novels");
+  // `?archived=1` is the whole of "show me the ones I took off the shelf". They are hidden by default
+  // because that is what archiving means, and one parameter away because nothing here deletes a novel.
+  const showArchived = location.hash.includes("archived=1");
+  const novels = await api("/api/novels" + (showArchived ? "?archived=1" : ""));
   const form = h("form", {
     class: "row",
     onsubmit: async (ev) => {
@@ -108,8 +111,17 @@ async function library() {
 
   return h("section", {},
     h("h1", {}, "Library"),
-    h("p", { class: "muted" }, `${novels.length} novel(s). Translated text is never regenerated on a glossary edit — the pointer moves.`),
+    h("p", { class: "muted" },
+      `${novels.length} novel(s)` + (showArchived ? " — the archived shelf. " : ". ") +
+      `A rename re-renders stored text into a new object and moves the pointer; ` +
+      `what a model wrote is never thrown away.`),
     form, h("div", { id: "add-out", class: "muted small" }),
+    h("label", { class: "muted small", style: "display:flex;gap:6px;align-items:center;margin-top:8px" },
+      h("input", {
+        type: "checkbox", checked: showArchived ? "" : null,
+        onchange: (ev) => { location.hash = ev.target.checked ? "#/library?archived=1" : "#/library"; },
+      }),
+      "show archived (an archived novel is off the shelf: not polled, no work runs for it, still readable)"),
     h("div", { class: "grid", style: "margin-top:14px" },
       novels.map((n) => h("a", { class: "card novel", href: `#/novel/${n.id}` },
         h("div", { class: "tile" }, (n.title || "?").slice(0, 1)),
@@ -118,7 +130,9 @@ async function library() {
           h("div", { class: "who" }, n.author || "unknown author", " · ", n.status || "—",
             n.complete ? " · 已完结" : ""),
           h("div", { style: "display:flex;gap:6px;align-items:center;margin-bottom:6px" },
-            chip(n.state), n.error ? h("span", { class: "err small", title: n.error }, "error") : null),
+            chip(n.state),
+            n.archived ? h("span", { class: "chip" }, "archived") : null,
+            n.error ? h("span", { class: "err small", title: n.error }, "error") : null),
           progress(n),
           h("div", { class: "muted small", style: "margin-top:4px" },
             `${(n.tokens_in || 0) + (n.tokens_out || 0)} tokens counted`,
@@ -127,7 +141,40 @@ async function library() {
 
 /* --- novel ---------------------------------------------------------------- */
 
-const TABS = ["chapters", "library", "glossary", "notes", "anomalies", "activity"];
+const TABS = ["chapters", "library", "notes", "anomalies", "activity"];
+
+async function purgeNovel(id, title) {
+  // Ask with the real numbers, not with "are you sure?": the point of deleting is disk, so the dialog has
+  // to say what the disk was and what else goes with it. `/space` is a second round trip for exactly that
+  // reason - a number the server counted, not one this file guessed.
+  let s;
+  try { s = await api(`/api/novels/${id}/space`); } catch (e) { alert(e.message); return; }
+  const mb = (s.bytes / 1048576).toFixed(1);
+  const byKind = Object.entries(s.by_kind || {})
+    .filter(([, b]) => b > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([k, b]) => `${k} ${(b / 1048576).toFixed(1)} MB`)
+    .join(", ");
+  const lines = [
+    `Delete “${title}” from disk?`,
+    "",
+    `${mb} MB gone: ${s.chapters} chapter(s), ${s.store_files} stored object(s) (${byKind || "nothing in the store"}),`,
+    `plus ${s.library_files} library file(s) — the cast cards, which are hand-written and exist nowhere else.`,
+    "",
+    "Kept: the site's adapter and the site's politeness wait. Un-archiving cannot bring this back.",
+    "",
+    "Type the novel's id to confirm.",
+  ].join("\n");
+  const typed = window.prompt(lines, "");
+  if (typed === null) return;
+  if (typed.trim() !== String(id)) { alert(`type “${id}” to delete it, or nothing to leave it alone`); return; }
+  try {
+    const r = await api(`/api/novels/${id}`, { method: "DELETE" });
+    alert(`deleted: ${(r.bytes / 1048576).toFixed(1)} MB reclaimed, ${r.files} file(s) removed`);
+    location.hash = "#/library?archived=1";
+  } catch (e) { alert(e.message); }
+}
 
 async function novel(id, tab = "chapters") {
   const n = await api(`/api/novels/${id}`);
@@ -150,8 +197,27 @@ async function novel(id, tab = "chapters") {
           const r = await api(`/api/novels/${id}/resume`, { method: "POST" });
           alert(`re-queued ${r.requeued} job(s)`); show(tab);
         },
-      }, "Re-queue failed work")),
+      }, "Re-queue failed work"),
+      h("button", {
+        class: "mini",
+        // Off the shelf, not deleted: hidden from the list, no longer polled, no work runs for it, and
+        // every stored chapter still readable. The same button puts it back, which is why there is no
+        // confirmation dialog on a flag that has nothing to lose.
+        onclick: async () => {
+          const r = await api(`/api/novels/${id}/archive`, { method: "POST", body: { archived: !n.archived } });
+          show(tab);
+          if (r.archived) location.hash = "#/library";
+        },
+      }, n.archived ? "Put back on the shelf" : "Archive"),
+      // Only an archived novel can be purged, and that is the whole safety of putting this button here:
+      // there is no way to destroy a book that is still on the shelf, so the destructive control only ever
+      // appears somewhere the operator has already said "I am done with this one".
+      n.archived ? h("button", {
+        class: "mini danger",
+        onclick: () => purgeNovel(id, n.title || n.url),
+      }, "Delete from disk") : null),
     h("div", { class: "muted" }, n.author, " · ", n.status, " · ", h("a", { href: n.url }, "source")),
+    n.archived ? h("p", { class: "chip" }, "archived — off the shelf: not polled, no work runs for it, still readable") : null,
     n.error ? h("p", { class: "err" }, n.error) : null,
     h("div", { style: "margin:10px 0;max-width:520px" }, progress(n)),
     n.synopsis ? h("p", { class: "muted", style: "max-width:70ch" }, n.synopsis) : null,
@@ -201,48 +267,25 @@ async function tabBody(which, n, chapters) {
           class: "mini",
           onclick: async () => {
             try {
-              const r = await api(`/api/novels/${n.id}/library/export`, { method: "POST" });
-              alert(`${r.created} created, ${r.updated} updated, ${r.unchanged} unchanged, ` +
-                `${r.decided.length} kept as decided` +
-                (r.conflicts.length ? ` — ${r.conflicts.length} conflict(s):\n` + r.conflicts.join("\n") : ""));
+              const r = await api(`/api/novels/${n.id}/library/rebuild`, { method: "POST" });
+              alert(`${r.entries} entries in the index, ${r.broken.length} unreadable` +
+                (r.stale_removed.length
+                  ? "\nindex rows dropped for files that are gone: " + r.stale_removed.join(", ") : ""));
               novel(n.id, "library").then(view().replaceChildren);
             } catch (err) { alert(err.message); }
           },
-        }, "export the glossary table into files"),
-        h("span", { class: "muted small" }, `${lib.entries.length} entries on disk`)),
+        }, "rebuild the index from the files"),
+        h("span", { class: "muted small" },
+          `${lib.entries.length} entries on disk — the files are the truth, the index is a cache`)),
       addForm(n.id, lib.kinds),
       lib.entries.length
         ? h("div", {}, lib.entries.map((e) => entryBlock(n.id, e)))
-        : h("p", { class: "muted" }, "no entries yet — export the glossary table above, or add one"),
+        : h("p", { class: "muted" },
+        "no entries yet — add one below; a drafting role may propose new names, and a proposal becomes an unlocked card"),
       h("h3", {}, "style.md"), style,
       h("button", { class: "mini", onclick: saveText("style.md", style) }, "Save style"),
       h("h3", {}, "open-questions.md"), questions,
       h("button", { class: "mini", onclick: saveText("open-questions.md", questions) }, "Save questions"));
-  }
-
-  if (which === "glossary") {
-    const rows = n.glossary.map((g) => glossaryRow(n.id, g));
-    const add = h("form", {
-      class: "row",
-      onsubmit: async (ev) => {
-        ev.preventDefault();
-        await api(`/api/novels/${n.id}/glossary`, {
-          body: { term: $("#g-term").value, target: $("#g-target").value, kind: "term", notes: $("#g-note").value },
-        });
-        novel(n.id, "glossary").then(view().replaceChildren);
-      },
-    },
-      h("input", { id: "g-term", placeholder: "西稚 (source term)", required: "" }),
-      h("input", { id: "g-target", placeholder: "Xizhi (what it becomes)", required: "" }),
-      h("input", { id: "g-note", placeholder: "why — pronouns, gender, register" }),
-      h("button", {}, "Add"));
-    return h("div", {},
-      h("p", { class: "muted small" },
-        "Locked rows win over the model. Renaming re-renders stored translations in place — no re-translation, no tokens."),
-      h("table", {},
-        h("tr", {}, ["source", "target", "kind", "gender", "notes", ""].map((t) => h("th", {}, t))),
-        rows.length ? rows : h("tr", {}, h("td", { colspan: 6, class: "muted" }, "nothing recorded yet — the translator seeds it as it goes"))),
-      add);
   }
 
   if (which === "notes") {
@@ -329,7 +372,22 @@ function entryBlock(novelId, e) {
 }
 
 function entryEditor(novelId, e) {
-  const target = h("input", { size: 20, value: e.target });
+  // `target` is read-only here on purpose. Once the book spells this name anywhere, changing it is a
+  // rename: it has to re-render the stored chapters and re-queue the ones still in flight, which is
+  // more than an edit to a card and must be reported as what it touched. The Rename button does that.
+  const target = h("input", { size: 20, value: e.target, disabled: "" });
+  const rename = async () => {
+    const to = prompt(`Rewrite every occurrence of ${e.target || e.term} in this novel to:`);
+    if (!to) return;
+    try {
+      const r = await api(`/api/novels/${novelId}/library/rename`, { body: { slug: e.slug, target: to } });
+      alert(`re-rendered ${r.re_rendered.length} chapter(s), re-queued ${r.requeued.length}, ` +
+        `${r.unchanged.length} without an occurrence\n` +
+        `spellings replaced: ${(r.spellings || []).join(", ")}` +
+        (r.annotations_dropped ? `\n${r.annotations_dropped} annotation(s) could not follow and were dropped` : ""));
+      novel(novelId, "library").then(view().replaceChildren);
+    } catch (err) { alert(err.message); }
+  };
   const literal = h("input", { size: 24, value: e.literal || "", placeholder: "what the name literally means" });
   const kind = h("select", {},
     e.kinds.map((k) => h("option", { value: k, ...(e.kind === k ? { selected: "" } : {}) }, k)));
@@ -347,6 +405,7 @@ function entryEditor(novelId, e) {
       aliases: aliases.value.split(",").map((a) => a.trim()).filter(Boolean),
       expect: e.sha256,
     };
+    delete edit.target; // read-only above; Rename is the door that can move it
     edit.locked = e.lockable.filter((f) => keep[f].checked);
     try {
       const r = await api(`/api/novels/${novelId}/library/${encodeURIComponent(e.slug)}`,
@@ -360,6 +419,9 @@ function entryEditor(novelId, e) {
   return h("div", {},
     h("div", { class: "row", style: "margin:6px 0" },
       h("label", {}, "target "), target,
+      h("button", { class: "mini", title: "this is not just a field: the stored chapters are rewritten too",
+                    onclick: rename }, "Rename…"),
+      h("span", { class: "muted small" }, "renaming re-renders every stored chapter that spells it"),
       h("label", {}, " kind "), kind,
       h("label", {}, " gender "), gender,
       h("label", {}, " role "), role),
@@ -399,42 +461,6 @@ function nameSpans(text, names, literal) {
   }
   if (last < text.length) out.push(text.slice(last));
   return out;
-}
-
-function glossaryRow(novelId, g) {
-  const target = h("input", { value: g.target || "", size: 14 });
-  const notes = h("input", { value: g.notes || "", size: 26 });
-  const locked = h("input", { type: "checkbox" });
-  locked.checked = !!g.locked;
-  return h("tr", {},
-    h("td", {}, h("b", {}, g.term)),
-    h("td", {}, target),
-    h("td", {}, g.kind),
-    h("td", {}, g.gender || "—"),
-    h("td", {}, notes),
-    h("td", {},
-      h("label", { class: "muted small", style: "display:block;margin-bottom:4px" }, locked, " locked"),
-      h("button", {
-        class: "mini",
-        onclick: async () => {
-          await api(`/api/novels/${novelId}/glossary`, {
-            body: { term: g.term, target: target.value, notes: notes.value, locked: locked.checked },
-          });
-          novel(novelId, "glossary").then(view().replaceChildren);
-        },
-      }, "save"), " ",
-      h("button", {
-        class: "mini", title: "rewrite stored translations, re-queue nothing unless asked",
-        onclick: async () => {
-          const to = prompt(`Rewrite every occurrence of ${g.term} →`);
-          if (!to) return;
-          const r = await api(`/api/novels/${novelId}/glossary/rename`,
-            { body: { term: g.term, target: to, requeue: false } });
-          alert(`re-rendered ${r.re_rendered.length} chapter(s), unchanged ${r.unchanged.length}, ` +
-                `glossary rows ${r.glossary_updated.length}`);
-          novel(novelId, "glossary").then(view().replaceChildren);
-        },
-      }, "rename everywhere")));
 }
 
 /* --- reader ---------------------------------------------------------------- */
@@ -540,7 +566,7 @@ async function reader(chapterId) {
         class: "mini",
         onclick: async () => {
           await api(`/api/chapters/${chapterId}/retry`, { method: "POST" });
-          alert("re-queued: the translator runs again with the glossary as it now stands");
+          alert("re-queued: the role runs again with the library as it now stands");
         },
       }, "re-translate"), " ",
       h("button", { class: "mini", onclick: (ev) => showRaw(ev, chapterId) }, "show scraped bytes")));
@@ -577,6 +603,14 @@ async function showRaw(ev, chapterId) {
 async function ops() {
   const [q, allow, settings] = await Promise.all([api("/api/queue"), api("/api/allowlist"), api("/api/settings")]);
   const counts = q.counts || {};
+  // The one number that says whether anything is *working* the queue: the loop writes a heartbeat every
+  // fifteen seconds, and a page full of `ready` jobs with an old heartbeat is a stopped worker, not a
+  // slow site. `/healthz` cannot tell you this — it is answered by the listener.
+  const beat = q.worker_age_s === null || q.worker_age_s === undefined
+    ? h("span", { class: "err" }, "no queue loop has reported a heartbeat")
+    : q.worker_age_s > 120
+      ? h("span", { class: "err" }, `queue loop last passed ${Math.round(q.worker_age_s)}s ago — it is stopped`)
+      : h("span", { class: "muted small" }, `queue loop last passed ${Math.round(q.worker_age_s)}s ago`);
 
   const prov = settings.provider || {};
   const f = {
@@ -600,14 +634,14 @@ async function ops() {
     visit_budget: h("input", { value: settings.scrape_visit_budget_s ?? 420, size: 6, type: "number" }),
     max_output: h("input", { value: prov.max_output_tokens || "", size: 10,
                              placeholder: "whole window", type: "number" }),
-    chunk_words: h("input", { value: settings.translate_chunk_words ?? 1500, size: 6, type: "number" }),
     // 0 = no client timeout: a thinking model may hold a request open for many minutes
     timeout_s: h("input", { value: prov.timeout_s ?? 1800, size: 6, type: "number" }),
     // per-role models: the fast one drafts, the thorough one judges. Blank = the model above.
-    // In pipeline order, and every role app/llm.py knows about: the librarian files one chapter's
-    // names and decides nothing about prose, so it is the role an operator most wants on the cheap
-    // model - and a role missing from this list is a role whose model can only be set by hand.
-    role_models: ["translator", "reviewer", "fixer", "librarian", "synopsis"].map((r) =>
+    // Every role app/llm.py knows about, in pipeline order. Every chapter role is a `pi` run in the
+    // scraper VM, so a model named here is what that role's run is given; a role missing from this list
+    // is a role whose model can only be set by editing the database. `synopsis` is gone because the
+    // role is gone: nothing writes a synopsis table any more.
+    role_models: ["translator", "reviewer", "fixer", "librarian", "adapter_drafter", "adapter_reviewer"].map((r) =>
       h("input", { value: (prov.roles || {})[r]?.model || "", size: 16,
                    placeholder: prov.model || "same as model", "data-role": r })),
     thinking: h("select", {}, ["off", "auto", "on"].map((t) => {
@@ -615,19 +649,6 @@ async function ops() {
       if ((prov.thinking || "auto") === t) o.selected = true;
       return o;
     })),
-    // Who does the work. `chat` asks the router for one completion per role; `pi` hands each role a
-    // directory and a tool set inside the scraper VM. It is a setting and not a deploy because the
-    // fallback has to be reachable when the VM is down.
-    runtime: h("select", {}, ["chat", "pi"].map((t) => {
-      // No em dashes in this file: the contract gate reads static/app.js as text and an
-      // em dash inside a JS string is what a byte-level gate reads as mojibake.
-      // "pi - agents in the scraper VM" is the label.
-      const label = t === "pi" ? "pi - agents in the scraper VM" : "chat - one completion per role";
-      const o = h("option", { value: t }, label);
-      if ((prov.runtime || "chat") === t) o.selected = true;
-      return o;
-    })),
-    runtime_note: h("div", { class: "muted" }),
   };
 
   const roleModels = (f) => {
@@ -638,23 +659,15 @@ async function ops() {
     return out;
   };
 
-  // Which runtime is actually running has to be legible on the page that saves it: a select left
-  // on `chat` while the operator believes agents are translating is a settings screen lying.
-  const runtimeNote = (f) => {
-    f.runtime_note.textContent = f.runtime.value === "pi"
-      ? "roles run as pi agents in the scraper VM, each with a job directory and no shell; "
-        + "the app stays the only writer of the database, the store and the library. "
-        + "Not wired yet: dispatching these roles to the VM is the next step, so choosing pi here "
-        + "changes nothing until it is."
-      : "roles run as chat completions from the app container; the VM only scrapes";
-  };
-  f.runtime.onchange = () => runtimeNote(f);
-  runtimeNote(f);
+  // There is no "who does the work" setting any more, and that is the point: every chapter role is a
+  // `pi` run in the scraper VM, the app never asks the router for a chapter itself, and a select that
+  // offered "chat" was a settings screen offering a path that no longer exists.
 
   return h("section", {},
     h("h1", {}, "Operations"),
     h("div", { class: "muted" }, "queue: ",
       Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(" · ") || "empty"),
+    h("div", { class: "row", style: "margin:4px 0" }, beat),
 
     h("h2", {}, "what runs next"),
     h("table", {},
@@ -686,9 +699,7 @@ async function ops() {
         h("div", {}, "model"), f.model,
         h("div", {}, "key env"), f.api_key_env,
         h("div", {}, "thinking"), f.thinking,
-        h("div", {}, "runtime"), h("div", { class: "row" }, f.runtime, f.runtime_note),
         h("div", {}, "max output"), f.max_output,
-        h("div", {}, "segment words"), f.chunk_words,
         h("div", {}, "timeout s (0 = none)"), f.timeout_s,
         h("div", {}, "role models"), h("div", { class: "row" }, f.role_models),
         h("div", {}, "fix rounds"), f.fix_rounds,
@@ -702,12 +713,10 @@ async function ops() {
             await api("/api/settings", { method: "PUT", body: {
               provider: { ...prov, base_url: f.base_url.value, model: f.model.value,
                           api_key_env: f.api_key_env.value, thinking: f.thinking.value,
-                          runtime: f.runtime.value,
                           max_output_tokens: Number(f.max_output.value) || null,
                           roles: roleModels(f),
                           timeout_s: Number(f.timeout_s.value) || 0 },
               fix_rounds: Number(f.fix_rounds.value), politeness_tier: f.politeness_tier.value,
-              translate_chunk_words: Number(f.chunk_words.value) || 0,
               site_request_gap_s: Number(f.site_gap.value) || 0,
               scrape_batch: Number(f.scrape_batch.value) || 0,
               scrape_visit_budget_s: Number(f.visit_budget.value) || 0 } });

@@ -229,8 +229,11 @@ class MockVM:
     # --- guest behaviour --------------------------------------------------
 
     def _fetcher(self) -> HttpFetcher:
-        # The guest's own enforcement: not on the allowlist -> no request leaves.
-        return HttpFetcher(allowlist=tuple(self.allowlist))
+        # The guest's own enforcement, line for line with `app/guest/agent.py.fetcher`: an adapter
+        # host that is not on the pushed allowlist means no request leaves, *and an empty allowlist
+        # denies everything*. A mock that read an empty list as "no restriction" (or quietly allowed
+        # the origin) made every offline scrape pass against a box the real guest would refuse.
+        return HttpFetcher(allowlist=tuple(self.allowlist), enforce=True)
 
     def last_probe(self) -> dict | None:
         return self._last_probe
@@ -393,9 +396,11 @@ class MockVM:
             )
         if named:
             self.adapter = REGISTRY.get(named) or self.adapter
-        origin = "{0.scheme}://{0.netloc}".format(urlparse(url or (self.site.base_url if self.site else "")))
-        allow = tuple(self.allowlist) or (_hosts(origin),)
-        self.allowlist = list(allow)
+        # No improvisation here. This used to read `tuple(self.allowlist) or (_hosts(origin),)`, which
+        # both let an un-allowlisted origin through and *rewrote the box's own allowlist* to agree with
+        # it — so an offline run could never show the state every deployment actually starts in (the real
+        # box's allowlist lives on tmpfs and is seeded empty by the build). Whatever the fixture or the
+        # app pushed is what this box enforces.
         with self._fetcher() as fetch:
             pr = self.adapter.probe(fetch, url)
             if self.faults["fail_scrape"] == "blocked":

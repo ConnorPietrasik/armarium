@@ -11,34 +11,59 @@ import json
 import pytest
 
 from app import jobs, repo
+from app.worker import Worker
 
 HEADERS = {"x-armarium-edge-key": "edge-key-123", "remote-groups": "admins"}
 
 
 @pytest.fixture
 def seeded(db, store, novel, chapter, router, monkeypatch):
-    """A novel with one final chapter + translation, glossary, synopsis, jobs and events."""
-    from app.pipeline.loop import translate_chapter
+    """A novel with one final chapter, its translation, one decided name, a queued job, events.
+
+    Written as rows and objects rather than produced by running something: a chapter is translated
+    by a `pi` role inside the guest, so there is no in-process translate call left to borrow, and a
+    fixture that fakes the *result* is honest about what it is. The library entry is a real cast file
+    plus its row in the index cache, because that is where a decided name lives now.
+    """
+    from app.env import Config
+    from app.library import index as lib_index
+    from app.library.entries import Entry, write
+    from app.library.layout import for_novel
 
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
-    from app.llm import LLM, Provider
-
-    provider = Provider.from_settings(
-        {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"}
-    )
-    router.script(reviewer=[{"verdict": "clean", "completeness_ratio": 1.0, "findings": []}])
-    novel_id, chapter_id = chapter
     db.set_setting(
         "provider", {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"}
     )
-    res = translate_chapter(db, store, LLM(provider), novel_id=novel_id, chapter_id=chapter_id)
-    assert res.status == "final", res.as_dict()
-    repo.upsert_glossary(db, novel_id, "西稚", target="Xizhi", source="user", locked=True)
+    novel_id, chapter_id = chapter
+    revision_id = int(repo.get_chapter(db, chapter_id)["current_revision"])
+    _digest, target = store.put_text("translations", novel_id, "Xizhi looked up.\n")
+    translation_id = repo.add_translation(
+        db,
+        chapter_id,
+        revision_id,
+        model="radiance",
+        prompt_version="agent:000000000000",
+        target_path=target,
+        completeness_ratio=1.0,
+    )
+    repo.set_translation_tokens(db, translation_id, 120, 60)
+    repo.set_translation_status(db, translation_id, "final", {"verdict": "clean", "findings": []})
+    repo.set_current_translation(db, chapter_id, translation_id)
+    repo.set_chapter_state(db, chapter_id, "final")
+    repo.set_novel_state(db, novel_id, "translating")
+    db.event("translate", "chapter 1 final via radiance", novel_id, chapter_id)
+
+    lib = for_novel(Config(db_path=str(db.path), store_root=str(store.root)), novel_id, title="例书")
+    lib.ensure()
+    entry = Entry(term="西稚", target="Xizhi", gender="female", locked=("target",))
+    digest = write(lib.entry_path(entry.slug), entry)
+    lib_index.sync(db, novel_id, entry, digest=digest, path=str(lib.entry_path(entry.slug)))
+
     jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id)
     return {
         "novel_id": novel_id,
         "chapter_id": chapter_id,
-        "translation_id": int(res.translation_id),
+        "translation_id": int(translation_id),
         "store": store,
         "db": db,
     }
@@ -57,15 +82,17 @@ ROUTES = [
     ("get", "/api/queue"),
     ("post", "/api/chapters/1/retry"),
     ("post", "/api/novels/1/resume"),
+    ("post", "/api/novels/1/archive"),
+    ("get", "/api/novels/1/space"),
+    ("delete", "/api/novels/1"),
     ("post", "/api/novels/1/read/3"),
     ("get", "/api/novels/1/library"),
     ("get", "/api/novels/1/library/slug"),
     ("put", "/api/novels/1/library/slug"),
     ("post", "/api/novels/1/library"),
-    ("post", "/api/novels/1/library/export"),
+    ("post", "/api/novels/1/library/rebuild"),
     ("put", "/api/novels/1/library/text"),
-    ("post", "/api/novels/1/glossary"),
-    ("post", "/api/novels/1/glossary/rename"),
+    ("post", "/api/novels/1/library/rename"),
     ("get", "/api/settings"),
     ("put", "/api/settings"),
     ("post", "/api/settings/preflight"),
@@ -132,11 +159,15 @@ def test_novels_list_carries_progress(ui_client, seeded):
     assert row["progress"]["total"] == 1 and row["progress"]["final"] == 1
 
 
-def test_novel_detail_carries_glossary_pronouns_and_events(ui_client, seeded):
+def test_novel_detail_carries_chapters_progress_and_events(ui_client, seeded):
+    """The novel view's whole payload, including that it carries *no* name table: the cast is the
+    library's own endpoint, and a novel detail that dumped names would re-create the thing the
+    library replaced."""
     r = ui_client.get(f"/api/novels/{seeded['novel_id']}")
     body = r.json()
     assert body["chapters"][0]["number"] == 1
-    assert body["glossary"][0]["target"] == "Xizhi" and body["glossary"][0]["locked"] == 1
+    assert body["progress"] == {"total": 1, "final": 1} or body["progress"]["final"] == 1
+    assert "glossary" not in body and "pronouns" not in body
     assert "unittest" not in json.dumps(body["events"])
     assert body["events"], "the UI reads this list"
 
@@ -153,7 +184,9 @@ def test_chapter_detail_carries_translation_annotations_findings_and_history(ui_
     assert body["state"] == "final"
     assert body["translation"]["id"] == seeded["translation_id"]
     assert body["translation"]["model"] == "radiance"
-    assert "prompt_version" in body["translation"] and body["translation"]["prompt_version"].startswith("zh/")
+    assert "prompt_version" in body["translation"] and body["translation"]["prompt_version"].startswith(
+        "agent:"
+    )
     assert all(a["span_end"] > a["span_start"] for a in body["annotations"]), "offsets resolved"
     assert body["findings"] == [], "a clean review leaves nothing open"
     assert [h["id"] for h in body["history"]] == [seeded["translation_id"]]
@@ -199,10 +232,15 @@ def test_cultural_notes_are_listed_per_novel(db, store, ui_client, seeded):
 # --- operations -------------------------------------------------------------
 
 
-def test_queue_and_reading_position_drive_priority(ui_client, seeded):
+def test_queue_and_reading_position_drive_priority(ui_client, db, seeded):
     q = ui_client.get("/api/queue").json()
     assert q["counts"]["ready"] == 1 and len(q["jobs"]) == 1
     assert q["jobs"][0]["chapter_number"] == 1
+    # The page has to be able to say "nothing is reading this queue", and a `ready` count cannot: the
+    # number is the age of the loop's own heartbeat, and null means no loop has ever reported one.
+    assert q["worker_age_s"] is None
+    db.set_setting("worker_heartbeat", {"at": repo.now(), "worker": "host:1:2"})
+    assert float(ui_client.get("/api/queue").json()["worker_age_s"]) < 5
 
     other = ui_client.post(
         "/api/novels", json={"url": "https://shape-a.example/read/42424/", "dispatch": False}
@@ -230,33 +268,68 @@ def test_retry_and_resume_requeue_work(ui_client, seeded, db):
     assert out["requeued"] >= 1 and jobs.counts(seeded["db"])["ready"] >= 1
 
 
-def test_glossary_edit_locks_and_rename_re_renders(ui_client, seeded, db, store):
-    r = ui_client.post(
-        f"/api/novels/{seeded['novel_id']}/glossary",
-        json={"term": "明野", "target": "Ming Ye", "gender": "male", "locked": True},
-    )
-    assert r.status_code == 200
-    row = {g["term"]: g for g in repo.glossary_rows(db, seeded["novel_id"])}["明野"]
-    assert (row["target"], row["source"], row["locked"]) == ("Ming Ye", "user", 1)
+def test_archiving_takes_a_novel_off_the_shelf_without_deleting_it(ui_client, seeded, db):
+    """Archived means hidden, un-polled and idle — never gone.
 
-    # put the rendered name in the stored translation, then rename it through the API
-    chapter_row = repo.get_chapter(db, seeded["chapter_id"])
-    tid = int(chapter_row["current_translation"])
-    old = store.text_of(repo.get_translation(db, tid)["target_path"])
-    _, path = store.put_text("translations", seeded["novel_id"], "Xizhi looked away. " + old)
-    db.conn.execute("update translations set target_path = ? where id = ?", (path, tid))
+    The library page had no way to take a novel off it, and the only honest alternative was a delete
+    button on a system whose store is immutable on purpose. So this is a flag with three consequences,
+    and the test pins each one: the list hides it (`?archived=1` brings it back), the detail route still
+    answers so the stored chapters stay readable, the waiting jobs are parked, and un-archiving puts back
+    exactly what archiving stopped.
+    """
+    novel_id = seeded["novel_id"]
+    assert len(ui_client.get("/api/novels").json()) == 1
 
-    out = ui_client.post(
-        f"/api/novels/{seeded['novel_id']}/glossary/rename", json={"term": "西稚", "target": "Sai"}
-    ).json()
-    assert out["re_rendered"] == [1]
-    new_tid = int(repo.get_chapter(db, seeded["chapter_id"])["current_translation"])
-    text = store.text_of(repo.get_translation(db, new_tid)["target_path"])
-    assert "Sai" in text and "Xizhi" not in text
-    assert new_tid != tid, "the re-render is a new candidate row, not an overwrite"
+    out = ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": True}).json()
+    assert out["ok"] is True and out["archived"] == 1
+    assert out["jobs"] == 1, "the queued job the fixture left waiting is parked"
+    assert ui_client.get("/api/novels").json() == [], "off the shelf"
+    shown = ui_client.get("/api/novels?archived=1").json()
+    assert [n["id"] for n in shown] == [novel_id], "and one parameter away"
+    detail = ui_client.get(f"/api/novels/{novel_id}")
+    assert detail.status_code == 200 and detail.json()["chapters"], "still readable"
+    assert jobs.poll_due(db) == [], "not polled: an archive is how you say stop asking that site"
+    assert jobs.counts(db)["parked"] == 1
 
-    bad = ui_client.post(f"/api/novels/{seeded['novel_id']}/glossary", json={})
-    assert bad.status_code == 422
+    back = ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": False}).json()
+    assert back["archived"] == 0 and back["jobs"] == 1, "the same door puts it back"
+    assert len(ui_client.get("/api/novels").json()) == 1
+    assert jobs.counts(db)["ready"] == 1
+
+
+def test_unarchiving_does_not_wake_work_a_reviewer_parked(ui_client, seeded, db):
+    """`requeue_failed` would wake a stalled chapter too, and nobody asked for that.
+
+    A chapter parked on a blocking finding is parked for a reason the operator has to look at. Restarting
+    it because somebody un-archived the novel around it spends model hours on a chapter the system already
+    said it cannot finish, so un-archiving matches only the reason archiving wrote.
+    """
+    novel_id, chapter_id = seeded["novel_id"], seeded["chapter_id"]
+    jobs.finish(db, int(jobs.claim(db, "w1").id), ok=False, error="blocked: 2 blocking findings", park=True)
+    jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id)
+
+    ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": True})
+    assert jobs.counts(db)["parked"] == 2
+    out = ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": False}).json()
+    assert out["jobs"] == 1, "only the row archiving stopped"
+    assert jobs.counts(db)["ready"] == 1 and jobs.counts(db)["parked"] == 1
+
+
+def test_an_archived_novel_gets_no_new_work(ui_client, seeded, db, store):
+    """Archiving parks what is waiting; this is what arrives afterwards.
+
+    A poll already in flight, a retry clicked from the UI, a librarian a chapter queues on its way to
+    final — any of them can be enqueued after the flag is set, and "off the shelf" has to mean the box
+    stops spending model hours on it rather than merely hiding it from a page.
+    """
+    novel_id, chapter_id = seeded["novel_id"], seeded["chapter_id"]
+    ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": True})
+    jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id)
+
+    worker = Worker(db, store, name="archive-gate")
+    out = worker.tick(max_jobs=1)
+    assert out and "archived" in out[0][1], out
+    assert jobs.counts(db)["parked"] >= 1, "parked, not failed: un-archiving is meant to be enough"
 
 
 def test_settings_never_echo_the_key_and_preflight_reports_the_router(ui_client, seeded, router):

@@ -10,7 +10,6 @@ from __future__ import annotations
 import pytest
 
 from app.llm import LLM, LLModelError, Provider
-from app.pipeline import prompts
 from test.mocks.llm_server import MOCK_KEY
 
 
@@ -89,7 +88,7 @@ def test_usage_is_reported_never_enforced(router, provider, monkeypatch):
 
 def test_retryable_status_is_retried_then_raises(router, provider, monkeypatch):
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
-    router.faults(status={"translator": 503})
+    router.faults(status={"radiance": 503})
     with pytest.raises(LLModelError) as exc:
         LLM(provider).chat(
             [
@@ -98,37 +97,22 @@ def test_retryable_status_is_retried_then_raises(router, provider, monkeypatch):
             ]
         )
     assert exc.value.retryable is True
-    assert len(router.requests("translator")) == provider.retries + 1, "retries happened"
+    assert len(router.requests("radiance")) == provider.retries + 1, "retries happened"
 
 
 def test_client_error_is_not_retried(router, provider, monkeypatch):
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
-    router.faults(status={"translator": 400})
+    router.faults(status={"radiance": 400})
     with pytest.raises(LLModelError):
         LLM(provider).chat(
             [{"role": "system", "content": "Translator — task contract"}, {"role": "user", "content": "x"}]
         )
-    assert len(router.requests("translator")) == 1
-
-
-def test_a_truncated_model_output_is_a_parse_failure_not_a_pass(router, provider, monkeypatch):
-    """Transport succeeds, the contract does not: the loop must treat this as a failed
-    attempt rather than an empty-but-successful review."""
-    from app.pipeline.parse import ParseError, parse_review
-
-    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
-    router.faults(malformed={"reviewer": True})
-    got = LLM(provider).chat(
-        [{"role": "system", "content": "Reviewer — task contract"}, {"role": "user", "content": "x"}]
-    )
-    assert got.text.startswith('{"translation": "truncated'), "transport reports the bytes it got"
-    with pytest.raises(ParseError):
-        parse_review(got.text)
+    assert len(router.requests("radiance")) == 1
 
 
 def test_a_non_json_body_is_a_transport_error(router, provider, monkeypatch):
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
-    router.faults(status={"reviewer": 502})
+    router.faults(status={"radiance": 502})
     with pytest.raises(LLModelError):
         LLM(provider).chat(
             [{"role": "system", "content": "Reviewer — task contract"}, {"role": "user", "content": "x"}]
@@ -166,9 +150,16 @@ def _prov(router, **kw) -> Provider:
     )
 
 
+#: A chapter-length source, not a toy "hi". The behaviour under test (whether reasoning is asked
+#: for, and what happens when it eats the whole answer) depends on how much prompt the budget has
+#: to leave room for, so the fixture looks like the thing the router will really be sent.
 TR_PROMPT = [
-    {"role": "system", "content": prompts.load_prompt("zh", "translator")},
-    {"role": "user", "content": "\u3000\u4ed6\u8d70\u4e86\u3002"},
+    {"role": "system", "content": "Translate the Chinese into English. Keep paragraph structure."},
+    {
+        "role": "user",
+        "content": "\u3000\u4ed6\u8d70\u4e86\u3002\u3000\u5979\u8ffd\u51fa\u53bb\uff0c\u4f46\u95e8\u5df2\u7ecf\u5173\u4e0a\u3002"
+        * 20,
+    },
 ]
 
 
@@ -181,55 +172,35 @@ def test_nothing_is_turned_off_by_default(router, keyed):
     """auto is the default: the first ask sends no reasoning knobs at all, because turning
     the model's thinking off is a capability cut and not this app's call to make."""
     LLM(_prov(router)).chat(TR_PROMPT, max_tokens=100)
-    body = router.requests("translator")[0]["body"]
+    body = router.requests("radiance")[0]["body"]
     assert "enable_thinking" not in body.get("chat_template_kwargs", {})
     assert "reasoning_effort" not in body
 
 
 def test_thinking_off_says_it_in_both_dialects(router, keyed):
     LLM(_prov(router, thinking="off")).chat(TR_PROMPT, max_tokens=100)
-    body = router.requests("translator")[0]["body"]
+    body = router.requests("radiance")[0]["body"]
     assert body["chat_template_kwargs"]["enable_thinking"] is False
     assert body["reasoning_effort"] == "none"
 
 
 def test_auto_asks_normally_then_rescues_without_thinking_and_says_so(router, keyed):
-    router.faults(reasoning_eats={"translator": 1})
+    router.faults(reasoning_eats={"radiance": 1})
     c = LLM(_prov(router, thinking="auto")).chat(TR_PROMPT, max_tokens=100)
     assert c.text.strip() and "without reasoning" in c.note
-    bodies = [r["body"] for r in router.requests("translator")]
+    bodies = [r["body"] for r in router.requests("radiance")]
     assert len(bodies) == 2
     assert "enable_thinking" not in bodies[0].get("chat_template_kwargs", {})
     assert bodies[1]["chat_template_kwargs"]["enable_thinking"] is False
 
 
-def test_the_rescue_is_reported_on_the_chapter_and_not_swallowed(db, store, llm, chapter, router, keyed):
-    from app.pipeline.loop import translate_chapter
-
-    router.faults(reasoning_eats={"translator": 1})
-    router.script(reviewer=[{"overall": "clean", "findings": []}])
-    novel_id, chapter_id = chapter
-    lines: list[str] = []
-    res = translate_chapter(
-        db,
-        store,
-        LLM(_prov(router, thinking="auto")),
-        novel_id=novel_id,
-        chapter_id=chapter_id,
-        fix_rounds=0,
-        log=lines.append,
-    )
-    assert res.status == "final"
-    assert [m for m in lines if "without reasoning" in m], lines
-
-
 def test_thinking_on_never_sends_the_knobs_and_the_failure_names_the_setting(router, keyed):
-    router.faults(reasoning_eats={"translator": 9})
+    router.faults(reasoning_eats={"radiance": 9})
     with pytest.raises(LLModelError) as got:
         LLM(_prov(router, thinking="on")).chat(TR_PROMPT, max_tokens=100)
     assert "no text" in got.value.reason and "thinking" in got.value.reason
     assert got.value.retryable is False
-    bodies = [r["body"] for r in router.requests("translator")]
+    bodies = [r["body"] for r in router.requests("radiance")]
     assert all("enable_thinking" not in b.get("chat_template_kwargs", {}) for b in bodies)
 
 
@@ -240,16 +211,16 @@ def test_the_request_asks_for_everything_the_window_leaves_free(router, keyed):
     prov = _prov(router)
     llm = LLM(prov)
     llm.chat(TR_PROMPT)
-    asked = router.requests("translator")[0]["body"]["max_tokens"]
+    asked = router.requests("radiance")[0]["body"]["max_tokens"]
     prompt_chars = sum(len(str(m["content"])) for m in TR_PROMPT)
     assert asked == 250_000 - prompt_chars - 2048, "window minus prompt, no other cap"
 
     LLM(_prov(router, context_window=32_000)).chat(TR_PROMPT)
-    second = router.requests("translator")[-1]["body"]["max_tokens"]
+    second = router.requests("radiance")[-1]["body"]["max_tokens"]
     assert second == 32_000 - prompt_chars - 2048
 
     LLM(_prov(router, max_output_tokens=9_000)).chat(TR_PROMPT)
-    assert router.requests("translator")[-1]["body"]["max_tokens"] == 9_000
+    assert router.requests("radiance")[-1]["body"]["max_tokens"] == 9_000
 
     assert llm.chat(TR_PROMPT).budget == asked, "the chapter records the number it asked for"
 
@@ -262,7 +233,7 @@ def test_the_latency_probe_does_not_pay_for_a_reasoning_pass(router, keyed):
 
 
 def test_reasoning_tokens_are_reported_but_never_enforced(router, keyed):
-    router.faults(reasoning_eats={"translator": 1})
+    router.faults(reasoning_eats={"radiance": 1})
     eaten = LLM(_prov(router, thinking="auto"))
     c = eaten.chat(TR_PROMPT, max_tokens=64)
     assert c.tokens_out > 0 and c.finish_reason == "stop" and c.reasoning_tokens == 0
@@ -291,18 +262,17 @@ def test_a_role_can_use_its_own_model(router, monkeypatch):
     )
     llm = LLM(p)
 
-    def msgs(marker: str) -> list[dict]:
-        # the mock infers the role from the language contract's heading, which is how the
-        # request log can say which role a call came from
-        return [{"role": "system", "content": f"# {marker}"}, {"role": "user", "content": "你好"}]
+    def msgs() -> list[dict]:
+        return [{"role": "system", "content": "Answer briefly."}, {"role": "user", "content": "你好"}]
 
-    llm.chat(msgs("Translator — task contract"), role="translator", max_tokens=64)
-    llm.chat(msgs("Reviewer — task contract"), role="reviewer", max_tokens=64)
-    llm.chat(msgs("Synopsis — task contract"), max_tokens=64)
-    asked = [(r["role"], r["model"]) for r in router.requests()]
-    assert ("translator", "Qwen4-35B") in asked, asked
-    assert ("reviewer", "Qwen3.8-27B") in asked, asked
-    assert ("synopsis", "radiance") in asked, "an unnamed role uses the configured model"
+    llm.chat(msgs(), role="translator", max_tokens=64)
+    llm.chat(msgs(), role="reviewer", max_tokens=64)
+    llm.chat(msgs(), max_tokens=64)
+    # The wire carries a model and a prompt and nothing else — a router has no idea which role
+    # wrote the prompt — so this is the whole observable: which model each role's call reached.
+    asked = [r["model"] for r in router.requests()]
+    assert "Qwen4-35B" in asked and "Qwen3.8-27B" in asked, asked
+    assert "radiance" in asked, "an unnamed role uses the configured model"
     # the reviewer's own thinking=off reached the wire, the translator's did not
     bodies = {r["model"]: r["body"] for r in router.requests()}
     assert bodies["Qwen3.8-27B"].get("chat_template_kwargs", {}).get("enable_thinking") is False
@@ -321,6 +291,8 @@ def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):  # no
                 "translator": {"model": "Qwen4-35B", "concurrency": 99, "temperature": 1.7},
                 "reviewr": {"model": "typo"},
                 "fixer": {"model": ""},
+                # not a role any more: no job type and no brief, so `_role_overrides` must drop it
+                # rather than keep a setting that nothing can ever use
                 "synopsis": {"thinking": "sideways", "model": "Qwen4-35B"},
                 # A real role, not a spare name: a final chapter queues a librarian, so a novel whose
                 # filing runs on the expensive model is an operator's mistake, not a mystery.
@@ -330,7 +302,6 @@ def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):  # no
     )
     assert p.roles == {
         "translator": {"model": "Qwen4-35B"},
-        "synopsis": {"model": "Qwen4-35B"},
         "librarian": {"model": "cheap-librarian"},
     }, p.roles
     assert p.for_role("translator").concurrency == p.concurrency, "a role cannot take a knob"
@@ -340,7 +311,6 @@ def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):  # no
         "translator": "Qwen4-35B",
         "reviewer": "radiance",
         "fixer": "radiance",
-        "synopsis": "Qwen4-35B",
         "librarian": "cheap-librarian",
         # The adapter roles are in this list because every role the operator can set a model for has to
         # be in it: a drafted adapter is written by one of them, and a role quietly running on the

@@ -26,10 +26,9 @@ from pathlib import Path
 import pytest
 
 from adapters.registry import sha256 as adapter_sha256
-from app import jobs, repo
+from app import jobs, repo, translate_contract
 from app.api.submit import create_submit_app
 from app.db import DB
-from app.llm import Provider
 from app.store import Store
 from app.vm_client import VMClient
 from app.worker import Worker
@@ -451,10 +450,17 @@ def test_the_drafter_and_reviewer_are_separate_runs_with_separate_tools(pipe):
     assert not any(k.startswith("previous/") for k in review), "a reviewer does not need the history"
 
 
-def test_the_pipeline_uses_the_agent_runtime_and_the_pages_bound_it_itself(pipe):
-    """Two settings the pipeline has to obey: pi for these roles, and the operator's evidence limit."""
-    provider = Provider.from_settings(dict(pipe["db"].setting("provider") or {}))
-    assert provider.uses_agents("adapter_drafter") and provider.uses_agents("adapter_reviewer")
+def test_the_pipeline_runs_both_roles_in_the_box_and_obeys_the_page_bound(pipe):
+    """The pipeline's two structural promises: the roles are agent runs, and the evidence pass is as
+    long as the operator said and no longer.
+
+    There is no `runtime` setting to check any more, so the first half is now a fact about the
+    contract rather than about settings: a role the app can only dispatch to the guest is a role named
+    in `ROLE_OUTPUTS`, and this suite starts with the drafter's job being built at all.
+    """
+    assert {"adapter_drafter", "adapter_reviewer"} <= set(translate_contract.ROLE_OUTPUTS), (
+        "an adapter role with no contract has no way to run"
+    )
     vm = pipe["vm"]
     vm.pi_script = {"adapter_drafter": _draft(pipe["host"])}
     _start(pipe)

@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from app.text.chunks import word_count
+from app.text.normalize import word_count
 
 DELIM = "---"
 
@@ -248,22 +248,6 @@ def body_slots(body: str) -> dict[str, str]:
         end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
         out[m.group(1).strip().lower()] = text[m.end() : end].strip()
     return out
-
-
-def has_human_prose(entry: Entry | str) -> bool:
-    """Did a person type something into this body?
-
-    Ownership, not a list of names to remember: the preamble and every heading outside `AGENT_SLOTS`
-    belong to whoever wrote them (`## note`, `## habits`, anything a future release does not
-    recognise), which is what makes protecting a human's prose need no configuration.
-
-    Callers use it to decide what may be refreshed by something unattended. `merge_fields` only ever
-    adds — a merge that cannot make a file *smaller* is still quite capable of pasting a sentence
-    into the middle of a paragraph somebody wrote, which is why "it never deletes" is not the same
-    thing as "it never overwrites a person".
-    """
-    body = entry if isinstance(entry, str) else entry.body
-    return any(str(text or "").strip() for name, text in body_slots(body).items() if name not in AGENT_SLOTS)
 
 
 def render_body(parts: dict[str, str]) -> str:
@@ -505,73 +489,3 @@ def patch(
             f"(ceiling {ENTRY_WORDS}); say less or ask in open-questions.md"
         )
     return merged, write(path, merged)
-
-
-def merge_fields(old: Entry, new: Entry) -> Entry:
-    """What the librarian is allowed to do to an existing entry: add knowledge, never erase it.
-    Aliases accumulate, a set field is not overwritten by an empty one, counters add, and each
-    section of incoming prose is added only if that section does not already say it."""
-    merged = replace(
-        old,
-        target=new.target or old.target,
-        aliases=tuple(dict.fromkeys(old.aliases + new.aliases)),
-        gender=new.gender if old.gender == "unknown" and new.gender != "unknown" else old.gender,
-        role=new.role or old.role,
-        first_seen=min(x for x in (old.first_seen, new.first_seen) if x is not None)
-        if (old.first_seen or new.first_seen)
-        else None,
-        last_seen=max(x for x in (old.last_seen, new.last_seen) if x is not None)
-        if (old.last_seen or new.last_seen)
-        else None,
-        mentions=old.mentions + new.mentions,
-        extra={**new.extra, **old.extra},
-    )
-    # Prose is merged section by section, and only added: `## who` grows when the incoming text is
-    # not already in it, and a body that is nothing *but* prose becomes `## who` — leaving it as a
-    # preamble would park it where no librarian may ever write. Section-by-section is also what
-    # makes this idempotent: a whole-body substring test breaks the moment a human edits one section,
-    # and would paste a second `## who` heading into the middle of the first.
-    parts = body_slots(merged.body)
-    if parts.get("") and not any(k in parts for k in AGENT_SLOTS + HUMAN_SLOTS):
-        parts = {"who": parts.pop(""), **parts}  # a human's other sections stay where they were
-    changed = False
-    for name, text in body_slots(new.body).items():
-        text = str(text or "").strip()
-        if not text:
-            continue
-        key = "who" if name == "" else name
-        have = str(parts.get(key) or "")
-        if text.lower() in have.lower():
-            continue
-        parts[key] = f"{have}\n\n{text}".strip()
-        changed = True
-    if changed:
-        merged = replace(merged, body=render_body(parts))
-    return merged
-
-
-def keep_locked(old: Entry, merged: Entry) -> tuple[Entry, list[str]]:
-    """Re-apply the decided fields after a merge, and report what the merge wanted to change.
-
-    Without this a lock could be laundered: write the new spelling into the table, run export, and
-    the file follows the table. The conflict is reported rather than swallowed because a table and
-    a file that disagree is a thing the operator should see.
-
-    What comes back is the *merged* entry with the decided fields put back, not the old entry. This
-    used to answer `old` whenever nothing was locked, which quietly threw every merge away: an
-    unlocked entry never gained an alias, a role or a gender learned in a later chapter, and
-    `export_novel` reported that as `unchanged` — so the bug wore the costume of idempotence.
-    """
-    out = merged
-    conflicts = []
-    for key in old.locked:
-        if key == "locked":
-            continue
-        if getattr(merged, key, None) != getattr(old, key, None):
-            conflicts.append(
-                f"{old.slug}: {key} is decided as {getattr(old, key)!r}, incoming says "
-                f"{getattr(merged, key)!r}"
-            )
-            merged = replace(merged, **{key: getattr(old, key)})
-            out = merged
-    return out, conflicts

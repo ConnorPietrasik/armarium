@@ -17,7 +17,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 create table if not exists novels (
@@ -42,7 +42,8 @@ create table if not exists novels (
   bulk_path text,                               -- whole-novel TXT as downloaded (bulk-first sites)
   bulk_sha256 text,
   bulk_bytes integer,
-  last_read_number integer                      -- drives queue priority: reading now
+  last_read_number integer,                      -- drives queue priority: reading now
+  archived integer not null default 0            -- off the shelf: hidden from the list, nothing runs for it
 );
 
 create table if not exists chapters (
@@ -82,7 +83,6 @@ create table if not exists translations (
   created_at real not null,
   model text,
   prompt_version text,
-  glossary_version integer,
   target_path text,
   completeness_ratio real,
   reviewer_verdict_json text,
@@ -101,22 +101,6 @@ create table if not exists annotations (
   note text
 );
 
-create table if not exists glossary (
-  id integer primary key,
-  novel_id integer not null references novels(id) on delete cascade,
-  term text not null,
-  aliases_json text not null default '[]',
-  target text,
-  gender text not null default 'unknown',       -- male|female|neutral|unknown|evidence
-  gender_evidence_chapter integer,
-  role text, notes text,
-  source text not null default 'auto',          -- auto|user
-  locked integer not null default 0,
-  glossary_version integer not null default 1,
-  updated_at real not null,
-  unique (novel_id, term)
-);
-
 create table if not exists review_findings (
   id integer primary key,
   translation_id integer not null references translations(id) on delete cascade,
@@ -128,16 +112,9 @@ create table if not exists review_findings (
   resolved integer not null default 0
 );
 
-create table if not exists synopses (
-  id integer primary key,
-  novel_id integer not null references novels(id) on delete cascade,
-  chapter_id integer references chapters(id) on delete cascade,
-  summary text
-);
-
 create table if not exists jobs (
   id integer primary key,
-  type text not null,                           -- scrape|translate|review|fix|poll
+  type text not null,                           -- a job type belongs in jobs.TYPES and Worker.types
   novel_id integer references novels(id) on delete cascade,
   chapter_id integer references chapters(id) on delete cascade,
   payload_json text not null default '{}',
@@ -180,15 +157,6 @@ create table if not exists events (
   type text not null,
   message text,
   created_at real not null
-);
-
-create table if not exists pronoun_evidence (
-  id integer primary key,
-  novel_id integer not null references novels(id) on delete cascade,
-  glossary_id integer references glossary(id) on delete cascade,
-  chapter_id integer references chapters(id) on delete cascade,
-  token text not null,                          -- 他|她|它
-  context_excerpt text
 );
 
 create table if not exists allowlist (
@@ -296,6 +264,7 @@ ADDABLE_COLUMNS: list[tuple[str, str, str]] = [
     ("novels", "library_path", "text"),
     ("library_index", "kind", "text not null default 'term'"),
     ("library_index", "literal", "text"),
+    ("novels", "archived", "integer not null default 0"),
     ("agent_runs", "queue_job_id", "integer"),
     ("jobs", "not_before", "real"),
 ]
@@ -327,15 +296,12 @@ DEFAULT_SETTINGS: dict[str, object] = {
         # produced nothing, thinking_budget was ignored, only "do not think" translated
         # (16 s vs 46 s). The choice is the operator's, in the Settings panel.
         "thinking": "auto",
-        # How roles are run: "chat" asks the router for one completion per role, "pi" hands each
-        # role a directory and a tool set inside the scraper VM. `roles` below can name a runtime
-        # per role, which is how the roles are cut over one at a time.
-        # "pi" is what the app ships with, because it is what the design is: the roles read a job
-        # directory, use tools and answer with files, and the loop has been run end to end through a
-        # real guest to a chapter that finished `final`. "chat" stays as the escape hatch for a box
-        # that is down — and a fresh install with no scraper VM parks its jobs with a visible reason
-        # rather than quietly translating somewhere the design does not intend.
-        "runtime": "pi",
+        # There is no `runtime` setting any more. Every chapter role is a `pi` run inside the scraper
+        # VM — the app builds a job directory, the box runs the role with a shell-less tool list, and
+        # the app applies or refuses what comes back. The completion path that used to sit behind this
+        # setting is deleted, so there is nothing left to choose between and no setting that can put a
+        # chapter on a route the design does not intend. A box with no guest parks its jobs with a
+        # visible reason ("no scraper VM configured"), which is the honest failure.
         # How long the guest may keep one agent run before the app stops waiting for an answer
         # that will not come. Long by design: a chapter of translation with thinking on is minutes,
         # and the alternative (a short bound) fails the chapters that were going to work.
@@ -350,6 +316,12 @@ DEFAULT_SETTINGS: dict[str, object] = {
         # the gate that makes a bigger number mean something when it stops being one - and the
         # reason to keep it at 1 while one model is loaded at a time: a second role's model would
         # evict the first from the GPU.
+        # Raising it needs three things to agree, which is why the number is not simply bigger: this
+        # setting, ARMARIUM_GUEST_CONCURRENCY in the guest image (build.sh puts it in /etc/armarium/
+        # guest.env, so it is a rebuild), and the guest's memory ceiling for the agent's cgroup -
+        # 3G in the shipped unit, overridden at build time by a drop-in sized from the guest's RAM.
+        # Ask for more sessions than the ceiling holds and the runs are killed in the cgroup, which
+        # reaches the queue as a failed job with nothing in the UI naming memory as the cause.
         "agent_concurrency": 1,
         # --- the adapter pipeline ---------------------------------------------------------------
         # How many draft -> execute -> review rounds a site gets before the novel is parked with the
@@ -380,9 +352,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
         # judges; what each is shown and how big its ask is stay shared. The librarian belongs here
         # too and should be pointed at the cheap model: it runs once per chapter and decides spellings
         # rather than writing prose.
-        # `synopsis` is pinned to chat on purpose: it has no role brief, and a role with no brief must
-        # not be handed a directory and told to work out what a synopsis is.
-        "roles": {"synopsis": {"runtime": "chat"}},
+        "roles": {},
     },
     "fix_rounds": 4,
     "politeness_tier": "safe",
@@ -406,13 +376,12 @@ DEFAULT_SETTINGS: dict[str, object] = {
     # on, so the guest stops itself here instead - and never has a second visit dispatched onto a host
     # the first is still fetching. Kept below the dispatch timeout, which waits this plus two minutes.
     "scrape_visit_budget_s": 420,
-    # Previous chapters go into the prompt whole. Set a number to clip them.
-    "context_chars": None,
-    # The size of one translate ask, in English words. A long chapter is rendered in
-    # segments of roughly this size — each call still sees the whole chapter and the
-    # previous ones, and is asked for one delimited span — because output length is what
-    # makes a translation drift, not input length. 0 = one call per chapter.
-    "translate_chunk_words": 1500,
+    # Previous chapters travel with a job whole. There is no `context_chars` knob any more: clipping
+    # the neighbours is a capability cut (rule 12), and the only thing that ever read it was the
+    # deleted prompt-assembly code. There is no `translate_chunk_words` either — a `pi` translator is
+    # given the whole chapter and writes files, and the segment fence it used to be asked through went
+    # with the completion path. What the marker strings still do is let the app strip a leaked
+    # `<<<TRANSLATE-BEGIN>>>` out of a returned file (`translate_contract.MARKERS`).
 }
 
 

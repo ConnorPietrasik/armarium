@@ -5,6 +5,12 @@ server on a laptop says so instead of lying). `--local` runs the subset that is
 meaningful on a dev box; the server run is what `make doctor` / the panel action uses.
 
 Read-only by design: the doctor never repairs, it tells you what is not true.
+
+The host half — the unit, the libvirt domain and network, the firewall rules the guest needs, the
+ownership of the state directories — lives in `app/doctor_host.py` and runs unless `--local`. It runs
+commands, so every check there answers `skip` with a reason rather than a failure when the tool or the
+privilege is missing: a laptop must not fail a deployment for not being the server, and the server must
+not pass one for a missing rule.
 """
 
 from __future__ import annotations
@@ -71,6 +77,37 @@ def _read_env(path: str) -> dict[str, str]:
 def check_healthz(db: DB) -> Check:
     row = db.conn.execute("select 1 n").fetchone()
     return Check("app_healthz", OK if row and row["n"] == 1 else FAIL, "db answers select 1")
+
+
+#: how long a queue loop may go without writing its heartbeat before the doctor says so
+WORKER_STALE_S = 120.0
+
+
+def check_worker(db: DB) -> Check:
+    """Is the queue loop alive? The HTTP server answers happily with nothing running.
+
+    A worker thread that died on its first pass leaves two listeners, a green `/healthz` and a queue
+    that never moves — the failure an operator notices as "it has been translating for six hours" while
+    the numbers do not change. `Worker.run` writes `worker_heartbeat` every fifteen seconds, so the age
+    of that one row is the only honest answer to "is anybody working", and this is the check that reads it.
+    """
+    beat = db.setting("worker_heartbeat") or {}
+    if not isinstance(beat, dict) or not beat.get("at"):
+        return Check(
+            "worker_loop",
+            WARN,
+            "no heartbeat: no queue loop has run against this database "
+            "(is `--role all` or `--role worker` actually up?)",
+        )
+    age = repo.now() - float(beat["at"])
+    who = str(beat.get("worker") or "unknown")
+    if age > WORKER_STALE_S:
+        return Check(
+            "worker_loop",
+            WARN,
+            f"{who}: last pass {int(age)}s ago — the loop is stopped, or the process holding it died",
+        )
+    return Check("worker_loop", OK, f"{who}: last pass {int(age)}s ago")
 
 
 def check_db_writable(db: DB) -> Check:
@@ -213,6 +250,71 @@ def check_allowlist(cfg: Config, db: DB, vm: VMClient | None) -> Check:
     return Check("allowlist_sync", OK, f"{len(rows)} domain(s) applied in the guest")
 
 
+def check_submit_token(cfg: Config, *, vm: VMClient | None = None) -> Check:
+    """The machine token, in both directions, proven rather than assumed.
+
+    Nothing else in this report asks the question, and every other answer stays plausible without it.
+    An unset `ARMARIUM_SUBMIT_TOKEN` leaves the submit listener answering 403 "disabled" to everything
+    (`app/api/submit.py`), so a guest that was baked with the same empty value crash-loops on start
+    (`app/guest/agent.py` exits 2, and `Restart=always` hides that as flapping rather than as a failure).
+    The app still starts — `Config.missing_for_run()` only insists on the DB and the store — so what a
+    person sees is a UI that works, an Operations page that looks idle, and no chapter that ever moves.
+    `vm` is not used to decide anything; it is accepted so the caller can pass what it passes to
+    `check_vm`, and it names the box whose silence would otherwise be blamed on the box.
+    """
+    if not cfg.submit_token:
+        if not cfg.vm_ip:
+            return Check(
+                "submit_token",
+                WARN,
+                "unset: the machine submit listener answers 403 to everything. Harmless with no guest "
+                "configured; deploy/guest/build.sh refuses to bake an empty one into the image",
+            )
+        return Check(
+            "submit_token",
+            FAIL,
+            "unset while ARMARIUM_VM_IP is set: the submit listener refuses every post and a guest "
+            "built with the same empty token exits at startup. deploy/setup.sh generates it",
+        )
+    if len(cfg.submit_token) < 32:
+        return Check(
+            "submit_token", WARN, f"only {len(cfg.submit_token)} characters: use 32+ random hex bytes"
+        )
+    if vm is None or not cfg.vm_ip:
+        return Check("submit_token", OK, f"set ({len(cfg.submit_token)} chars); no VM to ask")
+    # The one proof available over the wire: the guest answers, and it answers *this* token.
+    try:
+        vm.healthz()
+    except VMError as e:
+        return Check(
+            "submit_token",
+            SKIP,
+            f"set locally; the guest did not confirm it ({e.reason[:120]}) — check_vm names the box",
+        )
+    return Check("submit_token", OK, "set, and the guest authenticates with the same value")
+
+
+def check_allowlist_configured(db: DB) -> Check:
+    """Is any site allowed at all? Separate from `allowlist_sync` on purpose.
+
+    `check_allowlist` answers one question — do the database and the box hold the *same* list — and it
+    correctly answers "yes, both empty" on a fresh install. This answers the other question, which is
+    whether there is anything to scrape: an empty list means the guest's proxy refuses every host, so
+    the first novel an operator pastes queues an adapter draft whose evidence pass is refused at the
+    proxy and fails three layers from its cause. Two facts, two checks: the day they shared one verdict,
+    "in sync" and "configured" kept overwriting each other (see `test_an_empty_applied_allowlist_…`).
+    """
+    rows = [str(r["domain"]) for r in repo.allowlist_rows(db)]
+    if not rows:
+        return Check(
+            "allowlist_configured",
+            WARN,
+            "no site is allowed yet: the guest's proxy denies every host, so add the site's domain in "
+            "Operations before adding a novel — adding a novel does not allow its host, deliberately",
+        )
+    return Check("allowlist_configured", OK, f"{len(rows)} domain(s) allowed")
+
+
 def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
     """Can a translation agent, running in the guest, actually reach the model router?
 
@@ -314,7 +416,17 @@ def run(
     vm: VMClient | None = None,
     db: DB | None = None,
     store: Store | None = None,
+    host: bool | None = None,
+    host_runner=None,
+    unit: str = "armarium",
+    domain: str = "armarium-guest",
+    service_user: str = "armarium",
 ) -> Report:
+    """`host` is the half that needs this machine's tools — systemctl, virsh, ufw, the ownership of the
+    state directories — and it defaults to "on unless --local", because those are exactly the things the
+    app cannot see from inside its own process and exactly the things that have made a dead deployment
+    look green. `host_runner` is the command runner, injected by any test that would rather answer
+    `virsh` than run it."""
     rep = Report()
     if db is None:
         db = DB.open(cfg.db_path) if cfg.db_path else DB.open(":memory:")
@@ -323,6 +435,7 @@ def run(
 
     rep.add_check(check_healthz(db))
     rep.add_check(check_db_writable(db))
+    rep.add_check(check_worker(db))
     rep.add_check(check_store(store, server=not local, prefix=cfg.store_prefix))
     provider = Provider.from_settings(db.setting("provider") or {})
     llm = LLM(provider) if provider.base_url and provider.model else None
@@ -334,12 +447,26 @@ def run(
         rep.add_check(check_traefik(cfg))
     if vm is None and cfg.vm_ip:
         vm = VMClient(cfg.vm_ip, cfg.vm_port, cfg.submit_token)
+    rep.add_check(check_submit_token(cfg, vm=vm))
     rep.add_check(check_vm(vm))
     for c in check_vm_firewall(vm):
         rep.add_check(c)
     rep.add_check(check_allowlist(cfg, db, vm))
+    rep.add_check(check_allowlist_configured(db))
     rep.add_check(check_agent_router(provider, vm))
     rep.add_check(check_adapter_registry(cfg, db, store))
+
+    want_host = (not local) if host is None else host
+    if want_host:
+        # imported here, not at the top: `app.doctor_host` is a module *about* `Check`, and a cycle
+        # between the two is the price of putting the host checks in their own file. It is paid at call
+        # time instead, which is also where the real command runner lives.
+        from app.doctor_host import host_checks, shell_runner
+
+        for c in host_checks(
+            cfg, run=host_runner or shell_runner, unit=unit, domain=domain, service_user=service_user
+        ):
+            rep.add_check(c)
     return rep
 
 
@@ -349,10 +476,21 @@ def main() -> int:
     apply_env_file()
     ap = argparse.ArgumentParser(prog="armarium-doctor")
     ap.add_argument("--local", action="store_true", help="dev-box subset (no host/libvirt checks)")
+    ap.add_argument("--host", action="store_true", help="run the host checks even with --local")
+    ap.add_argument("--unit", default="armarium", help="systemd unit name (default: armarium)")
+    ap.add_argument("--domain", default="armarium-guest", help="libvirt domain name of the scraper VM")
+    ap.add_argument("--service-user", default="armarium", help="user the unit runs as")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
     cfg = Config.from_env()
-    rep = run(cfg, local=args.local)
+    rep = run(
+        cfg,
+        local=args.local,
+        host=True if args.host else None,
+        unit=args.unit,
+        domain=args.domain,
+        service_user=args.service_user,
+    )
     if args.json:
         print(json.dumps(rep.as_dict(), indent=1))
     else:

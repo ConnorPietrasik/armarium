@@ -143,3 +143,8 @@ pre.raw {
 .err { color: var(--fail); }
 .kv { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px; font-size: 13.5px; }
 .kv div:nth-child(odd) { color: var(--muted); }
+
+/* The one destructive control in the SPA, on an archived novel only. It has to look different from
+   "Re-queue failed work" because the two are not recoverable in the same way. */
+button.danger { color: var(--fail); border-color: #4a2c2c; }
+button.danger:hover { background: #2a1717; border-color: #6d3b3b; }

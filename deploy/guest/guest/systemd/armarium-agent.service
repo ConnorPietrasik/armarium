@@ -28,11 +28,19 @@ ProtectSystem=strict
 # politeness state and its journal, all under /var/lib/armarium. Name the exception, or the
 # confinement is a bug dressed as a feature.
 ReadWritePaths=/var/lib/armarium
-# The cap that decides how many agent runs fit in this box is here, not in pins.json. A pi
-# session is node, and node under a bad prompt can decide to read the whole library into one
-# tool result; better that it dies in its own cgroup and the worker gets a failed job to
-# re-queue than that it finds the guest's OOM killer and takes the scraper down with it. Swap
-# off, so the limit is a limit and not an invitation to page the host for ten minutes.
+# The cap that decides how many agent runs fit in this box, and the one the app cannot see: the
+# `agent_concurrency` setting asks for a number of simultaneous `pi` runs, and this answers it. Swap off,
+# so the limit is a limit and not an invitation to page the host for ten minutes. A runaway agent should
+# die in its own cgroup and hand the worker a failed job, not find the guest's OOM killer and take the
+# scraper down with it.
+#
+# This value is the *shipped default*. build.sh writes
+# /etc/systemd/system/armarium-agent.service.d/30-memory.conf sized from the guest's RAM
+# (ARMARIUM_GUEST_RAM_MB, 8192 on the server profile), which overrides it — so raising the setting in the
+# UI and rebuilding at 8 GB actually gets the concurrency, instead of hitting a constant chosen for a
+# 4 GB laptop. It is a drop-in and not an in-place edit because the image manifest hashes this file
+# against the checkout to answer "is the VM behind?", and rewriting it during the build would report
+# permanent drift.
 MemoryMax=3G
 MemorySwapMax=0
 ProtectHome=yes

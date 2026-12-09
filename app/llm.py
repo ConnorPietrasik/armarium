@@ -39,26 +39,11 @@ THINKING_OFF: dict[str, Any] = {
 }
 
 
-def _runtime(value) -> str:
-    """`pi` or `chat`, and never anything else. A typo here would otherwise mean "no agents",
-    which looks like a working system that happens to be slow."""
-    text = str(value or "").strip().lower()
-    return text if text in RUNTIMES else "chat"
-
-
 def _pos_int(value) -> int | None:
     """Settings hold None/""/0 for "no limit"; anything else has to be a real number."""
     if value in (None, "", 0, "0"):
         return None
     return int(value)
-
-
-# How a role is run. `chat` is the original path: one completion per role, JSON in, JSON out,
-# everything pasted into one prompt. `pi` hands the role a directory and a shell-less tool set and
-# reads files back. Both are supported on purpose: the chat path is what every offline test drives
-# and what the operator falls back to when the VM is down, and "the agents are running" has to be a
-# setting someone changes, not a redeploy.
-RUNTIMES = ("chat", "pi")
 
 
 class LLModelError(RuntimeError):
@@ -67,26 +52,27 @@ class LLModelError(RuntimeError):
         self.reason, self.status, self.retryable = reason, status, retryable
 
 
-# The roles the pipeline knows. A role is not an agent with its own opinions: it is a
-# prompt contract plus, optionally, a model of its own.
-# Every role the app may run, so a typo in `provider.roles` cannot silently give one role a different
-# window, concurrency or temperature (`_role_overrides` drops unknown roles). `librarian` is here
-# because a final chapter now queues one: without it the role would inherit the default model and no
-# operator could point it at the cheap one, and the doctor's "how is each role run" would be a list
-# with a hole in it.
-# The adapter roles are settable like any other: drafting is a code-writing job that wants a
-# strong model and reviewing is a reading job that often does not, and the operator is the
-# one who knows which model is which.
+#: Every role the app may run, so a typo in `provider.roles` cannot silently give one role a
+#: different window or model (`_role_overrides` drops unknown roles), and so preflight can name the
+#: role that asked for a model the router does not serve.
+#:
+#: This list and `translate_contract.ROLE_OUTPUTS` have to say the same thing, and `make check` says
+#: so: a role here with no agent role behind it is configurable in Settings, checked by preflight,
+#: and never called — the operator believes they have configured something. `synopsis` used to be on
+#: this list; it has no brief and no job type, so it went with the completion path rather than
+#: staying as a role that could be set but never run.
 ROLES = (
     "translator",
     "reviewer",
     "fixer",
-    "synopsis",
     "librarian",
     "adapter_drafter",
     "adapter_reviewer",
 )
-ROLE_KEYS = ("model", "base_url", "thinking", "max_output_tokens", "runtime")
+# The four keys a role may differ on, and nothing else (rule: models are per role, everything else
+# is shared). `runtime` used to be here; a role is always a `pi` run in the scraper VM now, so there
+# is no second way to be run and no setting that can quietly choose it.
+ROLE_KEYS = ("model", "base_url", "thinking", "max_output_tokens")
 
 
 def _role_overrides(value) -> dict[str, dict]:
@@ -109,11 +95,6 @@ def _role_overrides(value) -> dict[str, dict]:
         keep = {k: v for k, v in over.items() if k in ROLE_KEYS and v not in (None, "")}
         if keep.get("thinking") not in (None, "off", "auto", "on"):
             keep.pop("thinking")
-        if "runtime" in keep:
-            # Coerced here rather than trusted: `{"translator": "pi"}` reaching Provider as
-            # "agent" would mean "not pi" by one reading and "pi" by another, and the only
-            # observable difference is that the queue never moves.
-            keep["runtime"] = _runtime(keep["runtime"])
         if "base_url" in keep:
             keep["base_url"] = str(keep["base_url"]).rstrip("/")
         if "max_output_tokens" in keep:
@@ -143,12 +124,6 @@ class Provider:
     #   on   — send nothing and let it think (this router used 40 000/40 000 tokens on one
     #          chapter and still returned no text; thinking_budget was ignored outright)
     thinking: str = "auto"
-    # `chat` or `pi`; see RUNTIME. Which roles exist and what they are shown is identical either
-    # way — this only chooses who does the work and how the answer comes back.
-    # "chat" here is a fail-safe, not the shipped answer: `DEFAULT_SETTINGS` in `app/db.py` says
-    # "pi", and a provider dict that leaves the key out is not an unconfigured app but a typo or a
-    # hand-written one. Spending money on VM runs nobody asked for is the worse way to be wrong.
-    runtime: str = "chat"
     extra_body: dict[str, Any] = field(default_factory=dict)
     # Output budget = whatever the model's own context window leaves free, unless the
     # operator names a number. This is not a cost control: it is what makes the request
@@ -179,28 +154,11 @@ class Provider:
             run_window=p.get("run_window"),
             retries=int(p.get("retries", 3)),
             thinking=thinking,
-            runtime=_runtime(p.get("runtime")),
             extra_body=dict(p.get("extra_body") or {}),
             max_output_tokens=_pos_int(p.get("max_output_tokens")),
             context_window=_pos_int(p.get("context_window")),
             roles=_role_overrides(p.get("roles")),
         )
-
-    def runtime_for(self, role: str | None) -> str:
-        """How this role is run. Roles are cut over one at a time — a translator can be a `pi`
-        run in the VM while its reviewer is still a completion — so the answer is per role and
-        not per provider."""
-        return self.for_role(role).runtime
-
-    def uses_agents(self, role: str | None = None) -> bool:
-        """True when the role (or any role, given none) is a `pi` run in the scraper VM."""
-        if role is None:
-            return self.runtime == "pi" or any(r == "pi" for r in self.role_runtimes().values())
-        return self.runtime_for(role) == "pi"
-
-    def role_runtimes(self) -> dict[str, str]:
-        """Every role and how it will be run, for the UI and the doctor."""
-        return {role: self.runtime_for(role) for role in ROLES}
 
     def for_role(self, role: str | None) -> Provider:
         """The provider as one role sees it — itself when that role has no override."""

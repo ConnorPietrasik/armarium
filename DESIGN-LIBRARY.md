@@ -1,4 +1,4 @@
-Armarium is a self-hosted scraper for Chinese web novels. It uses LLMs to translate them. Python/FastAPI/SQLite, with a FastAPI app for scraping and other user actions and a worker running a per-chapter translation pipeline (translate → deterministic post-checks → review → fix → repeat until clean → save synopsis + glossary + pronoun check).
+Armarium is a self-hosted scraper for Chinese web novels. It uses LLMs to translate them. Python/FastAPI/SQLite, with a FastAPI app for scraping and other user actions and a worker running a per-chapter translation pipeline (a `pi` agent translates → deterministic byte checks → a second agent reviews → a third edits → repeat until clean → `final`, then the librarian files the names the chapter introduced).
 
 Some things to know:
 
@@ -20,10 +20,11 @@ app/
     scrape_contract.py
     api/{security,submit,ui}.py
     guest/agent.py
-    text/{chunks,encoding,normalize,html_extract,split,numerals}.py
-    pipeline/{loop,prompts,glossary,parse,fixer,pronouns,synopsis,anomaly}.py
-adapters/{base,pilot}.py
-languages/zh/{translator,reviewer,fixer,synopsis}.md
+    text/{encoding,normalize,html_extract,split,numerals}.py
+    pipeline/anomaly.py           # the only thing left in app/pipeline: the scans that need no model
+    library/{entries,layout,index,ledger,rename,migrate,reconcile}.py
+    agent_loop.py agent_result.py adapter_loop.py adapter_result.py llm.py translate_contract.py
+adapters/{base,registry}.py        # no site adapter is ever committed; agent-config/roles/*.md are the briefs
 static/                    # dependency-free vanilla SPA, no build step
 test/{unit,pipeline,integration,mocks,mocks_test,live}
     check_contract.py lint_python.py
@@ -37,9 +38,9 @@ The current state of glossaries in prompts
 
 Each glossary entry in prompts is 245 characters (77 tokens)
 
-The whole glossary is injected to each and every translation call. And each and every review and fix call. In production today the glossary is injected to 8 calls per chapter (2 translate segments + about 6 review/fix calls on segment size of 1500 words today; measured on pilot fixture chapter)
+This is the state the library replaced, stated in the past tense on purpose: the whole glossary was injected into each and every translation call, and into each and every review and fix call. Measured on the pilot fixture chapter, that was 8 calls per chapter (2 translate segments plus about 6 review/fix calls at a 1500-word segment size)
 
-That’s 4.6k wasted tokens per call with 60 glossary entries, 11.5k with 150 and 30.8k with 400.
+That was 4.6k wasted tokens per call with 60 entries, 11.5k with 150 and 30.8k with 400.
 
 Meaning a chapter is 246k tokens with 400 entries. A novel with 2000 chapters is 492M tokens.
 
@@ -70,7 +71,7 @@ cast/          one file per person, term, place or technique
   <slug>.md
 synopsis/
   NNNN.md      one rolling synopsis per chapter
-style.md       per novel register rules and translation preferences (today in languages/zh/translator.md, welded to language)
+style.md       per novel register rules and translation preferences (this used to be welded into the language's translator prompt; it is a file per novel now)
 open-questions.md   the ambiguity ledger a human should read
 ```
 
@@ -141,7 +142,7 @@ pi \
 
 Flags passed:
 
-* `--model`, `--thinking` taken from per role model definitions in `provider.roles` (a `translator`, `reviewer`, `fixer`, `synopsis` role with configurable `model`, `thinking`, `max_output_tokens`)
+* `--model` and the model's own numbers are resolved per role from `provider.roles` (`translator`, `reviewer`, `fixer`, `librarian`, `adapter_drafter`, `adapter_reviewer` — each may differ only in `model`, `base_url`, `thinking`, `max_output_tokens`) and travel on the dispatch, because pi's own defaults (128 000 window, 16 384 output) cut a real draft off inside its own reasoning. What the image owns is each role's `--tools` list and its extra flags (`agent-config/roles.json`), so changing those means a rebuild.
 * `--tools read,grep,find` comma separated allowlist
 * `--append-system-prompt` with the role instructions
 * `--agent-dir`
@@ -185,7 +186,7 @@ New dir for each agent run:
 
 Agent then reads `cast/*.md`, `synopsis/*.md` as needed using grep and read. If a novel has 3000 names it’s the same cost per chapter as with 30 names.
 
-Per language role instructions (`languages/zh/*.md`) become the role briefs.
+The per-language role instructions became `agent-config/roles/*.md` — one brief per role, shipped read-only into the guest image, and the gate (`check_role_briefs`) refuses to ship a role that has no brief.
 
 Structured output by writing files
 
@@ -194,9 +195,9 @@ Nothing will ask a model to produce JSON any more.
 * translator: write `draft.md`, same number of paragraphs as `chapter.md`, same order. One blank line between paragraphs. No comments. Annotations as `[[...]]` footnotes at the end
 * reviewer: write `findings.md`, markdown list `- [blocking] (wrong_gender, para 12) note...`
 * fixer: edit `draft.md` in place (has permission for `edit` but not to rewrite the whole file)
-* librarian: write and update `cast/*.md`, `synopsis/NNNN.md`, `open-questions.md`
+* librarian: propose new `cast/*.md` cards and lines for `open-questions.md`; it creates, it never edits a card that already exists, and `synopsis/NNNN.md` is written by the human
 
-Delete the whole JSON repair apparatus (`app/pipeline/parse.py`, `_ask_json`, parsing fenced JSON).
+The JSON repair apparatus is deleted (`app/pipeline/parse.py`, `_ask_json`, fenced-JSON parsing): roles answer with files, and the deterministic checks are `read_back()` plus the checker in `app/translate_contract.py`.
 
 Deterministic post-checks already done in Python code are the teeth:
 
@@ -228,12 +229,12 @@ What is built
 
 Step 1 of the migration is landed:
 
-*   the library code lives in `app/library/`: `entries.py` (one entry is one file. Frontmatter with `term`, `target`, `aliases`, `gender`, `role`, `locked`, `first_seen`, `last_seen`, `mentions`. Prose below split into `##` sections) and `layout.py` (per novel directory, seeded with `style.md` and `open-questions.md` and `resolve()`), `index.py` for the name index and `export.py` for moving the table into files and back (command line `python -m app.library.export --all` or `--novel N` or `--import`)
+*   the library code lives in `app/library/`: `entries.py` (one entry is one file. Frontmatter with `term`, `target`, `aliases`, `gender`, `role`, `locked`, `first_seen`, `last_seen`, `mentions`. Prose below split into `##` sections) and `layout.py` (per novel directory, seeded with `style.md` and `open-questions.md` and `resolve()`), `index.py` for the name index and, on the operator's side, `migrate.py` (the one-way bridge off the retired glossary table: report, `--import` the missing cards, `--retire` the tables once every name they hold is owned by a file) and `reconcile.py` (`--all` / `--novel N`, rebuild `library_index` from the files and report `entries`, `broken`, `stale_removed`). There is no `export.py` and no `--import` direction any more: a command that writes files from a table and a command that writes the table from files cannot both exist without somebody guessing which one is the truth tonight.
 *   `library_index` in SQLite: `(novel_id, term, target, aliases_json, slug, gender, role, locked, first_seen, last_seen, mentions, sha256, path, updated_at)`. `locked` is 0 or 1 (mirrored: is anything decided - the fields themselves live in the file). Primary key is `(novel_id, term)`. Can be rebuilt from files (`rebuild()` removes rows that don’t have a file). `novels.library_path` holds the directory so renaming a novel can’t orphan its library
 *   what a chapter gets is `index_block()`: a one line entry per name that occurs in the source text (`- 西稚 → Xi Zhi · she · classmate (since ch 3, 40 mentions) — read cast/西稚.md before you write about them`). Plus a line about how many more there are and search for them not guess at them. Matching is substring for CJK (Chinese has no word boundaries), and whole word for latin names (“Al” is not sighted in “Alice”)
-*   locks and races: `entries.patch()` refuses to change a field named in `locked:` unless the caller passes `force=True` (only the authenticated UI route and the operator CLI pass it). Also refuses any non-human caller trying to change `locked:` itself. `merge_fields` only ever adds. `keep_locked` puts decided fields back after a merge and returns the disagreements. `export_novel` reports them as `conflicts` and the CLI prints them. A lock must not be launderable by writing the new spelling into the table and running the export
-*   UI gained `GET` `POST` `/api/novels/{id}/library` `GET` `PUT` `/api/novels/{id}/library/{slug}` (which reports the entry split into `sections`, its `lockable` fields and its word count) `PUT` `/api/novels/{id}/library/text` for `style.md` and `open-questions.md` only `POST` `/api/novels/{id}/library/export` and the SPA has a library tab where ticking a field decides it. What a human *changes* becomes decided and nothing else does
-*   export’s result keys are `created` `updated` `unchanged` `decided` `conflicts` `broken` `entries` (no `locked_skipped` any more. Skipping a whole file over a lock threw away aliases and prose the table had legitimately learned and froze the entry for no reason)
+*   locks and races: `entries.patch()` refuses to change a field named in `locked:` unless the caller passes `force=True` (only the authenticated UI route and the operator CLI pass it). Also refuses any non-human caller trying to change `locked:` itself. A merge only ever adds what is missing (aliases union, an empty proposal never blanks a spelling, prose is added only where the section does not already say it), and a proposed change to a locked field comes back to the agent as a named refusal, so a lock cannot be laundered by a confident role. `rename.py` is the one operation allowed to move a decided spelling, because it is the one that also reaches into stored chapters (rule 39 in AGENTS.md)
+*   UI gained `GET` `POST` `/api/novels/{id}/library` `GET` `PUT` `/api/novels/{id}/library/{slug}` (which reports the entry split into `sections`, its `lockable` fields and its word count) `PUT` `/api/novels/{id}/library/text` for `style.md` and `open-questions.md` only, `POST` `/api/novels/{id}/library/rebuild` (the cache, from the files) and `POST` `/api/novels/{id}/library/rename` (the only door through which a spelling the book already uses can move — the card route refuses a changed `target` with 409 once the novel has stored text), and the SPA has a library tab where ticking a field decides it. What a human *changes* becomes decided and nothing else does
+*   a rename reports `re_rendered` `requeued` `unchanged` `spellings` and `annotations_dropped`: the forms it rewrote, the chapters sent back through the loop instead of being rewritten, and the reader annotations that could not follow. An annotation left pointing at the wrong word is worse than a missing one, and a silent drop is the same failure as a silently ignored file.
 *   counters live in `library_index` not in the file, so bookkeeping never has to write through a decided field
 *   `Library.resolve()` is the whitelist that agents’ proposed paths are checked against (`cast/*.md` `synopsis/NNNN.md` `style.md` `open-questions.md`): absolute paths, traversal, anything resolving outside the novel’s directory and symlinks pointing out are refused
 *   proof: 533 offline tests pass (316 in `make test` and 217 in `make integration`) including that a replaced section does not stack, that an agent cannot write `## note`, the preamble or an unrecognised heading, that an agent’s write is refused for exceeding the section budget, that a lock cannot be laundered through the table, that a merge does not drop a section a human added beside the one being merged, that a sect is never introduced as a person without a gender, that a claimed name cannot become a second entry and cannot be stolen as another entry’s alias, that a name’s literal meaning survives the round trip through the file, that the reader’s name annotations come back longest-first and that the table round-trips through files
@@ -243,16 +244,16 @@ Migration
 
 Each step keeps the app working and testable:
 
-1. (built) Library file layout + export current glossary table to `cast/*.md` (one command, idempotent)
-2. (built, 2026-12-07) The translate contract is `app/translate_contract.py`, and it is the shared half of the wire the way `scrape_contract` is for scraping: the job directory (`chapter.md`, `prev-1.md`, `prev-2.md`, `index.md` for the names that occur, `style.md`, only the `library/cast/*.md` the chapter names, `brief.md` as the task card and `job.json` as the machine record), plus `read_back()` and the deterministic checks — a leaked segment fence, CJK left in the draft, a paragraph that vanished, a draft a tenth of the size, a name whose decided spelling does not appear, a file nobody asked for. These split into two verdicts, because a real chapter made the difference unavoidable: a paragraph that vanished or a draft a tenth of the size is *not a translation* and is refused, while CJK left beside a correctly spelled name or a decided name written another way is a translation with one edit to make — it is stored as a candidate, carries a blocking finding, and the **fixer** is queued. A clean review does not finalise over an open finding of that kind, and only the checker closes it, by comparing the edited text again. `provider.runtime = "chat" | "pi"` is a setting (Operations, validated against `RUNTIMES` on save), with `provider.roles` able to name a runtime per role so the cut over is one role at a time. The guest endpoint that runs `pi` on a job (`/guest/translate`, tmpfs work directory, `--tools` from `agent-config/roles.json`, pi's own JSONL kept), the submit endpoint that carries the result back (`/machine/translate` on the internal port) and the worker's dispatch are all landed, and the whole loop has been run through a real guest against a real router with a chapter ending `final` (`test/live/test_agent_loop_live.py`).
-3. (built for translator/reviewer/fixer and the librarian, 2026-12-07) A draft is stored as a candidate, a review is findings plus the verdict that decides `final`/`stalled`, a fix round is a new candidate and a re-review, and a chapter that reaches `final` queues the librarian once (`library` is a job type the shipped worker claims, and only when the librarian's own runtime is `pi`). The librarian returns whole cards under `out/library/` and the app applies them: path whitelist, `entries.patch()` never called with `force`, the digest the role was actually shown, aliases added rather than replaced, `style.md` and `open-questions.md` append-only because closing a question and rewriting house style are human acts. What it is refused comes back as a refusal with a reason, not a silent no-op. A name a drafting role invents becomes an unlocked entry through `app/library/ledger.py` (creates only, never edits a living entry); `synopsis/NNNN.md` is still written by hand. All of it, the filing included, runs end to end in `test/live/test_agent_loop_live.py` against a real router with a real guest, which is the only kind of proof that a patch gate is not just a function nobody called.
-4. Librarian replaces glossary merge and pronoun checker
-5. Remove `app/pipeline/glossary.py` `app/pipeline/parse.py` `app/pipeline/pronouns.py` glossary table and UI tab JSON test goldens
+1. (built) Library file layout; the glossary table is gone and `python -m app.library.migrate` is the one-way bridge that used to move its rows into `cast/*.md` (report → `--import` → `--retire`)
+2. (built, 2026-12-07) The translate contract is `app/translate_contract.py`, and it is the shared half of the wire the way `scrape_contract` is for scraping: the job directory (`chapter.md`, `prev-1.md`, `prev-2.md`, `index.md` for the names that occur, `style.md`, only the `library/cast/*.md` the chapter names, `brief.md` as the task card and `job.json` as the machine record), plus `read_back()` and the deterministic checks — a leaked segment fence, CJK left in the draft, a paragraph that vanished, a draft a tenth of the size, a name whose decided spelling does not appear, a file nobody asked for. These split into two verdicts, because a real chapter made the difference unavoidable: a paragraph that vanished or a draft a tenth of the size is *not a translation* and is refused, while CJK left beside a correctly spelled name or a decided name written another way is a translation with one edit to make — it is stored as a candidate, carries a blocking finding, and the **fixer** is queued. A clean review does not finalise over an open finding of that kind, and only the checker closes it, by comparing the edited text again. There is no runtime setting: `runtime`, `RUNTIMES` and `uses_agents()` are deleted and every chapter role is a `pi` run, because a fallback path nobody reads is a second pipeline that rots (AGENTS rule 19). The guest endpoint that runs `pi` on a job (`/guest/translate`, tmpfs work directory, `--tools` from `agent-config/roles.json`, pi's own JSONL kept), the submit endpoint that carries the result back (`/machine/translate` on the internal port) and the worker's dispatch are all landed, and the whole loop has been run through a real guest against a real router with a chapter ending `final` (`test/live/test_agent_loop_live.py`).
+3. (built for translator/reviewer/fixer and the librarian, 2026-12-07) A draft is stored as a candidate, a review is findings plus the verdict that decides `final`/`stalled`, a fix round is a new candidate and a re-review, and a chapter that reaches `final` queues the librarian once (`library` is a job type the shipped worker claims, unconditionally — there is no other path that could file a name). The librarian returns whole cards under `out/library/` and the app applies them: path whitelist, `entries.patch()` never called with `force`, the digest the role was actually shown, aliases added rather than replaced, `style.md` and `open-questions.md` append-only because closing a question and rewriting house style are human acts. What it is refused comes back as a refusal with a reason, not a silent no-op. A name a drafting role invents becomes an unlocked entry through `app/library/ledger.py` (creates only, never edits a living entry); `synopsis/NNNN.md` is still written by hand. All of it, the filing included, runs end to end in `test/live/test_agent_loop_live.py` against a real router with a real guest, which is the only kind of proof that a patch gate is not just a function nobody called.
+4. (built, 2026-12-08) The librarian replaces the glossary merge and the pronoun checker. The checker's own lesson is kept as a rule rather than as code: a code-detected finding may only block the loop if some role can edit it.
+5. (done, 2026-12-08) `app/pipeline/{loop,prompts,glossary,pronouns,fixer,parse}.py`, `app/text/chunks.py`, `languages/`, `test/golden/`, the `glossary`/`pronoun_evidence`/`synopses` tables, `translations.glossary_version`, the glossary UI tab and the `runtime` setting are deleted, and `check_no_chat_path` fails the build if the shape comes back. What remains in `app/pipeline/` is `anomaly.py`: deterministic scans that need no model.
 
 Offline tests still pass: `test/mocks/` gains a fake `pi` that emits canned JSONL events and writes the expected files, the mock VM gains the translation endpoint, the shared contract lives in one module, like `scrape_contract` does for scraping.
 
 Questions
 
-* How will the operator edit glossary entries? Via existing SPA UI tab or editing files?
+* How does the operator edit a card? Both: the library tab, and the file, because the file is the truth and `reconcile` re-caches it. What the tab refuses is the one edit with consequences — a spelling the stored book already uses (rule 39).
 * How many concurrent agent runs should one VM take before the worker stops claiming translate jobs? Answered 2026-12-07: one, and the number is `provider.agent_concurrency` (the guest's own `ARMARIUM_GUEST_CONCURRENCY` has to say the same). It stays at 1 while 35B and 27B are two models that cannot be loaded in one GPU slot at once, and the worker's gate is `repo.runs_in_flight`.
-* Keep the chat pipeline as fallback or delete when agents work? Decided 2026-12-07: keep it, frozen. `synopsis` has no role brief, so `runtime: chat` is the only way it still works, and chat is the escape hatch for every role when the guest is down. Bug fixes only, nothing built on it.
+* Keep the chat pipeline as fallback or delete when agents work? Decided 2026-12-07 to keep it frozen; decided again 2026-12-08 to delete it. The arguments that flipped it: a path nothing tests end to end is not an escape hatch, it is a second pipeline that rots, and while both existed every fix had to be made twice or it was quietly missing in the one nobody was running; `synopsis` turned out not to need a role at all (previous chapters travel to the translator whole, and a per-chapter digest nobody reads is not a feature); and while both paths existed, every fix had to be made twice or quietly made once and discovered missing in the other. The guest being down is a parked job with a visible reason, which is the honest answer, not a silent downgrade to a different implementation of the same job.

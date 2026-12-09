@@ -1,153 +1,18 @@
-"""Code-side checks that do not need a model: pronoun attribution, tolerant parsing,
-edit-only fixing, anomaly detection."""
+"""Code-side checks that do not need a model.
+
+Anomaly detection is the one that runs on every chapter the guest brings home: a site that served a
+different novel, a paywall-truncated body, a duplicated page. It is deterministic on purpose — the
+alternative is asking a model whether the text looks wrong, in a pipeline whose model is the thing
+that has to read the text next.
+
+The pronoun attributer, the tolerant JSON parser and the edit-only fixer used to be in here. They
+were the completion path's machinery (JSON in, JSON out, spans to splice), and the path is deleted,
+so they went with it: a `pi` role answers with files and edits them itself.
+"""
 
 from __future__ import annotations
 
-import pytest
-
 from app.pipeline import anomaly
-from app.pipeline.fixer import apply_edits
-from app.pipeline.parse import (
-    ParseError,
-    parse_fix,
-    parse_review,
-    parse_translation,
-    resolve_spans,
-)
-from app.pipeline.pronouns import attribute, attribute_english, conflicts
-
-SRC = "西稚看着他走远了。她追出去，明野回过头。它趴在门槛上。其他事情另说。"
-
-
-# --- pronouns -------------------------------------------------------------
-
-
-def test_pronouns_are_attributed_to_the_nearest_preceding_name():
-    hits = attribute(SRC, {"西稚": 1, "明野": 2})
-    assert hits, "evidence must be found"
-    assert {(h.term, h.token) for h in hits} >= {("西稚", "他"), ("她", "她")} or [
-        h for h in hits if h.token == "她"
-    ]
-
-
-def test_other_is_not_a_pronoun():
-    hits = attribute("其他事情另说，别的意思。西稚说话。", {"西稚": 1})
-    assert "他" not in {h.token for h in hits}
-
-
-def test_pronoun_with_no_name_before_it_is_not_attributed():
-    assert attribute("他走了。", {"西稚": 1}) == []
-
-
-def test_conflicting_pronouns_around_one_name_are_a_conflict():
-    hits = attribute("西稚看着他。西稚笑了，她很高兴。", {"西稚": 1})
-    cf = conflicts(hits)
-    assert len(cf) == 1
-    assert set(cf[0].counts) == {"他", "她"}
-    assert "西稚" in cf[0].detail and "他×1" in cf[0].detail
-
-
-def test_english_side_alternation_is_visible_to_code():
-    """English has no free ride: the target text must not alternate for one name."""
-    text = "Xizhi smiled. She waved. Xizhi looked back and he grinned."
-    cf = conflicts(attribute_english(text, {"Xizhi": 1}))
-    assert cf and set(cf[0].counts) == {"she", "he"}
-
-
-def test_english_side_agreement_is_not_a_conflict():
-    text = "Xizhi smiled. She waved. She left."
-    assert conflicts(attribute_english(text, {"Xizhi": 1})) == []
-
-
-# --- parsing --------------------------------------------------------------
-
-
-def test_json_is_found_past_fences_and_prose():
-    raw = 'Sure, here you go:\n```json\n{"translation": "hi", "annotations": []}\n```\nHope that helps.'
-    assert parse_translation(raw)["text"] == "hi"
-
-
-def test_truncated_output_is_a_failure_not_a_pass():
-    with pytest.raises(ParseError):
-        parse_translation('{"translation": "half a chapter')
-    with pytest.raises(ParseError):
-        parse_translation("")
-
-
-def test_translation_without_text_is_rejected():
-    with pytest.raises(ParseError):
-        parse_translation('{"annotations": []}')
-
-
-def test_spans_resolve_to_offsets_and_drops_are_explained():
-    text = "the iron rooster refused to pay"
-    res = resolve_spans(
-        [
-            {"span": "iron rooster", "kind": "idiom", "note": "miser"},
-            {"span": "not present", "kind": "idiom", "note": "x"},
-        ],
-        text,
-    )
-    assert res.items[0]["span_start"] == 4 and res.items[0]["span_end"] == 16
-    assert res.dropped and res.dropped[0]["drop_reason"].startswith("span not found")
-
-
-def test_reviewer_verdict_cannot_disagree_with_its_own_findings():
-    parsed = parse_review(
-        '{"verdict": "clean", "findings": [{"severity": "blocking",'
-        '"kind": "omission", "span": "abc", "detail": "dropped"}]}'
-    )
-    assert parsed["verdict"] == "issues" and parsed["blocking"] == 1
-
-
-def test_review_kind_and_severity_are_normalised():
-    parsed = parse_review(
-        '{"verdict":"issues","completeness_ratio":0.9,"findings":['
-        '{"severity":"meh","kind":"vibes","span":"a"},'
-        '{"severity":"cosmetic","kind":"typo","span":"b"}]}'
-    )
-    kinds = {f["kind"] for f in parsed["findings"]}
-    assert "other" in kinds and "typo" in kinds
-    assert parsed["findings"][0]["severity"] == "blocking", "an unknown severity is treated as blocking"
-    assert parsed["completeness_ratio"] == 0.9
-
-
-def test_missing_completeness_ratio_stays_missing():
-    assert parse_review('{"verdict":"clean","findings":[]}')["completeness_ratio"] is None
-
-
-def test_fixer_shape():
-    parsed = parse_fix(
-        '{"edits":[{"finding":0,"span":"a","replacement":"b"},'
-        '{"span":123,"replacement":"x"}],"unfixable":[{"finding":1,"why":"evidence"}]}'
-    )
-    assert len(parsed["edits"]) == 1 and parsed["unfixable"]
-
-
-# --- fixer mechanics ------------------------------------------------------
-
-
-def test_edits_are_applied_and_everything_else_is_byte_identical():
-    text = "P1: one\n\nP2: two\n\nP3: three"
-    res = apply_edits(text, [{"span": "P2: two", "replacement": "P2: two, restored"}])
-    assert res.text == "P1: one\n\nP2: two, restored\n\nP3: three"
-    assert len(res.applied) == 1 and not res.skipped
-
-
-def test_overlapping_edits_are_skipped_with_a_reason():
-    text = "the iron rooster refused"
-    res = apply_edits(
-        text,
-        [{"span": "iron rooster", "replacement": "miser"}, {"span": "rooster refused", "replacement": "x"}],
-    )
-    assert len(res.applied) == 1 and len(res.skipped) == 1
-    assert res.skipped[0]["skip_reason"] == "overlaps an applied edit"
-
-
-def test_unlocatable_edits_are_skipped_not_guessed():
-    res = apply_edits("nothing like it", [{"span": "absent", "replacement": "x"}])
-    assert not res.changed and res.skipped[0]["skip_reason"] == "span not found"
-
 
 # --- anomaly detection ----------------------------------------------------
 

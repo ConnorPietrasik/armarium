@@ -17,13 +17,27 @@ ENV_LOAD := if [ -f .env ]; then while IFS= read -r line; do case "$$line" in [A
 $(VENV_STAMP): pyproject.toml
 	$(PY_BOOT) -m venv .venv
 	$(PIP) install --upgrade pip
-	$(PIP) install -e '.[dev]'
+	$(PIP) install -c constraints.txt -e '.[dev]'
 	@true > $(VENV_STAMP)
 
+# The stamp deliberately does not depend on constraints.txt: a fresh pin should be installed when the
+# operator chooses (`rm -rf .venv` or `make update`), not silently in the middle of a `make check` that
+# is supposed to be offline and take ten seconds.
 venv: $(VENV_STAMP)
 
-## contract gates: env names, no hardcoded addresses/ports/paths, adapter
-## contract completeness, languages/ prompt files, fixture inventory
+## re-pin constraints.txt from this venv, then run the gates and commit it with whatever the new
+## versions needed. Deliberate, and it prints that it is deliberate.
+lock: venv
+	@{ echo "# The versions this suite passes on, pinned so a deploy cannot drift into a version nobody tested."; \
+	   echo "#"; \
+	   echo "# Refreshed by \`make lock\` on $$(date -u '+%Y-%m-%d %H:%M UTC') from $$(python3 -V)."; \
+	   echo "# Run \`make check test integration lint\` before committing this file."; \
+	   $(PIP) freeze | grep -E '^[A-Za-z0-9]' | grep -viE '^(armarium|pip|setuptools|wheel)([= ]|$)'; \
+	 } > constraints.txt
+	@echo "constraints.txt re-pinned from the current venv: run the four gates, then commit it"
+
+## contract gates: env names and literal env loading, no hardcoded addresses/ports/paths, adapter
+## contract completeness and inventory, role briefs, no chat path, pinned dependencies
 check: venv
 	$(PY) test/check_contract.py
 

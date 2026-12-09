@@ -1,0 +1,42 @@
+# The versions this suite passes on, pinned so a deploy cannot drift into a version nobody tested.
+#
+# `make venv` and `deploy/update.sh` install with `-c constraints.txt`, which leaves the ranges in
+# pyproject.toml as the statement of what the app *accepts* and makes the environment *reproducible*:
+# `pip install -e .` alone on the server would pull whatever is newest the week of the first deploy, and
+# a web framework that changes its ASGI internals is not a thing to discover at 2am on the deployment
+# night. Nothing here is a claim that these versions are good forever; it is a claim that they were run.
+#
+# Refresh deliberately: `make lock`, then `make check test integration lint`, then commit it in one
+# commit with whatever code the new versions needed. Regenerating as a side effect of a broken venv is
+# how a pin stops meaning anything.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+click==8.5.1
+fastapi==0.165.2
+h11==0.16.0
+httpcore==1.0.9
+httptools==0.9.0
+httpx==0.29.0
+idna==3.21
+iniconfig==2.3.1
+opentelemetry-api==1.46.1
+packaging==26.4
+pluggy==1.7.0
+pydantic==2.14.4
+pydantic_core==2.50.5
+pyflakes==4.1.0
+Pygments==2.21.0
+pytest==9.2.0
+pytest-asyncio==1.5.0
+python-dotenv==1.2.4
+PyYAML==6.0.4
+ruff==0.17.6
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+uvicorn==0.55.0
+uvloop==0.23.0
+watchfiles==1.3.0
+websockets==17.4

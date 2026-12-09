@@ -184,6 +184,21 @@ def set_novel_state(
     )
 
 
+def set_novel_archived(db: DB, novel_id: int, archived: bool) -> bool:
+    """Take a novel off the shelf, or put it back. Returns False when there is no such novel.
+
+    A flag on the row and nothing else. Nothing is deleted: the object store stays immutable (rule 4),
+    the library files stay where they are, and the chapters stay readable — an archived novel is hidden
+    from the default list and has no work run for it, which is the whole of what the operator asked for
+    when they said "take this one off the list". Un-archiving is the exact inverse, so the act is safe
+    to try.
+    """
+    if db.conn.execute("select 1 from novels where id = ?", (novel_id,)).fetchone() is None:
+        return False
+    db.write("update novels set archived = ? where id = ?", (1 if archived else 0, novel_id))
+    return True
+
+
 # The site's own vocabulary for "this is finished". A completed novel is scraped once and
 # never re-polled: there is nothing new to fetch, and re-fetching is how you get blocked.
 COMPLETED_STATUSES = ("已完结", "完结", "完本", "已完成", "completed", "finished")
@@ -369,27 +384,39 @@ def add_translation(
     *,
     model: str,
     prompt_version: str,
-    glossary_version: int | None,
     target_path: str,
     status: str = "candidate",
     fix_rounds_used: int = 0,
     completeness_ratio: float | None = None,
 ) -> int:
     return db.insert(
-        "insert into translations(chapter_id, revision_id, created_at, model, prompt_version, glossary_version, "
-        "target_path, completeness_ratio, fix_rounds_used, status) values(?,?,?,?,?,?,?,?,?,?)",
+        "insert into translations(chapter_id, revision_id, created_at, model, prompt_version, "
+        "target_path, completeness_ratio, fix_rounds_used, status) values(?,?,?,?,?,?,?,?,?)",
         (
             chapter_id,
             revision_id,
             now(),
             model,
             prompt_version,
-            glossary_version,
             target_path,
             completeness_ratio,
             fix_rounds_used,
             status,
         ),
+    )
+
+
+def copy_tokens(db: DB, from_translation_id: int, to_translation_id: int) -> None:
+    """Carry a candidate's token counts onto the object it is re-rendered from.
+
+    The counters are informational (rule: nothing throttles on them), but a re-render that reported
+    0/0 would make a renamed chapter look like it had never been translated at all. The work was
+    done once, by the model; the copy is bookkeeping about that same work, not a new cost.
+    """
+    db.write(
+        "update translations set tokens_in = (select tokens_in from translations where id = ?), "
+        "tokens_out = (select tokens_out from translations where id = ?) where id = ?",
+        (from_translation_id, from_translation_id, to_translation_id),
     )
 
 
@@ -636,7 +663,7 @@ def resolve_findings(db: DB, translation_id: int, iteration: int) -> None:
     )
 
 
-# --- glossary -------------------------------------------------------------
+# --- the library: where a novel's files live ------------------------------
 
 
 def set_novel_library(db: DB, novel_id: int, path: str) -> None:
@@ -648,117 +675,6 @@ def set_novel_library(db: DB, novel_id: int, path: str) -> None:
 def novel_library(db: DB, novel_id: int) -> str:
     row = db.conn.execute("select library_path from novels where id = ?", (int(novel_id),)).fetchone()
     return str((row and row["library_path"]) or "")
-
-
-def glossary_rows(db: DB, novel_id: int) -> list[sqlite3.Row]:
-    return list(db.conn.execute("select * from glossary where novel_id = ? order by term", (novel_id,)))
-
-
-def glossary_version(db: DB, novel_id: int) -> int:
-    row = db.conn.execute(
-        "select coalesce(max(glossary_version), 0) v from glossary where novel_id = ?", (novel_id,)
-    ).fetchone()
-    return int(row["v"])
-
-
-def upsert_glossary(
-    db: DB,
-    novel_id: int,
-    term: str,
-    *,
-    target: str | None = None,
-    aliases: list[str] | None = None,
-    gender: str | None = None,
-    role: str | None = None,
-    notes: str | None = None,
-    source: str = "auto",
-    locked: bool | None = None,
-    bump_version: bool = True,
-) -> int:
-    """Agents never rewrite a locked entry: the update is skipped entirely for those
-    unless the caller is the user (source='user')."""
-    row = db.conn.execute(
-        "select * from glossary where novel_id = ? and term = ?", (novel_id, term)
-    ).fetchone()
-    version = glossary_version(db, novel_id)
-    if row and row["locked"] and source != "user":
-        return int(row["id"])
-    if row:
-        new_version = version + 1 if bump_version else version
-        db.write(
-            "update glossary set target = coalesce(?, target), aliases_json = coalesce(?, aliases_json), "
-            "gender = coalesce(?, gender), role = coalesce(?, role), notes = coalesce(?, notes), "
-            "source = ?, locked = coalesce(?, locked), glossary_version = ?, updated_at = ? where id = ?",
-            (
-                target,
-                json.dumps(aliases, ensure_ascii=False) if aliases is not None else None,
-                gender,
-                role,
-                notes,
-                source if row["source"] != "user" else "user",
-                locked,
-                new_version,
-                now(),
-                row["id"],
-            ),
-        )
-        return int(row["id"])
-    return db.insert(
-        "insert into glossary(novel_id, term, aliases_json, target, gender, role, notes, source, locked, "
-        "glossary_version, updated_at) values(?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            novel_id,
-            term,
-            json.dumps(aliases or [], ensure_ascii=False),
-            target,
-            gender or "unknown",
-            role,
-            notes,
-            source,
-            1 if locked else 0,
-            version + 1 if version else 1,
-            now(),
-        ),
-    )
-
-
-def rename_term(db: DB, novel_id: int, term: str, new_target: str) -> dict:
-    """The reader changed their mind about a name. Cheap half (re-render the stored
-    target text of final chapters) is done here; the expensive half (re-queue through
-    reviewer/fixer) is expressed as jobs so nothing silently re-translates."""
-    row = db.conn.execute(
-        "select * from glossary where novel_id = ? and term = ?", (novel_id, term)
-    ).fetchone()
-    if not row:
-        return {"ok": False, "reason": f"no glossary entry for {term!r}"}
-    db.write(
-        "update glossary set target = ?, source = 'user', glossary_version = ?, updated_at = ? where id = ?",
-        (new_target, glossary_version(db, novel_id) + 1, now(), row["id"]),
-    )
-    return {"ok": True, "glossary_id": int(row["id"]), "term": term, "target": new_target}
-
-
-# --- pronoun evidence -----------------------------------------------------
-
-
-def add_pronoun_evidence(
-    db: DB, novel_id: int, chapter_id: int | None, glossary_id: int | None, token: str, excerpt: str
-) -> None:
-    db.write(
-        "insert into pronoun_evidence(novel_id, glossary_id, chapter_id, token, context_excerpt) "
-        "values(?,?,?,?,?)",
-        (novel_id, glossary_id, chapter_id, token, excerpt),
-    )
-
-
-def pronoun_index(db: DB, novel_id: int) -> list[sqlite3.Row]:
-    return list(
-        db.conn.execute(
-            "select glossary_id, token, count(*) n from pronoun_evidence where novel_id = ? "
-            "group by glossary_id, token order by glossary_id, token",
-            (novel_id,),
-        )
-    )
 
 
 # --- synopses -------------------------------------------------------------

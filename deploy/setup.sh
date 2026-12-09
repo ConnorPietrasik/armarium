@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Armarium server setup — the one-time prep, idempotent, and honest about what it cannot prove.
 #
-# What it does: packages, the two state directories the app owns, the checkout's venv and .env (with
-# secrets generated only if absent), the host firewall rules the scraper VM needs, the guest image build
-# and domain definition, and the boot unit. Every step checks the world before changing it, so re-running
-# this is how you *verify* a server, not how you break one.
+# What it does: packages, the app's service user, the state directories it owns and the unit that runs it,
+# the checkout's venv and .env (with secrets generated only if absent), the host firewall rules the scraper
+# VM needs, the guest image build and domain definition, and the boot unit. Every step checks the world
+# before changing it, so re-running this is how you *verify* a server, not how you break one.
 #
 # What it does NOT do: it will not create the edge route, will not touch Traefik or Authelia, and will
 # not put a token in a file in this repo. Until the Portcullis merge in deploy/portcullis/ exists, the app
@@ -63,7 +63,27 @@ if [ ! -f "$ENV_FILE" ] && [ "$DRY" = "1" ] && [ -f "$REPO/.env.example" ]; then
 fi
 [ -f "$ENV_FILE" ] || { echo "no $REPO/.env: copy .env.example and set the paths (setup does not invent your topology)" >&2; exit 2; }
 echo "  settings from $ENV_FILE"
-set -a; . "$ENV_FILE"; set +a
+# Literal parse, never `source`. A value in this file is allowed to contain `$(...)`, a backtick or
+# a space, because nothing is meant to interpret it: the app parses it line by line, `make` splits
+# each line on the first `=`, and systemd and docker compose read the same bytes. A shell that
+# sources the file instead runs whatever a secret happens to say — as root, in the guest's case.
+load_env() { # load_env <file>: export every NAME=value line, each as one literal word
+  local _line _n _v
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+      ''|'#'*) continue ;;
+      [A-Za-z_]*) ;;
+      *) continue ;;
+    esac
+    _n=${_line%%=*}
+    _v=${_line#*=}
+    _v=${_v%\"}; _v=${_v#\"}; _v=${_v%\'}; _v=${_v#\'}
+    export "$_n=$_v"
+  done < "$1"
+  return 0
+}
+
+load_env "$ENV_FILE"
 missing=0
 for name in ARMARIUM_DB ARMARIUM_STORE ARMARIUM_ADAPTER_DIR ARMARIUM_VM_IP ARMARIUM_SUBMIT_PORT; do
   [ -n "${!name:-}" ] || { echo "  $name is unset in .env"; missing=1; }
@@ -119,18 +139,112 @@ if [ "$(cd "$REPO" && pwd)" != "$APP_REPO" ] && [ "$DRY" = "0" ]; then
 fi
 
 # --- secrets, only if absent -----------------------------------------------------------
-# An existing key is never regenerated: rotating the edge key invalidates every injected header and every
-# session at once, which arrives as "the app is broken" rather than as a rotation.
-if [ "$DRY" = "0" ]; then HAVE_ENV=$(sed -n 's/^ARMARIUM_EDGE_KEY=\(.*\)$/\1/p' "$REPO/.env" | head -1); else HAVE_ENV=""; fi
+# Three of them, and the previous version of this block wrote one. The other two were left blank in the
+# fresh .env with nothing said about them, which is how a first deploy ended up unable to scrape anything:
+#   ARMARIUM_SUBMIT_TOKEN  empty => the machine listener answers 403 to every post, and a guest image
+#                                baked with the same empty value exits at startup and flaps under
+#                                `Restart=always`. Nothing in the app refuses to start, so the UI worked
+#                                and no chapter ever moved.
+#   ARMARIUM_LLM_API_KEY   empty => no translation. It is *not* generated here: it is the panel's
+#                                `LLM_API_KEY` (the fleet router key the LLM compose deploys), because
+#                                this app is one client of a router the panel already owns the key to.
+# Existing values are never overwritten: rotating the edge key invalidates every injected header at once,
+# which arrives as "the app is broken" rather than as a rotation.
+env_has() { grep -q "^$1=." "$ENV_OUT" 2>/dev/null; }
+env_put() { # env_put <NAME> <value>: set or replace one line, literally, never appending a duplicate
+  local name="$1" value="$2"
+  if [ "$DRY" = "1" ]; then echo "  would: set $name in $ENV_OUT"; return 0; fi
+  if grep -q "^${name}=" "$ENV_OUT"; then
+    python3 - "$ENV_OUT" "$name" "$value" <<'PY'
+import sys
+
+# Written in Python rather than sed because a secret is allowed to contain `|`, `&` or `\`, and every
+# sed replacement delimiter and metacharacter turns one of those into a silently mangled value.
+path, name, value = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = open(path, encoding="utf-8").read().splitlines(keepends=True)
+out, hit = [], False
+for line in lines:
+    if line.startswith(f"{name}="):
+        out.append(f"{name}={value}\n")
+        hit = True
+    else:
+        out.append(line)
+if not hit:
+    out.append(f"{name}={value}\n")
+open(path, "w", encoding="utf-8").writelines(out)
+PY
+  else
+    printf '%s=%s\n' "$name" "$value" >> "$ENV_OUT"
+  fi
+  chmod 600 "$ENV_OUT"
+}
+generate() { # generate <NAME> <what it is for>: write a fresh secret only when the line is empty
+  if env_has "$1"; then echo "  $1 already set: left alone"; return 0; fi
+  local secret; secret="$(od -An -N48 -tx1 /dev/urandom | tr -d ' \n')"
+  if [ "$DRY" = "1" ]; then echo "  would: generate $1 into $ENV_OUT"; return 0; fi
+  env_put "$1" "$secret"
+  echo "  generated $1 ($2)"
+}
+
+# Secrets go where the configuration was read from — `--env PATH` exists precisely so a box can keep its
+# env outside the checkout, and a script that reads one file and writes secrets into another leaves an
+# operator with two half-configured files. Only the dry-run fallback to .env.example redirects, and then
+# to the file the real run would create.
+ENV_OUT="$ENV_FILE"
 if [ "$ENV_FILE" = "$REPO/.env.example" ]; then
-  echo "  would: create $REPO/.env from .env.example, then generate the secrets into it"
-elif [ -z "$HAVE_ENV" ]; then
-  KEY="$(od -An -N48 -tx1 /dev/urandom | tr -d ' \n')"
-  if [ "$DRY" = "1" ]; then echo "  would: write ARMARIUM_EDGE_KEY (generated) into .env";
-  else printf 'ARMARIUM_EDGE_KEY=%s\n' "$KEY" >> "$REPO/.env"; chmod 600 "$REPO/.env";
-       echo "  wrote ARMARIUM_EDGE_KEY. It must be copied into the panel's secrets before any route goes in."; fi
+  ENV_OUT="$REPO/.env"
+  if [ "$DRY" = "1" ]; then
+    echo "  would: create $ENV_OUT from .env.example, then generate the secrets into it"
+  else
+    cp "$REPO/.env.example" "$ENV_OUT"; chmod 600 "$ENV_OUT"
+  fi
+fi
+generate ARMARIUM_EDGE_KEY "it must be copied into the panel's secrets before any route goes in"
+generate ARMARIUM_SUBMIT_TOKEN "the machine API in both directions: the app dispatches with it, the guest submits with it"
+
+# The model key comes from the panel, not from this script. Portcullis owns it (`LLM_API_KEY` in
+# /opt/panel/.env, the one fleet key the LLM compose blocks deploy with); Armarium holds a copy under
+# its own name so the app and the guest image never have to read a file outside their own tree.
+if env_has ARMARIUM_LLM_API_KEY; then
+  echo "  ARMARIUM_LLM_API_KEY already set: left alone"
 else
-  echo "  ARMARIUM_EDGE_KEY already set: left alone"
+  PANEL_ENV_FILE="$(python3 "$REPO/deploy/guest/parse_env.py" --only ARMARIUM_PANEL_ENV "$ENV_FILE" 2>/dev/null || true)"
+  if [ -z "$PANEL_ENV_FILE" ]; then
+    # The name is in .env.example, so a dry run against that file still finds it. If it is in neither,
+    # say so: this script's own rule is that it does not guess a path.
+    PANEL_ENV_FILE="$(python3 "$REPO/deploy/guest/parse_env.py" --only ARMARIUM_PANEL_ENV "$REPO/.env.example" 2>/dev/null || true)"
+  fi
+  KEY=""
+  if [ -z "$PANEL_ENV_FILE" ]; then
+    echo "  WARN ARMARIUM_PANEL_ENV is unset, so this script will not go looking for the panel's .env."
+    echo "       Set it (see .env.example) or paste LLM_API_KEY onto ARMARIUM_LLM_API_KEY by hand."
+  fi
+  for want in LLM_API_KEY OMNISSIAH_API_KEY; do
+    [ -n "$PANEL_ENV_FILE" ] || break
+    # The panel's .env is 0600 root, so the read goes through sudo when this shell is not privileged
+    # enough. `--only` prints nothing but the value, so no other secret can leak into this terminal.
+    if [ -r "$PANEL_ENV_FILE" ]; then
+      KEY="$(python3 "$REPO/deploy/guest/parse_env.py" --only "$want" "$PANEL_ENV_FILE" 2>/dev/null || true)"
+    elif [ "$DRY" = "0" ] && command -v sudo >/dev/null; then
+      KEY="$(sudo -n python3 "$REPO/deploy/guest/parse_env.py" --only "$want" "$PANEL_ENV_FILE" 2>/dev/null || true)"
+    fi
+    [ -n "$KEY" ] && { echo "  took ARMARIUM_LLM_API_KEY from $want in $PANEL_ENV_FILE"; break; }
+  done
+  if [ -n "$KEY" ]; then
+    if [ "$DRY" = "1" ]; then echo "  would: write ARMARIUM_LLM_API_KEY (from the panel) into $ENV_OUT"; else
+      env_put ARMARIUM_LLM_API_KEY "$KEY"; echo "  wrote ARMARIUM_LLM_API_KEY"
+    fi
+  elif [ "$DRY" = "1" ]; then
+    echo "  would: copy LLM_API_KEY from ${PANEL_ENV_FILE:-the panel env} into ARMARIUM_LLM_API_KEY (not readable in a dry run)"
+  elif [ -n "$PANEL_ENV_FILE" ]; then
+    echo "  WARN no model key: $PANEL_ENV_FILE has no LLM_API_KEY (or this user cannot read it)."
+    echo "       Until it is set, preflight fails with 'no key in env ARMARIUM_LLM_API_KEY' and nothing"
+    echo "       translates. Fix either way:"
+    echo "         sudo python3 $REPO/deploy/guest/parse_env.py --only LLM_API_KEY $PANEL_ENV_FILE"
+    echo "       and paste the value onto ARMARIUM_LLM_API_KEY in $ENV_OUT, or re-run this script as root."
+    echo "       deploy/guest/build.sh refuses to bake an image without it, so the guest cannot be built"
+    echo "       from this state by accident."
+  fi
 fi
 
 # --- firewall: what the guest needs from the host ---------------------------------------
@@ -181,6 +295,73 @@ run make -C "$REPO" venv
 echo "  gates on this box:"
 run make -C "$REPO" check
 
+# --- the service: user, unit, and what it is allowed to write -------------------------------
+# One unit, one process, three jobs inside it: the UI, the machine listener and the queue loop
+# (`--role all`). The unit used to be the part nobody wrote, so the RUNBOOK's "start the app" meant a
+# `python -m app.main` under a shell or a unit somebody invented at 2am — always missing the worker,
+# because `--role all` did not start one either, and a server like that translates nothing while its
+# queue looks full. Both halves are fixed here, so they have to stay together.
+SERVICE=armarium.service
+SVC_USER=armarium
+need_root "service user, unit, and ownership of the state directories"
+if id -u "$SVC_USER" >/dev/null 2>&1; then
+  echo "  user $SVC_USER exists (uid $(id -u "$SVC_USER"))"
+else
+  run useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
+fi
+# Everything the app writes, named in .env and nowhere else. The library is included because the cast
+# files are the truth and a service that cannot write them cannot file a name it just translated.
+STATE_DIRS=( "$(dirname "$ARMARIUM_DB")" "$(dirname "$ARMARIUM_STORE")" "$ARMARIUM_ADAPTER_DIR" )
+[ -n "${ARMARIUM_LIBRARY:-}" ] && STATE_DIRS+=( "$ARMARIUM_LIBRARY" )
+for d in "${STATE_DIRS[@]}"; do
+  run install -d -m 0750 -o "$SVC_USER" -g "$SVC_USER" "$d"
+  # `-R` only when something is actually wrong: a store with six hundred thousand objects is not
+  # recursively chowned on every re-run of a script that is meant to be a way of verifying a server.
+  if [ "$DRY" = "0" ] && [ -n "$(find "$d" ! -user "$SVC_USER" -print -quit 2>/dev/null)" ]; then
+    echo "  doing: chown -R $SVC_USER $d"; chown -R "$SVC_USER:$SVC_USER" "$d"
+  elif [ "$DRY" = "1" ]; then echo "  would: chown -R $SVC_USER $d (if anything in it is not already owned)"; fi
+done
+if [ -f "$ENV_FILE" ]; then
+  # root owns it and the service group may read it: systemd reads EnvironmentFile as root, and the app
+  # also reads .env from its working directory (it only `setdefault`s, so the environment wins), and 0600
+  # root would make that read raise inside the service user.
+  run chown "root:$SVC_USER" "$ENV_FILE"; run chmod 0640 "$ENV_FILE"
+fi
+UNIT_SRC="$REPO/deploy/systemd/$SERVICE"
+[ -f "$UNIT_SRC" ] || { echo "  $UNIT_SRC is missing; the unit cannot be installed from nowhere" >&2; exit 2; }
+PREFIX="$(cd "$(dirname "$ENV_FILE")" && pwd)"   # the checkout, which is where .env lives
+if [ "$DRY" = "1" ]; then
+  echo "  would: install /etc/systemd/system/$SERVICE from $UNIT_SRC, prefix $PREFIX"
+else
+  python3 - "$UNIT_SRC" "/etc/systemd/system/$SERVICE" "$PREFIX" <<'PYUNIT'
+import sys
+
+src, dst, prefix = sys.argv[1:4]
+text = open(src, encoding="utf-8").read().replace("/opt/armarium-repo", prefix)
+open(dst, "w", encoding="utf-8").write(text)
+PYUNIT
+  chmod 0644 "/etc/systemd/system/$SERVICE"
+fi
+# systemd cannot interpolate an EnvironmentFile value into `ReadWritePaths=`, and `ProtectSystem=strict`
+# with the store on another volume is a service that starts and then cannot write a file — so the paths
+# .env names are written into a drop-in at install time. Regenerated from .env on every run: edit .env
+# and re-run this script, never the drop-in.
+DROP="/etc/systemd/system/$SERVICE.d/state.conf"
+if [ "$DRY" = "1" ]; then
+  echo "  would: write $DROP: ReadWritePaths=${STATE_DIRS[*]} $PREFIX/var"
+else
+  install -d -m 0755 "$(dirname "$DROP")"
+  {
+    echo "# generated by deploy/setup.sh from $ENV_FILE — change .env and re-run setup, not this file"
+    echo "[Service]"
+    printf 'ReadWritePaths=%s\n' "${STATE_DIRS[*]} $PREFIX/var"
+  } > "$DROP"
+  systemctl daemon-reload
+fi
+run systemctl enable "$SERVICE"
+echo "  not started by this script: run deploy/doctor.sh, then 'systemctl start $SERVICE'."
+echo "  (the unit is $SERVICE, the checkout it points at is $PREFIX; update.sh takes --unit ${SERVICE%.service})"
+
 # --- the guest: image, domain, boot unit --------------------------------------------------
 if [ "$IMAGE" = "1" ] && command -v virsh >/dev/null; then
   need_root "image build and domain definition"
@@ -199,6 +380,7 @@ else
 fi
 
 echo "== done. Not done on purpose:"
+echo "   * the service is enabled but not started: deploy/doctor.sh first, then systemctl start armarium"
 echo "   * no edge route: deploy/portcullis/ (fragments.md) has to be merged into the panel first, and"
 echo "     ARMARIUM_EDGE_KEY has to be the same value on both sides. Until then the app is loopback-only."
 echo "   no first novel: add one through the UI; that is the run that drafts the site's adapter."

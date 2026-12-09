@@ -18,15 +18,23 @@ only that the happy path parses.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field, replace
 
 
 @dataclass
 class PiRun:
-    """One agent run as the guest would have produced it."""
+    """One agent run as the guest would have produced it.
 
-    files: dict[str, str] = field(default_factory=dict)
+    `files` is the answer's content, and it may also be a callable that takes the job and returns the
+    content. That is not cleverness for its own sake: a suite that runs the same role over sixty
+    chapters cannot hand all sixty one fixed `draft.md`, and the chat path's mock router had exactly
+    the same feature (`stub_translation(asked_for(blob))`) for exactly the same reason — the answer a
+    contract accepts depends on the chapter it is answering.
+    """
+
+    files: object = field(default_factory=dict)
     errors: int = 0
     error_message: str = ""
     stop_reason: str = "stop"
@@ -122,12 +130,16 @@ def run(role: str, job: dict, canned: PiRun | None = None) -> dict:
     """
     files = job.get("files") or {}
     if canned is not None:
-        out = dict(canned.files)  # explicit content; the role defaults below are what it replaces
+        # explicit content; the role defaults below are what it replaces
+        given = canned.files(job) if callable(canned.files) else canned.files
+        out = dict(given)
         for stray in canned.extra_files:
             out[stray] = "something the role was not asked to write"
         # `as_result()` on a *copy*: the caller's PiRun is a value a test may reuse for another role,
         # and filling in this role's tool trace on it would leak that trace into the next chapter.
-        answered = replace(canned, tools=canned.tools or _TRACE.get(role, ("read", "write")))
+        # `files` is resolved before `as_result()` runs, because `as_result()` reports the files it
+        # was given: leaving a callable on the copy makes the mock's own report crash.
+        answered = replace(canned, files=out, tools=canned.tools or _TRACE.get(role, ("read", "write")))
         return answered.as_result() | {"files": out}
 
     chapter_text = files.get("chapter.md", "")
@@ -151,6 +163,88 @@ def run(role: str, job: dict, canned: PiRun | None = None) -> dict:
             tools=("read", "read", "read", "write"),
         ).as_result()
     raise AssertionError(f"the fake pi has no default for role {role!r}")
+
+
+#: CJK punctuation, as the mark an English reader has already seen.
+_PUNCT = {"，": ",", "。": ".", "！": "!", "？": "?", "：": ":", "；": ";", "、": ","}
+
+#: A cycle of ordinary English words, cycled one per CJK character by `faithful()` below.
+_WORDS = (
+    "the",
+    "gate",
+    "was",
+    "quiet",
+    "then",
+    "she",
+    "said",
+    "nothing",
+    "outside",
+    "snow",
+    "he",
+    "looked",
+    "back",
+    "once",
+    "and",
+    "went",
+    "in",
+    "her",
+    "hand",
+    "cold",
+)
+
+
+def faithful(job: dict) -> dict:
+    """A draft of *this* chapter that the contract accepts: 1:1 paragraphs, decided names from the
+    index it was shown, no CJK left, and enough English on the page.
+
+    This is `faithful_draft` for a suite that runs one role over many chapters — the end-to-end road,
+    where a canned string would be refused for length on chapter one and the test would spend itself
+    arguing with the checker instead of watching the road. It is deliberately still a stub: it says
+    `_WORDS`, not a translation, so no test mistakes it for a model and no assertion can claim the
+    English reads well. The deliberately-bad default answer stays the default; a test that wants a
+    refusal scripts one.
+    """
+    files = job.get("files") or {}
+    source = str(files.get("chapter.md") or "")
+    index = str(files.get("index.md") or "")
+    return {"draft.md": faithful_draft(source, index)}
+
+
+def faithful_draft(source: str, index: str) -> str:
+    """The text `faithful()` writes. Split out so a test can assert on it without a job."""
+    out = []
+    for para in [p for p in re.split(r"\n\s*\n", source.strip()) if p.strip()]:
+        line = _named(para, index)
+        out.append(line.strip())
+    return "\n\n".join(out) + "\n"
+
+
+def _named(para: str, index: str) -> str:
+    """One paragraph: decided names in from the index, every other CJK run expanded to English words.
+
+    One word per character is the trick that makes the length honest — a Chinese character is worth
+    about 0.7 English words, so a run of N of them has to come back as roughly N words or the
+    checker is right to call the draft short.
+    """
+    targets = re.findall(r"^- (\S+) → ([^(·—]+)", index, re.M)
+    line = para
+    for term, target in targets:
+        # the trailing space is not decoration: the next token is an expanded CJK run, and without it
+        # the decided name comes back welded to the word after it (`Xi Zhiwent`)
+        line = line.replace(term, target.strip() + " ")
+    # CJK punctuation becomes the ASCII mark it means, so the paragraphs read as paragraphs. The
+    # checker does not care and neither should this, but text that runs together as `Xi Zhiwent`
+    # makes a person reading a failure log suspect the fixture first and their own code second.
+    line = re.sub(r"[，。！？：；、]", lambda m: " " + _PUNCT.get(m.group(0), ","), line)
+    line = line.replace("\u201c", '"').replace("\u201d", '"').replace("\u2018", "'").replace("\u2019", "'")
+
+    def expand(match: re.Match[str]) -> str:
+        run = match.group(0)
+        start = ord(run[0]) % len(_WORDS)
+        return " ".join(_WORDS[(start + i) % len(_WORDS)] for i in range(len(run)))
+
+    line = re.sub(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff]+", expand, line)
+    return re.sub(r"[ \t]{2,}", " ", line).strip()
 
 
 def _copy_the_matching_example(files: dict) -> PiRun:
@@ -219,8 +313,6 @@ def _echo_translation(source: str, index: str) -> str:
     faithful draft and refuses a stub, without a model in the loop. Names come from the index it was
     shown, so a job that forgot to ship an index produces a draft the app refuses for spelling.
     """
-    import re
-
     targets = re.findall(r"^- (\S+) → ([^(·—]+)", index, re.M)
     out = []
     for para in [p for p in re.split(r"\n\s*\n", source.strip()) if p.strip()]:

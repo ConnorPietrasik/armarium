@@ -17,17 +17,13 @@ import re
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from app import agent_config, agent_result, jobs, repo, translate_contract
-from app.api.security import EdgeGuard
 from app.api.submit import create_submit_app
-from app.api.ui import create_ui_app
 from app.db import DB
 from app.library import for_novel, sync
 from app.library import ledger as library_ledger
-from app.library.entries import from_text
-from app.llm import Provider
+from app.library.entries import Entry, from_text, write
 from app.store import Store
 from app.vm_client import VMClient
 from app.worker import Worker
@@ -284,15 +280,6 @@ def _good(agents, *roles: str) -> None:
         agents["vm"].pi_script.update(_script(files, role=role))
 
 
-def _agents(agents, *roles: str) -> None:
-    """Cut roles over to `pi` one at a time, the way the Operations screen does: `runtime` per role,
-    with the global switch left alone. `()` means every role."""
-    provider = dict(agents["db"].setting("provider") or {})
-    provider["runtime"] = "pi"
-    provider["roles"] = {r: {"runtime": "pi"} for r in roles}
-    agents["db"].set_setting("provider", provider)
-
-
 def _run(agents, *, passes: int = 1) -> list:
     """A pass of the worker: build the job, push the router exception, dispatch, and let the mock
     guest answer synchronously back into the submit listener. Nothing is awaited by hand.
@@ -363,22 +350,20 @@ class _Answered(list):
 
 
 def test_the_worker_dispatches_the_translator_and_never_the_reviewer_first(agents):
-    """The switch, in both directions: `chat` is the default and sends nothing to the guest, and the
-    first role cut over is the translator — the reviewer follows only when its own `runtime` says so."""
+    """One way a chapter role runs, and the order it runs in.
+
+    A fresh chapter has exactly one job the worker may send: the translator. The reviewer follows only
+    once there is a draft in the store to read, because a reviewer with nothing to read is a role that
+    invents findings. There is no `runtime` switch left to test — the completion path this test used
+    to open with ("`chat` is the default and sends nothing to the guest") is deleted.
+    """
     _good(agents, "translator", "reviewer")
     out = _run(agents)
-    assert not out.jobs, "nothing goes to the guest while every role is on chat"
-    assert any("preflight" in str(o[1]) for o in out), "the app tried its own router, as it must"
-    assert not agents["db"].conn.execute("select 1 from agent_runs").fetchone(), "no run was recorded"
-
-    _agents(agents, "translator")  # the first real cut-over: the fast role drafts in the box
-    out = _run(agents)
     assert out and out.jobs, "the translator went to the guest"
-    assert [j["role"] for j in out.jobs] == ["translator"]
+    assert [j["role"] for j in out.jobs] == ["translator"], out.why()
 
-    # The reviewer is scripted as well as switched over: `_good` answers the role, and the fake pi's
-    # unscripted reviewer default is a findings file with nothing blocking in it.
-    _agents(agents, "translator", "reviewer")
+    # The reviewer is scripted here as well as waited for: `_good` answers the role, and the fake
+    # pi's unscripted reviewer default is a findings file with nothing blocking in it.
     out = _run(agents)
     assert [j["role"] for j in out.jobs] == ["translator", "reviewer"], (
         out.why(),
@@ -395,7 +380,6 @@ def test_the_worker_dispatches_the_translator_and_never_the_reviewer_first(agent
 
 
 def test_the_guest_receives_a_directory_and_the_tools_the_app_configured(agents):
-    _agents(agents, "translator")
     _good(agents)
     _run(agents)
     job = agents["vm"].translate_jobs[-1]
@@ -425,7 +409,6 @@ def test_the_guest_receives_a_directory_and_the_tools_the_app_configured(agents)
 
 
 def test_the_job_directory_is_kept_before_it_is_sent(agents):
-    _agents(agents, "translator")
     """Not after: a guest that accepts a job and then dies is exactly the case where the operator
     needs to know what the agent was shown."""
     agents["vm"].faults["no_agent_submit"] = True
@@ -488,7 +471,6 @@ STRAY = _draft(**{"did not go up": "did not go up \u5c0f\u732b\u54aa"})
 def test_every_refusal_is_refused_for_the_reason_it_names(agents, draft, why):
     """The whole point of the contract's deterministic half: a model's opinion is not required to
     notice that a draft is not a translation."""
-    _agents(agents, "translator")
     agents["vm"].pi_script = _script(draft)
     out = _run(agents)
     assert out.jobs, f"no dispatch: {list(out)!r} journal={agents['vm'].journal[-2:]!r}"
@@ -502,7 +484,6 @@ def test_every_refusal_is_refused_for_the_reason_it_names(agents, draft, why):
 
 
 def test_a_run_that_is_entirely_a_stray_file_is_refused(agents):
-    _agents(agents, "translator")
     agents["vm"].pi_script = _script({"out.md": "a file with a name nobody chose"})
     out = _run(agents)
     assert "no draft.md came back" in str(repo.get_agent_run(agents["db"], out.jobs[-1]["job_id"])["reason"])
@@ -519,7 +500,6 @@ def test_a_refused_draft_is_not_paid_for_twice(agents):
     guard could not stop the next dispatch because the run row is `refused`, not `dispatched` — so
     the worker claimed the same chapter again on the next pass, and the next, forever.
     """
-    _agents(agents, "translator")
     agents["vm"].pi_script = _script({})  # the model wrote nothing: the plainest refusal there is
     out = _run(agents)
     assert out.jobs, f"no dispatch: {list(out)!r}"
@@ -537,7 +517,6 @@ def test_the_dispatch_pushes_the_router_exception_it_needs(agents):
     """The app resolves the name, the guest installs numbers, and both are written down. Doing this
     at dispatch rather than at boot is what makes a router move a non-event."""
     agents["vm"].router_exception = None
-    _agents(agents, "translator")
     _run(agents)
     installed = agents["vm"].installed_router()
     assert ROUTER_HOST in str(installed) and ROUTER_IP in str(installed), installed
@@ -547,7 +526,6 @@ def test_the_dispatch_pushes_the_router_exception_it_needs(agents):
 
 
 def test_an_accepted_draft_becomes_a_candidate_and_a_review_job(agents):
-    _agents(agents, "translator")
     _good(agents)
     out = _run(agents)
     assert any("dispatched" in str(o[1]) for o in out)
@@ -582,7 +560,6 @@ def test_an_accepted_draft_becomes_a_candidate_and_a_review_job(agents):
 def test_a_stray_file_is_ignored_and_said(agents):
     """A model that writes `notes.md`, or tries to write into the library, gets no further than a
     note: the reader of the result is the app, and the app asked for one filename."""
-    _agents(agents, "translator")
     agents["vm"].pi_script = _script(_draft(), extra_files=("out/library/cast/明野.md", "notes.md"))
     out = _run(agents)
     assert out.statuses[-1] == 200
@@ -598,7 +575,6 @@ def test_a_stray_file_is_ignored_and_said(agents):
 
 
 def test_a_result_for_a_job_nobody_sent_is_refused(agents):
-    _agents(agents, "translator")
     _good(agents)
     agents["vm"].faults["wrong_job_id"] = True
     out = _run(agents)
@@ -611,7 +587,6 @@ def test_a_result_for_a_job_nobody_sent_is_refused(agents):
 def test_a_guest_with_no_router_exception_refuses_before_doing_any_work(agents):
     """A box that accepted the job and then failed every chapter in the same way would be a week of
     debugging; refusing at the door names the cause in the first dispatch."""
-    _agents(agents, "translator")
     agents["vm"].router_exception = None
     agents["vm"].faults["agent_without_router"] = True
     out = _run(agents)
@@ -627,7 +602,6 @@ def test_a_guest_with_no_router_exception_refuses_before_doing_any_work(agents):
 def test_a_guest_without_pi_says_so(agents):
     """`pi` missing from the box is a 503 from the guest and a park in the queue: not a job to
     retry in a loop, because nothing about the queue is going to install node."""
-    _agents(agents, "translator")
     agents["vm"].faults["no_pi"] = True
     out = _run(agents)
     assert agents["vm"].translate_jobs == []
@@ -648,7 +622,6 @@ def test_a_run_that_never_answers_is_waited_for_and_then_retried(agents):
     the *number of dispatches* rather than only on the job row.
     """
     agents["vm"].faults["no_agent_submit"] = True
-    _agents(agents, "translator")
     worker = agents["worker"]
 
     assert worker.tick(max_jobs=1)
@@ -674,43 +647,6 @@ def test_a_run_that_never_answers_is_waited_for_and_then_retried(agents):
 # --- the settings surface ----------------------------------------------------
 
 
-def test_the_runtime_is_per_role_and_a_typo_does_not_mean_agents(tmp_path):
-    from app.llm import RUNTIMES
-
-    p = Provider.from_settings({"runtime": "pi", "roles": {"reviewer": {"runtime": "agent"}}})
-    assert p.runtime_for("translator") == "pi"
-    assert p.runtime_for("reviewer") == "chat", "a runtime that does not exist is not a runtime"
-    # The default applies to every role that did not name one; only the typo'd role stays on chat.
-    assert p.role_runtimes() == {
-        "translator": "pi",
-        "reviewer": "chat",
-        "fixer": "pi",
-        "synopsis": "pi",
-        # Every role the app can run, including the one a final chapter queues for itself: a list with
-        # a hole in it is how a role ends up running on a model nobody chose.
-        "librarian": "pi",
-        # And the two that build a site adapter rather than translate a chapter. They are here because
-        # the bug this assertion exists for is a role quietly running on the default model, and a
-        # drafted adapter is the most expensive place in the system for that to happen.
-        "adapter_drafter": "pi",
-        "adapter_reviewer": "pi",
-    }
-    assert p.uses_agents("translator") and not p.uses_agents("reviewer")
-    assert set(RUNTIMES) == {"chat", "pi"}
-    assert p.uses_agents(), "any role on pi means the box needs a router exception"
-
-
-def test_the_ui_refuses_a_runtime_that_does_not_exist(agent_db, agent_store, novel):
-    app = create_ui_app(agent_db, agent_store, EdgeGuard("edge-key-123"))
-    with TestClient(app, client=("127.0.0.1", 5555)) as client:
-        client.headers.update({"x-armarium-edge-key": "edge-key-123", "remote-groups": "admins"})
-        bad = client.put("/api/settings", json={"provider": {"runtime": "agent"}})
-        assert bad.status_code == 422 and "pi" in bad.text
-        good = client.put("/api/settings", json={"provider": {"runtime": "pi"}})
-        assert good.status_code == 200
-        assert agent_db.setting("provider")["runtime"] == "pi"
-
-
 def test_a_reviewer_result_lands_as_findings_and_queues_a_fixer(agents):
     """Findings are the reviewer's file, and a blocking one becomes a queue row.
 
@@ -718,7 +654,6 @@ def test_a_reviewer_result_lands_as_findings_and_queues_a_fixer(agents):
     from the stored candidate, and a test that invented its own job directory would be testing the
     test.
     """
-    _agents(agents, "translator", "reviewer")
     _good(agents, "translator", "reviewer", "fixer")
     # Two passes, not three: the draft, then the review. A third pass would claim the fixer
     # this very test asserts has only just been queued, and "the row exists" and "the row ran"
@@ -795,7 +730,6 @@ def test_the_library_the_job_was_built_from_is_the_version_the_draft_is_checked_
         return out
 
     monkeypatch.setattr(pi, "run", run_while_the_agent_is_busy)
-    _agents(agents, "translator")
     _good(agents)
     _run(agents)
     run = repo.agent_runs(agents["db"], agents["novel_id"])[0]
@@ -879,59 +813,31 @@ def test_the_job_carries_the_names_the_chapter_names_and_not_the_whole_cast(agen
     assert set(job.names) == {"青云宗", "明野"}, job.names
 
 
-def test_a_name_only_the_name_table_knows_still_reaches_the_chapter(agents):
-    """A name the glossary table knows and `cast/` has no file for is a name the agent never hears.
+def test_a_cast_file_the_index_never_heard_of_still_reaches_the_chapter(agents):
+    """The index is a cache; a job is built from the files it is rebuilt from.
 
-    The table is on the deletion list, but until it is gone the names in it have to reach a job —
-    `index.md` lists what the index mirrors from the files, so a name with no file is invisible.
+    A card the operator wrote by hand five minutes ago — or one whose `sync` died halfway — must not
+    be invisible to the translator because nothing told the cache about it. `_library_ready` rebuilds
+    the index before every dispatch precisely for this, and the failure it prevents is silent: the
+    agent never hears about a character and translates around them, which reads from outside like a
+    model problem.
     """
-    repo.upsert_glossary(
-        agents["db"], agents["novel_id"], "山门", target="the Mountain Gate", role="the sect's gate"
-    )
     lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
-    assert not (lib.cast_dir / "山门.md").exists()
+    lib.ensure()
+    entry = Entry(term="山门", target="the Mountain Gate", role="the sect's gate")
+    write(lib.entry_path(entry.slug), entry)  # a file the index has never been told about
 
     job = _job(agents)
 
-    assert (lib.cast_dir / "山门.md").exists(), "a table-only name got no file, so the chapter never met it"
+    assert (lib.cast_dir / "山门.md").exists()
     assert "山门" in job.files["index.md"], job.files["index.md"]
     assert f"{translate_contract.CAST_DIR}山门.md" in job.files, sorted(job.files)
-    events = [
-        str(r["message"])
-        for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")
-    ]
-    assert any("cast file" in m for m in events), events
-
-
-def test_the_name_table_refreshes_what_nobody_decided_and_never_what_somebody_did(agents):
-    """What is stable is decided by a lock or by a human's prose, not by the file's age.
-
-    A cast file nobody may correct is how chapter one's guess becomes the book's spelling for 2 000
-    chapters, and how `open-questions.md` becomes a pile nobody reads — so an unlocked entry with no
-    human text in it is refreshed from the table on the way past. A field the operator ticked, and
-    any prose a person typed, are a different matter: `locked: [gender]` on 明野 is exactly the kind
-    of decision the table must not be able to walk over, which is also why this path calls `patch()`
-    *without* `force=True` — that authority belongs to the UI route and the operator CLI.
-    """
-    repo.upsert_glossary(agents["db"], agents["novel_id"], "青云宗", target="Qingyun Sect", role="the sect")
-    repo.upsert_glossary(
-        agents["db"],
-        agents["novel_id"],
-        "明野",
-        target="Ming Ye",
-        gender="female",
-        notes="The table got this wrong in chapter one.",
-    )
-    lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
-
-    _job(agents)
-
-    sect = (lib.cast_dir / "青云宗.md").read_text(encoding="utf-8")
-    assert "role: the sect" in sect, f"an unlocked entry was left stale: {sect}"
-    hero = (lib.cast_dir / "明野.md").read_text(encoding="utf-8")
-    assert "gender: male" in hero, f"a decided gender was overwritten:\n{hero}"
-    assert "got this wrong" not in hero, hero
-    assert "locked: [gender]" in hero, "and the lock itself survived"
+    assert any(
+        str(r["term"]) == "山门"
+        for r in agents["db"].conn.execute(
+            "select term from library_index where novel_id = ?", (agents["novel_id"],)
+        )
+    ), "the rebuild the dispatch made put the card in the cache"
 
 
 def test_a_box_that_keeps_losing_runs_is_parked_rather_than_paid_forever(agents):
@@ -943,7 +849,6 @@ def test_a_box_that_keeps_losing_runs_is_parked_rather_than_paid_forever(agents)
     `timeout` instead of pretending a dead run is still in the box.
     """
     agents["vm"].faults["no_agent_submit"] = True
-    _agents(agents, "translator")
     provider = dict(agents["db"].setting("provider") or {})
     provider["agent_timeout_s"] = -1  # every run is already too old when it comes back
     agents["db"].set_setting("provider", provider)
@@ -974,7 +879,6 @@ def test_the_box_is_allowed_only_as_many_runs_as_it_was_given(agents):
     *other* guard's business ("still in the box", which bounds re-spending on one chapter), and this
     one is about the box.
     """
-    _agents(agents, "translator")
     provider = dict(agents["db"].setting("provider") or {})
     provider["agent_concurrency"] = 1
     agents["db"].set_setting("provider", provider)
@@ -1019,7 +923,6 @@ def test_a_clean_review_is_what_makes_a_chapter_final(agents):
     reviewer's verdict is the only thing that decides convergence here, exactly as it is in the chat
     path, and in one place rather than two.
     """
-    _agents(agents, "translator", "reviewer")
     _good(agents, "translator")
     agents["vm"].pi_script.update(
         _script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer")
@@ -1051,7 +954,6 @@ def test_a_name_left_in_chinese_goes_to_the_fixer_and_not_into_the_bin(agents):
     queued. The reviewer is skipped, not because its opinion is unwanted but because spending a model pass
     to be told what a comparison said for free is how a chapter ends up with three rounds and no reader.
     """
-    _agents(agents, "translator", "reviewer", "fixer")
     agents["vm"].pi_script.update(_script(STRAY, role="translator"))
     _good(agents, "reviewer", "fixer")
 
@@ -1082,7 +984,6 @@ def test_a_decided_name_written_another_way_is_the_fixers_edit_too(agents):
     chapter again to be told a word is wrong, and the chapter ends `failed` with a perfectly readable
     translation in the store that nobody will look at.
     """
-    _agents(agents, "translator", "reviewer", "fixer")
     agents["vm"].pi_script.update(_script(_draft(**{"Qingyun Sect": "Blue Cloud Sect"}), role="translator"))
     _good(agents, "reviewer", "fixer")
 
@@ -1105,7 +1006,6 @@ def test_a_clean_review_does_not_carry_a_chapter_over_a_name_left_in_chinese(age
     finding the checker found *and the fixer can fix* stays blocking until it is fixed, whatever the
     reviewer says about everything else. Without it, a chapter ships with Chinese in it and a green tick.
     """
-    _agents(agents, "translator", "reviewer", "fixer")
     agents["vm"].pi_script.update(_script(STRAY, role="translator"))
     agents["vm"].pi_script.update(_script({"findings.md": CLEAN_FINDINGS}, role="reviewer"))
     _run(agents)
@@ -1144,7 +1044,6 @@ def test_a_fix_that_clears_the_characters_closes_the_finding_and_asks_for_a_revi
     still there, the fixer is queued again and the finding is written against the *new* candidate, because
     that is the text a reader would be served.
     """
-    _agents(agents, "translator", "reviewer", "fixer")
     agents["vm"].pi_script.update(_script(STRAY, role="translator"))
     agents["vm"].pi_script.update(_script({"findings.md": CLEAN_FINDINGS}, role="reviewer"))
     _good(agents, "fixer")
@@ -1174,7 +1073,6 @@ def test_a_fixers_edit_becomes_the_next_candidate_and_goes_back_to_be_read_again
     first draft can still be served it. The re-review is not a formality: a fix nobody re-reads is a
     second draft, not a corrected one.
     """
-    _agents(agents, "translator", "reviewer", "fixer")
     _good(agents, "translator", "reviewer")
     agents["vm"].pi_script.update(_script(_draft(**{"was loud": "was loud and cold"}), role="fixer"))
 
@@ -1199,7 +1097,6 @@ def test_a_fixer_that_changes_nothing_stalls_the_chapter_instead_of_looping(agen
     converge", on a chapter where the reviewer's finding was about a sect the checker had invented).
     The agent path refuses the same shape rather than spending a review round to discover it again.
     """
-    _agents(agents, "translator", "reviewer", "fixer")
     _good(agents, "translator", "reviewer", "fixer")  # the scripted fixer hands back the same text
 
     _run(agents, passes=4)
@@ -1216,7 +1113,6 @@ def test_a_fixer_that_changes_nothing_stalls_the_chapter_instead_of_looping(agen
 def test_the_fix_loop_stops_when_the_novels_round_budget_runs_out(agents):
     """`novels.fix_rounds` bounds the agent path too, and the chapter stalls with its findings."""
     agents["db"].write("update novels set fix_rounds = 1 where id = ?", (agents["novel_id"],))
-    _agents(agents, "translator", "reviewer", "fixer")
     _good(agents, "translator", "reviewer")
     agents["vm"].pi_script.update(_script(_draft(**{"was loud": "was loud and cold"}), role="fixer"))
 
@@ -1241,7 +1137,6 @@ def test_a_name_the_translator_invents_becomes_an_entry_and_never_a_second_file(
     into the first, because editing a file that exists is authority this path does not have; a line
     that will not say a term and a spelling is written to `open-questions.md` rather than guessed at.
     """
-    _agents(agents, "translator")
     files = _draft()
     files["draft.md"] += (
         "\n\n> new: 玄天剑 → Xuantian Sword\n"
@@ -1292,7 +1187,6 @@ def test_a_final_chapter_sends_its_names_to_the_librarian_and_the_edit_lands(age
     `locked:` line and the section word budget are enforced by code. An agent that can update an
     entry can, which is the point; an agent that can decide what a human decided has no business.
     """
-    _agents(agents, "translator", "reviewer", "librarian")
     _good(agents, "translator")
     # Cosmetic only: a blocking finding queues a fixer and the chapter never becomes final, which is
     # the point of this test — the librarian is what a *settled* chapter asks for.
@@ -1345,7 +1239,6 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
     delete a question it answered; the app does not, because a model that deletes one question also
     deletes the three it did not think of, and closing is a human act.
     """
-    _agents(agents, "translator", "reviewer", "librarian")
     _good(agents, "translator")
     # Cosmetic only: a blocking finding queues a fixer and the chapter never becomes final, which is
     # the point of this test — the librarian is what a *settled* chapter asks for.
@@ -1395,37 +1288,3 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
         for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")
     ]
     assert any("librarian: 2 file(s) applied, 2 refused" in m for m in events), events
-
-
-def test_the_librarian_is_queued_once_per_chapter_and_not_at_all_on_the_chat_path(agents):
-    """Two ways this queue fills up with work nothing will do, and both are refused here.
-
-    Re-reviewing a final chapter would file the same chapter twice, and the second pass would be
-    measuring a library the first one changed. And on the chat path the names a chapter learned are
-    filed inside `loop.translate_chapter` by the glossary pipeline, so a `library` job is a job no
-    worker can run — which is not a to-do, it is a pile of noise with a reason on it.
-    """
-    _agents(agents, "translator", "reviewer", "librarian")
-    _good(agents, "translator")
-    # Cosmetic only: a blocking finding queues a fixer and the chapter never becomes final, which is
-    # the point of this test — the librarian is what a *settled* chapter asks for.
-    agents["vm"].pi_script.update(
-        _script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer")
-    )
-
-    _run(agents, passes=3)
-
-    queued = agents["db"].conn.execute("select count(*) c from jobs where type = 'library'").fetchone()
-    assert int(queued["c"]) == 1, "a final chapter queued the librarian more than once"
-    again = agent_result._queue_librarian(
-        agents["db"], agents["novel_id"], agents["chapter_id"], from_agent="again"
-    )
-    assert again is False, "a second filing of the same chapter was queued"
-
-    provider = dict(agents["db"].setting("provider") or {})
-    provider["runtime"], provider["roles"] = "chat", {}
-    agents["db"].set_setting("provider", provider)
-    skipped = agent_result._queue_librarian(
-        agents["db"], agents["novel_id"], agents["chapter_id"] + 1, from_agent="chat"
-    )
-    assert skipped is False, "the chat path queued a librarian it cannot run"

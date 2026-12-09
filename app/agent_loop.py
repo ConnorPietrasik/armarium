@@ -15,10 +15,15 @@ from __future__ import annotations
 
 from app import agent_result, repo, translate_contract
 from app.db import DB
-from app.library import export as library_export
 from app.library import index as library_index
 from app.store import Store
 from app.translate_contract import Contract, Job
+
+#: How many finished chapters travel with a job. Two, each with its source above its translation:
+#: the translator's job is to continue a Chinese text, so the neighbour's English is what names must
+#: agree with and the neighbour's Chinese is where the echo lives. Three was the old prompt's number
+#: and it bought nothing that two did not already say.
+PREVIOUS_CHAPTERS = 2
 
 
 def build_job(
@@ -98,33 +103,19 @@ def _index_rows(db: DB, novel_id: int):
 def _library_ready(db: DB, library, novel_id: int, chapter_id: int) -> None:
     """Make the cast directory answer the question the job is about to ask it.
 
-    Two self-heals, both idempotent, in this order because the second reads what the first wrote:
+    `library_index` is rebuilt from the files before every dispatch, because the files are the truth
+    and the index is the cache. A chapter must not be shown a line telling it to read an entry
+    somebody deleted by hand, and an entry a human wrote that the index never heard of must reach the
+    chapter.
 
-    * the cast files are brought level with the name table (`library.export.sync_from_table`): a name
-      with no file is a name the translator never meets, and a name with an unlocked, unedited file
-      must not freeze at whatever the first chapter guessed. Only a lock on a field or prose a human
-      typed stops it;
-    * `library_index` is rebuilt from the files, because the files are the truth and the index is
-      the cache. A chapter must not be shown a line telling it to read an entry somebody deleted by
-      hand, and an entry a human wrote that the index never heard of must reach the chapter.
-
-    Anything either one had to say is an event on the novel: a cast that needs healing on every
-    dispatch is a thing the operator should see, not a detail the worker swallows.
+    There used to be a second self-heal in front of this one, which copied the retired name table
+    into `cast/*.md`. The table is gone, so the files are the only place a name can live and there is
+    nothing left to reconcile them with. What this had to say was an event on the novel and still is:
+    a cast that needs healing on every dispatch is a thing the operator should see, not a detail the
+    worker swallows.
     """
-    synced = library_export.sync_from_table(db, library)
     rebuilt = library_index.rebuild(db, novel_id, library)
     bits: list[str] = []
-    if synced["created"]:
-        bits.append(f"{synced['created']} cast file(s) created from the name table")
-    if synced["updated"]:
-        bits.append(f"{synced['updated']} cast entr(y)(ies) refreshed from the name table")
-    if synced["conflicts"]:
-        bits.append(
-            f"{len(synced['conflicts'])} name(s) already owned by another entry: "
-            + "; ".join(synced["conflicts"][:3])
-        )
-    if synced["broken"]:
-        bits.append(f"{len(synced['broken'])} row(s) left alone: " + "; ".join(synced["broken"][:2]))
     if rebuilt["stale_removed"]:
         bits.append(f"{len(rebuilt['stale_removed'])} index row(s) with no file behind them dropped")
     if rebuilt["broken"]:
@@ -139,8 +130,7 @@ def _previous(db: DB, store: Store, novel_id: int, chapter_id: int) -> list[str]
 
     Source and target rather than target alone, because the translator's job is to *continue* a
     Chinese text: the paragraph that rhymes with the next chapter's opening is in the source, and the
-    English beside it is what names must agree with. The chat prompt put three previous chapters in
-    whole; two, with their source, is less context and better context.
+    English beside it is what names must agree with. `PREVIOUS_CHAPTERS` is the whole of the policy.
     """
     out: list[str] = []
     chapter = repo.get_chapter(db, chapter_id)
@@ -153,7 +143,7 @@ def _previous(db: DB, store: Store, novel_id: int, chapter_id: int) -> list[str]
         prev_tgt = store.text_of(_translation_path(db, row))
         if prev_src and prev_tgt:
             out.append(f"{prev_src}\n\n---\n\n{prev_tgt}\n")
-    return out[-2:]
+    return out[-PREVIOUS_CHAPTERS:]
 
 
 def _open_findings(db: DB, translation_id: int) -> str:

@@ -19,24 +19,44 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
 
 from adapters import REGISTRY
-from app import adapter_loop, adapters_runtime, jobs, repo
+from app import adapter_loop, adapters_runtime, jobs, purge, repo
 from app.api.security import EdgeGuard, GuardError
 from app.db import DB
 from app.library import entries as cast_entries
-from app.library import export as library_export
 from app.library import index as lib_index
+from app.library import reconcile as library_reconcile
+from app.library import rename as library_rename
 from app.library.layout import Library, LibraryPath, root_beside
 from app.library.layout import at as library_at
-from app.llm import LLM, RUNTIMES, Provider
-from app.pipeline import glossary
+from app.llm import LLM, Provider
 from app.store import Store
 from app.vm_client import VMClient, VMError
 
 CHUNK = 4096
 # The two library files that are not one-entry-per-file, and so are edited as plain text.
 LIBRARY_TEXT_FILES = ("style.md", "open-questions.md")
+
+
+def _no_cache(inner):
+    """Wrap an ASGI app so every response says `cache-control: no-cache`.
+
+    Done at the ASGI layer rather than with a `StaticFiles(headers=...)` argument because that
+    argument does not exist, and a subclass overriding `file_response` would break on the next
+    starlette release: this only adds one header to a message that is already on its way out.
+    """
+
+    async def wrapped(scope, receive, send):
+        async def send_with_header(message):
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).setdefault("cache-control", "no-cache")
+            await send(message)
+
+        await inner(scope, receive, send_with_header)
+
+    return wrapped
 
 
 def create_ui_app(
@@ -78,13 +98,30 @@ def create_ui_app(
 
     @app.get("/healthz")
     async def healthz():
-        return {"ok": True, "store_free_gb": store.free_space_gb()}
+        # `worker_age_s` is for the healthcheck and the panel: a process can serve HTTP forever with a
+        # dead queue loop inside it, and `ok: true` alone cannot say the difference. It is null until a
+        # worker has passed once, and it is *not* part of `ok` — a stopped worker is a sick system, not a
+        # dead process, and failing the healthcheck would restart the one thing that can show why.
+        beat = db.setting("worker_heartbeat") or {}
+        at = beat.get("at") if isinstance(beat, dict) else None
+        return {
+            "ok": True,
+            "store_free_gb": store.free_space_gb(),
+            "worker_age_s": round(repo.now() - float(at), 1) if at else None,
+        }
 
     # --- library ----------------------------------------------------------
 
     @app.get("/api/novels")
-    async def novels():
-        rows = db.conn.execute("select * from novels order by id desc").fetchall()
+    async def novels(archived: str = "no"):
+        """The shelf. Archived novels are hidden unless asked for, because the point of archiving one is
+        that the list stops showing it — but they are one parameter away, not gone: a novel is a book
+        somebody paid model hours for and nothing here deletes it.
+        """
+        want = str(archived or "").strip().lower() in ("1", "true", "yes", "only")
+        rows = db.conn.execute(
+            "select * from novels where archived = ? order by id desc", (1 if want else 0,)
+        ).fetchall()
         return [dict(r) | {"progress": repo.novel_progress(db, int(r["id"]))} for r in rows]
 
     @app.get("/api/novels/{novel_id}")
@@ -97,8 +134,6 @@ def create_ui_app(
             **dict(row),
             "progress": repo.novel_progress(db, novel_id),
             "chapters": chapters,
-            "glossary": [dict(g) for g in repo.glossary_rows(db, novel_id)],
-            "pronouns": [dict(p) for p in repo.pronoun_index(db, novel_id)],
             "events": [dict(e) for e in db.recent_events(50, novel_id)],
         }
 
@@ -120,6 +155,23 @@ def create_ui_app(
         # so every later dispatch names the same adapter instead of re-guessing.
         adapter_id = str(body.get("adapter_id") or "").strip() or None
         host = (urlparse(url).hostname or "").strip().lower()
+        # Whether the box is even allowed to visit this host. Adding a novel deliberately does not allow
+        # it — an operator decides what the scraper may reach — so the answer says so at the one moment
+        # the person asking has the context to go and do it. Without this line the first novel on a fresh
+        # install queues a draft whose evidence pass is refused at the guest's proxy, and the sentence
+        # about the allowlist arrives later, in the novel's own log.
+        allowed = {str(r["domain"]) for r in repo.allowlist_rows(db)}
+        host_allowed = host in allowed or any(host.endswith("." + d) for d in allowed)
+        allowlist_note = (
+            {"host": host, "allowed": True}
+            if host_allowed
+            else {
+                "host": host,
+                "allowed": False,
+                "hint": f"{host} is not on the site allowlist; the guest's proxy will refuse it. "
+                "Add the domain in Operations — adding a novel does not allow its host, on purpose",
+            }
+        )
         if adapter_id is None:
             known = REGISTRY.for_host(host)
             adapter_id = known.site_id if known is not None else None
@@ -135,13 +187,20 @@ def create_ui_app(
             db.event(
                 "adapter",
                 f"no adapter claims {host}: queued a draft as {site_id} "
-                "(the novel waits for a second model to accept it)",
+                "(the novel waits for a second model to accept it)"
+                + (
+                    ""
+                    if host_allowed
+                    else f" — and {host} is not on the site allowlist, so add it in "
+                    "Operations or the evidence pass will be refused"
+                ),
                 novel_id=novel_id,
             )
             return {
                 "novel_id": novel_id,
                 "probe": None,
                 "adapter": {"site_id": site_id, "state": "drafting", "host": host},
+                "allowlist": allowlist_note,
             }
         novel_id = repo.create_novel(db, url, state="probing", adapter_id=adapter_id)
         if vm is not None and body.get("dispatch", True):
@@ -184,6 +243,7 @@ def create_ui_app(
             return {
                 "novel_id": novel_id,
                 "probe": {k: probe.get(k) for k in ("title", "author", "chapters", "bulk_links", "warnings")},
+                "allowlist": allowlist_note,
             }
         return {"novel_id": novel_id, "probe": None, "note": "no VM configured: recorded, not probed"}
 
@@ -322,7 +382,16 @@ def create_ui_app(
 
     @app.get("/api/queue")
     async def queue(state: str | None = None):
-        return {"counts": jobs.counts(db), "jobs": [dict(r) for r in jobs.queue(db, 200, state)]}
+        # `worker_age_s` rides along because the operations page is where a stopped worker is noticed,
+        # and a table full of `ready` rows cannot say the difference between a site that is being polite
+        # and a queue loop that died an hour ago. The loop writes the beat; this only reads it.
+        beat = db.setting("worker_heartbeat") or {}
+        at = beat.get("at") if isinstance(beat, dict) else None
+        return {
+            "counts": jobs.counts(db),
+            "jobs": [dict(r) for r in jobs.queue(db, 200, state)],
+            "worker_age_s": round(repo.now() - float(at), 1) if at else None,
+        }
 
     @app.post("/api/chapters/{chapter_id}/retry")
     async def retry(chapter_id: int):
@@ -339,6 +408,59 @@ def create_ui_app(
         n = jobs.requeue_failed(db, novel_id=novel_id)
         db.event("resume", f"re-queued {n} job(s)", novel_id=novel_id)
         return {"ok": True, "requeued": n}
+
+    @app.post("/api/novels/{novel_id}/archive")
+    async def archive(novel_id: int, payload: dict | None = None):
+        """Take it off the shelf. A flag, three consequences, and nothing deleted.
+
+        Hidden from the library list, no longer polled, and no new work runs for it (`Worker.handle` parks
+        what arrives and this parks what is already waiting). The stored text, the raw pages, the library
+        files and the reading position all stay exactly where they are, so this is safe to undo — which is
+        why it is offered at all: the alternative was a delete button, and the store is immutable on
+        purpose.
+        """
+        body = payload if isinstance(payload, dict) else {}
+        want = bool(body.get("archived", True))
+        if not repo.set_novel_archived(db, novel_id, want):
+            return JSONResponse({"error": "no such novel"}, status_code=404)
+        if want:
+            parked = jobs.park_ready_for_novel(
+                db,
+                novel_id,
+                f"{jobs.ARCHIVED_PREFIX} novel {novel_id} is archived: un-archive it to run this",
+            )
+            db.event("archive", f"archived: {parked} waiting job(s) parked", novel_id=novel_id)
+        else:
+            parked = jobs.requeue_archived(db, novel_id)
+            db.event("archive", f"un-archived: {parked} job(s) re-queued", novel_id=novel_id)
+        row = repo.get_novel(db, novel_id)
+        return {"ok": True, "archived": int(row["archived"] or 0), "jobs": parked}
+
+    @app.get("/api/novels/{novel_id}/space")
+    def space(novel_id: int):
+        """What purging this novel would reclaim. Plain `def`: it walks the object store and the library
+        directory and counts bytes, which is disk I/O a browser should not be waiting on inside the loop.
+        """
+        try:
+            return purge.space(db, store, novel_id, library_base=library_base)
+        except purge.PurgeError as e:
+            return JSONResponse({"error": e.message}, status_code=e.status)
+
+    @app.delete("/api/novels/{novel_id}")
+    def purge_route(novel_id: int):
+        """The one route that destroys stored bytes, and the reason `app/purge.py` exists.
+
+        It refuses unless the novel is already archived, and refuses while anything is in flight; both
+        refusals leave every byte intact. `app.store`'s immutability is about a novel's life — a
+        superseded translation stays readable, a rename leaves the object it replaced behind — and this is
+        the one act that ends that life, gated behind an archive so there is no delete button on a book
+        that is still on the shelf.
+        """
+        try:
+            out = purge.purge_novel(db, store, novel_id, library_base=library_base)
+        except purge.PurgeError as e:
+            return JSONResponse({"error": e.message}, status_code=e.status)
+        return out.as_dict()
 
     @app.post("/api/novels/{novel_id}/read/{number}")
     async def reading_position(novel_id: int, number: int):
@@ -393,15 +515,41 @@ def create_ui_app(
             ),
         }
 
-    @app.post("/api/novels/{novel_id}/library/export")
-    def library_export_from_table(novel_id: int):
+    @app.post("/api/novels/{novel_id}/library/rebuild")
+    def library_rebuild_index(novel_id: int):
+        """Rebuild the index cache from `cast/*.md`. The files are the truth; this is the button
+        that makes the cache say so, and it reports the entries it could not read rather than
+        counting the ones it could."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
-        out = library_export.export_novel(db, lib)
-        db.event(
-            "library", f"exported {out['created']} + {out['updated']} entries to {out['path']}", novel_id
+        out = library_reconcile.rebuild_novel(db, lib)
+        db.event("library", f"index rebuilt: {out['entries']} entries from {out['path']}", novel_id)
+        return out
+
+    @app.post("/api/novels/{novel_id}/library/rename")
+    def library_name_rename(novel_id: int, body: dict):
+        # Not named `library_rename`: that is the module this handler calls, and a route function
+        # that shadows an imported name resolves to itself at call time — a 500 that no offline
+        # import check can see.
+        """ "I hate this name": change the spelling and carry it through the book.
+
+        The cheap half happens here (a stored `final` chapter gets a *new* object with the name
+        replaced and the pointer moved — the store is immutable, so the old text stays readable);
+        the chapters still in flight are re-queued so a role runs over them with the new name in
+        front of it. Nothing here re-translates anything.
+        """
+        lib = library_of(novel_id)
+        if lib is None:
+            return JSONResponse({"error": "no such novel"}, status_code=404)
+        slug, target = str(body.get("slug") or ""), str(body.get("target") or "")
+        if not slug or not target:
+            return JSONResponse({"error": "slug and target required"}, status_code=422)
+        out = library_rename.rename_target(
+            db, store, lib, slug, target, requeue=bool(body.get("requeue", True))
         )
+        if not out.get("ok"):
+            return JSONResponse({"error": out.get("reason") or "rename failed"}, status_code=409)
         return out
 
     @app.put("/api/novels/{novel_id}/library/text")
@@ -472,8 +620,9 @@ def create_ui_app(
         db.event("library", f"entry added: {entry.term} → {entry.target or '?'}", novel_id)
         return {"ok": True, "slug": entry.slug, "sha256": digest}
 
-    # Registered after the literal /library/export and /library/text routes on purpose: Starlette
-    # matches in registration order, so a literal that comes second would be swallowed by {slug}.
+    # Registered after the literal /library/rebuild, /library/rename and /library/text routes on
+    # purpose: Starlette matches in registration order, so a literal that comes second would be
+    # swallowed by {slug}.
     @app.get("/api/novels/{novel_id}/library/{slug}")
     def library_entry_view(novel_id: int, slug: str):
         lib = library_of(novel_id)
@@ -533,6 +682,26 @@ def create_ui_app(
         if "aliases" in body:
             new_aliases = tuple(str(a).strip() for a in (body.get("aliases") or ()) if str(a).strip())
             changes["aliases"] = new_aliases
+        stored = db.conn.execute(
+            "select count(*) n from translations t join chapters c on c.id = t.chapter_id "
+            "where c.novel_id = ?",
+            (novel_id,),
+        ).fetchone()["n"]
+        if stored and "target" in changes and changes["target"] and changes["target"] != current.target:
+            # The one edit this route refuses, and the reason is the book: `target` is the spelling that
+            # is already printed in stored chapters, so changing it here would leave the file saying one
+            # name and the translations another. Before the first chapter is translated there is nothing
+            # to strand and this is an ordinary edit; once the book exists it is a rename — a different
+            # act with different consequences (re-render each stored chapter, re-queue the unfinished
+            # ones), with its own route, its own button and its own report of what it touched.
+            return JSONResponse(
+                {
+                    "error": f"renaming {current.target or current.term} to {changes['target']} is a rename, "
+                    "not an edit: it re-renders every final chapter that spells this name. "
+                    "Use the Rename button (POST …/library/rename)."
+                },
+                status_code=409,
+            )
         lib_index.rebuild(db, novel_id, lib)
         fresh = [a for a in changes.get("aliases", ()) if a not in current.aliases]
         taken = lib_index.claims(db, novel_id, fresh, except_slug=current.slug)
@@ -584,45 +753,11 @@ def create_ui_app(
         )
         return {"ok": True, "slug": merged.slug, "sha256": new_digest, "locked": list(merged.locked)}
 
-    # --- glossary ---------------------------------------------------------
-
-    @app.post("/api/novels/{novel_id}/glossary")
-    async def edit_glossary(novel_id: int, request: Request):
-        body = await request.json()
-        term = str(body.get("term") or "")
-        if not term:
-            return JSONResponse({"error": "term required"}, status_code=422)
-        gid = repo.upsert_glossary(
-            db,
-            novel_id,
-            term,
-            target=body.get("target"),
-            aliases=body.get("aliases"),
-            gender=body.get("gender"),
-            role=body.get("role"),
-            notes=body.get("notes"),
-            source="user",
-            locked=body.get("locked"),
-        )
-        return {"ok": True, "glossary_id": gid}
-
-    @app.post("/api/novels/{novel_id}/glossary/rename")
-    async def rename(novel_id: int, request: Request):
-        body = await request.json()
-        term, new = str(body.get("term") or ""), str(body.get("target") or "")
-        if not term or not new:
-            return JSONResponse({"error": "term and target required"}, status_code=422)
-        return glossary.rename_everywhere(
-            db, store, novel_id, term, new, requeue=bool(body.get("requeue", True))
-        )
-
     # --- settings / allowlist / doctor ------------------------------------
     _SETTINGS_KEYS = (
         "provider",
         "fix_rounds",
         "politeness_tier",
-        "context_chars",
-        "translate_chunk_words",
         "site_request_gap_s",
         "scrape_batch",
         "scrape_visit_budget_s",
@@ -641,23 +776,12 @@ def create_ui_app(
             # A visit's wall-clock share: the guest stops at this, so a bounded book arrives as a queue
             # of polite visits rather than one call the app stops believing in.
             "scrape_visit_budget_s": db.setting("scrape_visit_budget_s"),
-            "context_chars": db.setting("context_chars"),
-            "translate_chunk_words": db.setting("translate_chunk_words"),
             "preflight": db.setting("preflight"),
         }
 
     @app.put("/api/settings")
     async def put_settings(request: Request):
         body = await request.json()
-        if "provider" in body:
-            # The runtime is the one provider field with a consequence outside the router: `pi`
-            # means the roles run in the scraper VM, so an empty string or "agent" in the box must
-            # not silently mean "chat" and leave the operator believing agents are translating.
-            want = str((body["provider"] or {}).get("runtime") or "").strip().lower()
-            if want and want not in RUNTIMES:
-                return JSONResponse(
-                    {"error": f"runtime must be one of {', '.join(RUNTIMES)}"}, status_code=422
-                )
         for key in _SETTINGS_KEYS:
             if key in body:
                 db.set_setting(key, body[key])
@@ -771,7 +895,11 @@ def create_ui_app(
     # the server ever sends here is index.html.
     static_dir = Path(__file__).resolve().parent.parent.parent / "static"
     if static_dir.exists():
-        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+        # no-cache, not no-store: the SPA is three small files and a browser may keep its copy, but
+        # it has to ask whether they changed. Without this, StaticFiles sends only Last-Modified and
+        # a browser is free to serve a stale app.js for hours after `update.sh` — which looks exactly
+        # like "the update did nothing".
+        app.mount("/static", _no_cache(StaticFiles(directory=str(static_dir))), name="static")
 
     @app.get("/{path:path}", include_in_schema=False)
     async def spa(path: str = ""):

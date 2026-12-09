@@ -39,8 +39,14 @@ if [ -n "$REF" ]; then
   say "git checkout $REF"
   [ "$DRY" = "1" ] || git checkout --detach "$REF"
 fi
-say ".venv/bin/pip install -e . (restage the app package)"
-[ "$DRY" = "1" ] || .venv/bin/pip install -q -e .
+# `-c constraints.txt`: an update that restages the package must not also upgrade the web framework
+# under it. The ranges in pyproject.toml say what the app accepts; the constraints say what was tested,
+# and an update is the moment those two could otherwise disagree.
+say ".venv/bin/pip install -c constraints.txt -e . (restage the app package)"
+if [ "$DRY" = "0" ]; then
+  [ -f constraints.txt ] || echo "  no constraints.txt: installing whatever pip resolves (make lock writes one)" >&2
+  .venv/bin/pip install -q $( [ -f constraints.txt ] && printf -- '-c constraints.txt' ) -e .
+fi
 say "systemctl restart $UNIT and wait for /healthz"
 if [ "$DRY" = "0" ]; then
   systemctl restart "$UNIT"
@@ -51,6 +57,40 @@ if [ "$DRY" = "0" ]; then
   curl -fsS -m 3 "http://${ARMARIUM_BIND:-127.0.0.1}:${ARMARIUM_PORT:-0}/healthz" >/dev/null || {
     echo "$UNIT restarted but never answered /healthz: it is running broken and the doctor will say why" >&2
     exec "$REPO/deploy/doctor.sh"; }
+  # ...and the queue loop has to be inside it. `/healthz` answers from the listener, so a unit that came
+  # up with two listeners and a dead worker used to pass this check and then do nothing all night; the
+  # heartbeat is the second question, and it is the one that asks whether anybody is at work.
+  say "and that the queue loop reported a heartbeat"
+  HEALTH="http://${ARMARIUM_BIND:-127.0.0.1}:${ARMARIUM_PORT:-0}/healthz"
+  if "$PY" - "$HEALTH" <<'PYHB'
+import sys
+import time
+
+import httpx
+
+# /healthz answers `worker_age_s`: how long ago the queue loop last passed, or null until one has.
+# A unit that comes up with two listeners and no worker passes every HTTP check there is, so this is
+# the check that asks whether anything is actually going to read the queue.
+end = time.monotonic() + 60
+last = None
+while time.monotonic() < end:
+    try:
+        body = httpx.get(sys.argv[1], timeout=3.0).json()
+        last = body.get("worker_age_s")
+        if last is not None and float(last) < 120:
+            raise SystemExit(0)
+    except (httpx.HTTPError, TypeError, ValueError) as e:
+        last = repr(e)
+    time.sleep(2)
+print(f"  last /healthz said: worker_age_s={last}", file=sys.stderr)
+raise SystemExit(1)
+PYHB
+  then
+    echo "  worker heartbeat is fresh"
+  else
+    echo "$UNIT answers /healthz but the worker heartbeat is missing or old: journalctl -u $UNIT" >&2
+    exec "$REPO/deploy/doctor.sh"
+  fi
 fi
 say "doctor"
 [ "$DRY" = "1" ] || exec "$REPO/deploy/doctor.sh"

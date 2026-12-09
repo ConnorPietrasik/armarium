@@ -189,3 +189,22 @@ def watermark_hits(text: str, patterns: Sequence[str] | None = None) -> list[str
     for p in pats:
         hits += [m.group(0)[:80] for m in re.finditer(p, text)]
     return hits
+
+
+#: A Chinese character is not a word, but once rendered it is about 0.7 English words, and the
+#: fixtures are mixed: narration in Chinese, the occasional English word inside quoted speech.
+CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+LATIN_WORD = re.compile(r"[A-Za-z0-9']+(?:[-'’][A-Za-z0-9']+)*")
+CJK_WORDS = 0.7
+
+
+def word_count(text: str) -> int:
+    """How many English words this source will make, without translating it.
+
+    The only honest use of this number is a budget for *prose an agent is asked to write* — a cast
+    entry stays a card instead of becoming a log of agreement (`app/library/entries.py`). It is not a
+    throttle: nothing in the translation path measures a chapter against a limit and then cuts it.
+    """
+    cjk = len(CJK.findall(text))
+    latin = len(LATIN_WORD.findall(CJK.sub(" ", text)))
+    return int(round(cjk * CJK_WORDS + latin))

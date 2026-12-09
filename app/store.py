@@ -43,6 +43,33 @@ KINDS = (
 )
 
 
+# What `purge_novel` may remove, which is everything the novel is the only reason for.
+#
+# `adapters` is excluded and the exclusion is the load-bearing part of this list. An adapter is site
+# knowledge, not book knowledge: the `adapters` table has no novel column, the same adapter is used by
+# every novel on that host, and its stored source is the only durable copy there is (none of it is
+# committed). Deleting `adapters/<novel_id>/` because that novel's run drafted it would leave the table
+# pointing at bytes that are gone and take the whole site away from every other novel on it.
+PURGE_KINDS = tuple(k for k in KINDS if k != "adapters")
+
+
+def _novel_dir(root: Path, kind: str, novel_id: int) -> Path:
+    """One novel's directory inside one kind, or ValueError.
+
+    The check is not paranoia about a bad argument from a route: this function is the only place in the
+    codebase that deletes from the store, and a `novel_id` that arrives as `"../2"` or `0` would otherwise
+    be a `rmtree` of somebody else's book or of the kind directory itself.
+    """
+    if not isinstance(novel_id, int) or isinstance(novel_id, bool) or novel_id <= 0:
+        raise ValueError(f"refusing to purge store objects for novel_id {novel_id!r}")
+    if kind not in PURGE_KINDS:
+        raise ValueError(f"store kind {kind!r} is never purged with a novel")
+    d = root / kind / str(novel_id)
+    if d.parent != root / kind or not d.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"purge path {d} escapes the store root {root}")
+    return d
+
+
 @dataclass
 class Store:
     root: Path
@@ -111,6 +138,44 @@ class Store:
 
     def used_bytes(self) -> int:
         return sum(f.stat().st_size for f in self.root.rglob("*") if f.is_file())
+
+    def novel_space(self, novel_id: int, *, kinds: tuple[str, ...] = PURGE_KINDS) -> dict:
+        """What this novel occupies, without deleting anything.
+
+        A number the operator is shown *before* a purge, because the whole reason the purge exists is disk
+        and a confirmation that does not say how much it gives back is a confirmation about nothing. The
+        answer counts files as they are on disk (gzipped at rest), not the text they hold.
+        """
+        files = total = 0
+        by_kind: dict[str, int] = {}
+        for kind in kinds:
+            d = _novel_dir(self.root, kind, novel_id)
+            if not d.is_dir():
+                continue
+            kind_bytes = 0
+            for f in d.rglob("*"):
+                if f.is_file():
+                    files += 1
+                    kind_bytes += f.stat().st_size
+            by_kind[kind] = kind_bytes
+            total += kind_bytes
+        return {"bytes": total, "files": files, "by_kind": by_kind}
+
+    def purge_novel(self, novel_id: int, *, kinds: tuple[str, ...] = PURGE_KINDS) -> dict:
+        """Delete every object this novel is the only reason for, and report what that was worth.
+
+        The one destruction in the system, and deliberately not reachable by anything except
+        `app.purge.purge_novel` — which is the thing that checks the novel is archived, that nothing is in
+        flight, and that the operator asked. Objects are named by digest under `<kind>/<novel_id>/`, so a
+        novel's bytes are already one directory each and no reference counting across other novels is
+        needed; the kind that *is* shared across novels (`adapters`) is not in `PURGE_KINDS` at all.
+        """
+        space = self.novel_space(novel_id, kinds=kinds)
+        for kind in kinds:
+            d = _novel_dir(self.root, kind, novel_id)
+            if d.is_dir():
+                shutil.rmtree(d)
+        return space
 
     def free_space_gb(self) -> float:
         st = shutil.disk_usage(self.root)

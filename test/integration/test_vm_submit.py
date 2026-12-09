@@ -203,6 +203,10 @@ def test_a_scrape_job_that_names_its_pages_gets_those_pages(db, store, vm, vm_cl
     explicit list instead of through this handler, which is how it survived.
     """
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    # The site is allowed, because that is the state a scrape needs. The worker pushes the database's
+    # allowlist to the box before dispatching, and a box whose list arrives empty now denies every host
+    # (the real proxy's semantics) instead of fetching whatever it is asked for.
+    repo.allowlist_add(db, "127.0.0.1", note="test fixture site")
     jobs.enqueue(
         db,
         "scrape",
@@ -305,6 +309,48 @@ def test_doctor_sees_allowlist_drift_as_a_warning(db, vm, vm_client):
     vm_client.push_allowlist(["shape-a.example", "dl-one.example"])
     drift = check_allowlist(cfg, db, vm_client)
     assert drift.state == "warn" and "drift" in drift.detail
+
+
+def test_doctor_names_a_missing_machine_token_before_it_names_the_guest(db, vm, vm_client):
+    """The token is the one empty setting every other check survives.
+
+    With `ARMARIUM_SUBMIT_TOKEN` unset the submit listener answers 403 to everything and a guest baked
+    with the same empty value exits at startup, while the app starts, serves the UI and looks merely idle.
+    Nothing else in the report asks the question, so `check_vm` gets blamed for a box that was never
+    reachable because the caller had no credential — which is how a first deploy ends up debugging libvirt
+    instead of one blank line in a config file.
+    """
+    from app.doctor import check_submit_token
+
+    cfg = Config(db_path=db.path, submit_token="", vm_ip="127.0.0.1", vm_port=vm.port)
+    out = check_submit_token(cfg, vm=vm_client)
+    assert out.state == "fail", "a configured guest and no token is a broken system, not a dev box"
+    assert "submit listener" in out.detail and "setup.sh" in out.detail
+
+    # the same empty value with no guest configured is a laptop, and a laptop is told rather than failed
+    laptop = Config(db_path=db.path, submit_token="")
+    assert check_submit_token(laptop).state == "warn"
+
+    good = Config(db_path=db.path, submit_token="vm-token" + "a" * 32, vm_ip="127.0.0.1", vm_port=vm.port)
+    assert check_submit_token(good, vm=vm_client).state == "ok", "the guest answered, so it holds this value"
+
+
+def test_doctor_says_when_no_site_is_allowed_yet(db):
+    """In sync and configured are two facts, and a fresh install passes only one of them.
+
+    `check_allowlist` correctly reports OK when the database and the box both hold an empty list — that
+    agreement is what `test_an_empty_applied_allowlist_reports_the_digest_of_empty` protects. But a green
+    line reading "0 domain(s) applied", on a box whose proxy then refuses every host, is the last thing an
+    operator reads before pasting a URL that cannot work. So the emptiness gets its own line.
+    """
+    from app.doctor import check_allowlist_configured
+
+    empty = check_allowlist_configured(db)
+    assert empty.state == "warn" and "Operations" in empty.detail
+
+    repo.allowlist_add(db, "shape-a.example")
+    out = check_allowlist_configured(db)
+    assert out.state == "ok" and "1 domain" in out.detail
 
 
 def test_doctor_reads_the_guest_firewall_report(vm, vm_client):

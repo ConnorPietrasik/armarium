@@ -138,7 +138,11 @@ def test_all_role_serves_ui_and_submit_on_two_ports(tmp_path):
         assert httpx.get(f"http://127.0.0.1:{port}/static/style.css", timeout=5).status_code == 200
 
         # the submit listener speaks the machine protocol and nothing else
-        assert httpx.get(f"http://127.0.0.1:{port + 1}/machine/healthz", timeout=5).status_code == 401
+        # The port is `submit`, never `port + 1`: two_ports() proves two ports are free *together*
+        # and its fallback returns a non-adjacent pair, so the adjacency convention is a preference
+        # this test's environment does not control. Hardcoding +1 made `make integration` red on any
+        # run where the neighbour was busy, with a connection refused on a port nothing owns.
+        assert httpx.get(f"http://127.0.0.1:{submit}/machine/healthz", timeout=5).status_code == 401
         r = httpx.post(f"http://127.0.0.1:{submit}/machine/scrape", json={}, timeout=5)
         assert r.status_code == 401, "an unauthenticated scrape submission is refused"
         assert httpx.get(f"http://127.0.0.1:{submit}/api/novels", timeout=5).status_code == 404, (
@@ -206,6 +210,75 @@ def test_worker_finishes_the_job_in_hand_then_leaves(tmp_path):
     messages = [r[0] for r in conn.execute("select message from events order by id")]
     conn.close()
     assert any("stopped on request" in m for m in messages), messages
+
+
+def test_all_role_runs_the_queue_loop_too(tmp_path):
+    """The container's command has to *work*, not merely serve.
+
+    `--role all` used to start two listeners and no worker, so a deployment that did not also run
+    `--role worker` accepted novels, queued every chapter, translated nothing, and showed a healthy
+    operations screen the whole time. Nothing in the suite noticed, because nothing asked the process
+    whether anybody was inside it. This asks twice: first that the loop reports a heartbeat, then that
+    it actually claims a row a stranger put in the queue.
+    """
+    port, submit = two_ports()
+    proc = spawn(tmp_path, "all", port, submit)
+    try:
+        wait_http(f"http://127.0.0.1:{port}/healthz", proc)
+        health = wait_worker_heartbeat(f"http://127.0.0.1:{port}/healthz", proc)
+        assert health["worker_age_s"] is not None and health["worker_age_s"] < 60, health
+
+        db_path = tmp_path / "armarium.sqlite3"
+        enqueue_from_outside(db_path, "translate")
+        assert wait_job_closed(db_path, proc), "the queue loop never claimed the job it was given"
+    finally:
+        clean(*stop(proc))
+
+
+def enqueue_from_outside(db_path: Path, type_: str) -> None:
+    """Put a row in the queue the way any client would: over the database, from another process.
+
+    A `translate` with no chapter is deliberate — the handler closes it as failed without reaching for
+    a VM, a model or a site, so the test proves claiming and closing and nothing else.
+    """
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        conn.execute(
+            "insert into jobs(type, payload_json, priority, state, created_at) "
+            "values(?,?,?,'ready',strftime('%s','now'))",
+            (type_, "{}", 100),
+        )
+        conn.commit()
+
+
+def wait_job_closed(db_path: Path, proc: subprocess.Popen, deadline: float = 40.0) -> bool:
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            raise AssertionError(f"process exited early ({proc.returncode}):\n{proc.stdout.read()}")
+        with sqlite3.connect(db_path, timeout=30) as conn:
+            row = conn.execute(
+                "select state from jobs where type = 'translate' order by id desc limit 1"
+            ).fetchone()
+        if row and row[0] in ("done", "failed", "parked"):
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def wait_worker_heartbeat(url: str, proc: subprocess.Popen, deadline: float = 40.0) -> dict:
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            raise AssertionError(f"process exited early ({proc.returncode}):\n{proc.stdout.read()}")
+        try:
+            body = httpx.get(url, timeout=1.0).json()
+        except httpx.HTTPError:
+            time.sleep(0.2)
+            continue
+        if body.get("worker_age_s") is not None:
+            return body
+        time.sleep(0.2)
+    raise AssertionError(f"{url} never reported a worker heartbeat")
 
 
 def test_a_listener_that_cannot_bind_takes_the_process_down(tmp_path):

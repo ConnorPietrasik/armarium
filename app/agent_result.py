@@ -25,7 +25,6 @@ from app.library.layout import QUESTIONS as LAYOUT_QUESTIONS
 from app.library.layout import STYLE as LAYOUT_STYLE
 from app.library.layout import SYNOPSIS as LAYOUT_SYNOPSIS
 from app.library.layout import LibraryPath
-from app.llm import Provider
 from app.store import Store
 from app.translate_contract import Contract, check_dispatch, check_result, stored_job
 
@@ -204,7 +203,6 @@ def _store_draft(
         # business and is in the JSONL beside this run.
         model=f"pi:{result['role']}",
         prompt_version=f"agent:{str(stored['library_digest'])[:12]}",
-        glossary_version=repo.glossary_version(db, novel_id),
         target_path=path,
         status="candidate",
     )
@@ -610,10 +608,8 @@ def _queue_librarian(db: DB, novel_id: int, chapter_id: int, *, from_agent: str)
     second pass would be measuring a library the first one changed — a librarian that sees its own last
     answer as the current state learns nothing and reports a quiet chapter forever.
     """
-    # On the chat path the names a chapter learned are filed by the glossary pipeline inside
-    # `loop.translate_chapter`, and a job nothing can run is not a to-do but a pile of noise.
-    if not Provider.from_settings(db.setting("provider") or {}).uses_agents("librarian"):
-        return False
+    # Once per final chapter, always: the librarian is the only thing that files a name a role
+    # invented, and there is no second path that does it quietly instead.
     if db.conn.execute(
         "select 1 from jobs where type = 'library' and chapter_id = ? limit 1", (chapter_id,)
     ).fetchone():
@@ -717,7 +713,6 @@ def _store_fix(
         int(stored["revision_id"]),
         model=f"pi:{result['role']}",
         prompt_version=f"agent:{str(stored['library_digest'])[:12]}",
-        glossary_version=repo.glossary_version(db, novel_id),
         target_path=path,
         status="candidate",
         fix_rounds_used=rounds,

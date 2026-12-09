@@ -19,13 +19,10 @@ def test_schema_matches_the_design_and_defaults_are_seeded(db):
         "chapter_revisions",
         "translations",
         "annotations",
-        "glossary",
         "review_findings",
-        "synopses",
         "jobs",
         "sessions",
         "events",
-        "pronoun_evidence",
         "allowlist",
         "settings",
         "adapters",
@@ -37,10 +34,11 @@ def test_schema_matches_the_design_and_defaults_are_seeded(db):
     provider = db.setting("provider")
     assert provider["base_url"].endswith("/v1") and provider["model"]
     assert db.setting("fix_rounds") == 4
-    # The two settings that decide *how* work happens, not how much: roles run as agents in the scraper
-    # VM, and a site is asked once an hour. Both are here because a default that drifted would change
-    # the behaviour of every install silently.
-    assert provider["runtime"] == "pi" and provider["roles"]["synopsis"]["runtime"] == "chat"
+    # The settings that decide *how* work happens, not how much: a site is asked once every
+    # `site_request_gap_s`, and there is exactly one way a chapter gets translated (a `pi` role in
+    # the scraper VM), which is why `provider` has no `runtime` key to drift. These are here because a
+    # default that moved would change the behaviour of every install silently.
+    assert provider["roles"] == {}, "no role has a different model out of the box"
     assert db.setting("site_request_gap_s") == 240
     # Pages per visit: a book with no whole-novel download (292 pages) is a queue of bounded
     # visits, not one ten-hour job on a box meant to be disposable.
@@ -117,7 +115,7 @@ def test_translation_and_annotation_spans(db, store, novel, chapter):
     rev_id = int(repo.get_chapter(db, chapter_id)["current_revision"])
     _, path = store.put_text("translations", novel_id, "hello world")
     tid = repo.add_translation(
-        db, chapter_id, rev_id, model="radiance", prompt_version="zh/x", glossary_version=1, target_path=path
+        db, chapter_id, rev_id, model="radiance", prompt_version="zh/x", target_path=path
     )
     assert (
         repo.add_annotations(db, tid, [{"span_start": 0, "span_end": 5, "kind": "idiom", "note": "n"}]) == 1

@@ -17,7 +17,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIRS = ("app", "adapters")
-ROLES = ("translator", "reviewer", "fixer", "synopsis")
 #: the only files allowed in `adapters/`: the contract, the loader, the package marker
 SHIPPED_ADAPTER_FILES = ("__init__.py", "base.py", "registry.py")
 #: ...plus the two reference adapters, which ship for a reason that is easy to miss: they are the
@@ -89,7 +88,52 @@ def check_env_names(rep: Report) -> None:
         )
     else:
         rep.ok("env names", f"{len(documented)} documented, all used")
-    rep.ok("env loading", "values are parsed literally, never sourced into a shell")
+    check_env_loading(rep)
+
+
+def check_env_loading(rep: Report) -> None:
+    """.env is parsed, never sourced — and this used to be a line that printed `ok` and proved
+    nothing, while `deploy/setup.sh` did `set -a; . "$ENV_FILE"`.
+
+    The rule is not style. A secret in this file is allowed to contain `$(...)`, backticks or a
+    space, because nothing is supposed to interpret it: the app parses it line by line, `make` splits
+    each line on the first `=`, and systemd and docker compose read the same bytes. A shell that
+    *sources* the file turns an API key into a command the deploy runs as root.
+
+    So every shell entrypoint that reads an env file is scanned for `source`/`. file`, and the one
+    legal loader is the literal one: read a line, split on the first `=`, export it as one word.
+    """
+    shell: list[Path] = [ROOT / "Makefile", *sorted((ROOT / "deploy").rglob("*.sh"))]
+    offenders: list[str] = []
+    readers = 0
+    for path in shell:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if not re.search(r"\.env\b|ENV_FILE", text):
+            continue
+        readers += 1
+        for line_no, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if (
+                re.search(r"(^|[;&|]\s*)source\s+", stripped)
+                or re.match(r"^set -a;?\s*\.\s", stripped)
+                or re.search(r"(^|[;&|]\s*)\.\s+\"?\$", stripped)
+            ):
+                offenders.append(f"{path.relative_to(ROOT)}:{line_no}")
+    if offenders:
+        rep.fail(
+            "env loading",
+            "an env file is sourced (it can execute a secret): "
+            + ", ".join(offenders)
+            + " — split each line on the first = and export it as one quoted word",
+        )
+    elif not readers:
+        rep.fail("env loading", "no shell entrypoint reads an env file any more: this gate is stale")
+    else:
+        rep.ok("env loading", f"{readers} entrypoint(s) parse .env literally, none sources it")
 
 
 def check_no_hardcoded_wiring(rep: Report) -> None:
@@ -131,12 +175,13 @@ def check_no_site_knowledge(rep: Report) -> None:
     Two independent reasons, which is why the gate checks both rather than arguing with itself. An
     adapter is a claim about somebody else's server that goes stale on their schedule, so a committed
     one is a bug with a release cycle; and the pages an adapter was written against are somebody's
-    novel. The second reason is not hypothetical: this repository pushed one whole novel to GitHub
-    once, and the history of the deleted remote still carries it.
+    novel. The second reason is not hypothetical: this repository pushed one whole novel to GitHub once,
+    and the repository was deleted over it — which is not the same as deleting a copy somebody kept,
+    and is why the rule is a gate and not a comment.
 
-    What replaces them is the pair in `test/mocks/` - a generator that emits two page shapes and two
-    reference adapters that parse them - plus, at run time, the agent pipeline that builds an adapter
-    for the site a novel actually came from and stores it as an object.
+    The state a run leaves in the tree (`var/`, the SQLite file, the object store) is the same hazard in
+    a different costume: it is ignored by `.gitignore` rather than deleted, so `git add -f` or an
+    over-eager cleanup of that file is all it takes. Anything tracked under those paths fails here.
     """
     tracked = committed_files()
     site_adapters = sorted(
@@ -147,7 +192,13 @@ def check_no_site_knowledge(rep: Report) -> None:
         and not f.startswith(EXAMPLES_DIR)
     )
     site_pages = sorted(
-        f for f in tracked if f.startswith("fixtures/") or "/raw/" in f or f.startswith("var/captures/")
+        f
+        for f in tracked
+        if f.startswith("fixtures/")
+        or "/raw/" in f
+        or f.startswith("var/")
+        or f.startswith("store/")
+        or f.endswith(".sqlite3")
     )
     if site_adapters:
         rep.fail(
@@ -162,12 +213,16 @@ def check_no_site_knowledge(rep: Report) -> None:
         rep.fail(
             "no site captures",
             f"tracked in git: {', '.join(site_pages[:6])} — a captured page is somebody's server and"
-            " on a novel site somebody's novel; tests use the generated shapes in test/mocks/",
+            " on a novel site somebody's novel, and so is the run's own `var/` (database, store, "
+            " captures, drafted adapters); tests use the generated shapes in test/mocks/",
         )
     elif NEVER_COMMITTED and any(f in tracked for f in NEVER_COMMITTED):
         rep.fail("no site captures", "a whole-novel sample is tracked")
     else:
-        rep.ok("no site captures", "no fixtures/ and no raw/ in the tree; pages are generated in tests")
+        rep.ok(
+            "no site captures",
+            "no fixtures/, no raw/, no var/ and no store/ tracked; pages are generated in tests",
+        )
 
     build = (ROOT / "deploy" / "guest" / "build.sh").read_text(encoding="utf-8")
     shipped = {f"adapters/{n}" for n in re.findall(r"adapters/([A-Za-z0-9_]+\.py)", build)}
@@ -231,26 +286,128 @@ def check_reference_adapters(rep: Report) -> None:
         rep.ok(f"reference {instance.site_id}", f"v{instance.adapter_version}, {len(instance.hosts)} host(s)")
 
 
-def check_prompts(rep: Report) -> None:
-    langs = sorted(d.name for d in (ROOT / "languages").iterdir() if d.is_dir())
-    if not langs:
-        rep.fail("prompts", "languages/ has no language directories")
-        return
-    for lang in langs:
-        missing = [r for r in ROLES if not (ROOT / "languages" / lang / f"{r}.md").exists()]
-        if missing:
-            rep.fail(f"prompts {lang}", f"missing roles: {', '.join(missing)}")
-            continue
-        thin = [
-            r for r in ROLES if len((ROOT / "languages" / lang / f"{r}.md").read_text(encoding="utf-8")) < 400
-        ]
-        if thin:
-            rep.fail(f"prompts {lang}", f"stub contracts: {', '.join(thin)}")
-            continue
-        sys.path.insert(0, str(ROOT))
-        from app.pipeline.prompts import prompt_version
+def check_role_briefs(rep: Report) -> None:
+    """The role briefs are the prompt contracts now, so they get the gate the deleted `languages/`
+    prompt files used to have — and one more, which those files never needed.
 
-        rep.ok(f"prompts {lang}", f"{len(ROLES)} roles, version {prompt_version(lang)}")
+    Every chapter role is a `pi` run, so a role with no brief is not a role that gets worse
+    instructions: it is a job the guest cannot answer. The two lists are therefore compared here,
+    app-side and image-side, because the app dispatches `ROLE_OUTPUTS` and the image ships
+    `agent-config/roles/*.md`, and the only thing that noticeably happens when they drift is a
+    chapter that parks with "no brief for role".
+
+    A stub brief is a failure for the same reason a stub adapter would be: the file exists, the
+    command runs, and the model is left to invent the contract itself.
+    """
+    briefs = ROOT / "agent-config" / "roles"
+    if not briefs.is_dir():
+        rep.fail("role briefs", "agent-config/roles/ is missing")
+        return
+    sys.path.insert(0, str(ROOT))
+    try:
+        from app.llm import ROLES as PROVIDER_ROLES
+        from app.translate_contract import ROLE_OUTPUTS
+    except ImportError as e:
+        rep.fail("role briefs", f"the contract does not import: {e}")
+        return
+    missing = sorted(r for r in ROLE_OUTPUTS if not (briefs / f"{r}.md").is_file())
+    if missing:
+        rep.fail("role briefs", f"dispatched with no brief: {', '.join(missing)}")
+        return
+    thin = sorted(
+        f.name
+        for f in briefs.glob("*.md")
+        if len(f.read_text(encoding="utf-8").strip()) < 400 and f.stem in ROLE_OUTPUTS
+    )
+    if thin:
+        rep.fail("role briefs", f"stub contracts: {', '.join(thin)}")
+        return
+    # A provider role with no agent role behind it can be given a model in Settings, is checked by
+    # preflight, and is never called: the operator believes they configured something.
+    unreachable = sorted(set(PROVIDER_ROLES) - set(ROLE_OUTPUTS))
+    if unreachable:
+        rep.fail("role briefs", f"configurable roles that nothing can run: {', '.join(unreachable)}")
+        return
+    orphans = sorted(f.stem for f in briefs.glob("*.md") if f.stem not in ROLE_OUTPUTS)
+    if orphans:
+        rep.fail("role briefs", f"briefs for roles the app does not dispatch: {', '.join(orphans)}")
+        return
+    rep.ok("role briefs", f"{len(ROLE_OUTPUTS)} roles briefed, every brief real, no role without one")
+
+
+def check_no_chat_path(rep: Report) -> None:
+    """The completion path is deleted, and a deleted path comes back the way a draft does: one
+    import, one `"chat"` string, one `if provider.runtime == ...`, each of which reads as harmless
+    to whoever writes it and re-opens a second way a chapter can be translated.
+
+    So the names are gated, not the intent. `app.llm.LLM.chat()` is allowed to exist — the anomaly
+    continuity probe and the preflight probe use it — but no *role* may be routed through it.
+    """
+    offenders: list[str] = []
+    for path in source_files():
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in {"app/llm.py"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for line_no, line in enumerate(text.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if "runtime" in line and ("chat" in line or "uses_agents" in line):
+                offenders.append(f"{rel}:{line_no}")
+            elif ".chat(" in line and "anomaly" not in rel and "doctor" not in rel:
+                offenders.append(f"{rel}:{line_no} (a role dispatched by completion)")
+    if offenders:
+        rep.fail("no chat path", "a completion-routed role is back: " + ", ".join(offenders[:6]))
+    else:
+        rep.ok("no chat path", "every chapter role is a pi run; nothing routes through a completion")
+
+
+def check_pinned_env(rep: Report) -> None:
+    """The venv the app runs in has to be the venv the suite passed in.
+
+    pyproject.toml states ranges — what the app accepts — and `pip install -e .` alone resolves those
+    ranges to whatever is newest the day someone types `make venv` on the server. That is fine for a
+    laptop and wrong for a deploy: a web framework's minor version changing its ASGI internals is a
+    failure that arrives as a down service, and `deploy/update.sh` restages the package on every update,
+    which without constraints silently upgrades the framework under it too.
+
+    So there is one constraints file, it covers every declared dependency, and both places that install
+    the app pass `-c constraints.txt`. A pin nobody applies is worse than none: it reads like a safeguard.
+    """
+    import tomllib
+
+    py = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = set()
+    for spec in py["project"]["dependencies"] + py["project"]["optional-dependencies"]["dev"]:
+        declared.add(re.split(r"[<>=!;\[]", spec)[0].strip().lower().replace("_", "-"))
+
+    path = ROOT / "constraints.txt"
+    if not path.is_file():
+        rep.fail("pinned env", "no constraints.txt: `make lock` writes one from the venv the suite passed in")
+        return
+    pinned = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([A-Za-z0-9._-]+)(?:\[[^\]]*\])?==([^ ;]+)$", line)
+        if not m:
+            rep.fail("pinned env", f"constraints.txt:{line!r} is not a `name==version` pin")
+            continue
+        pinned.add(m.group(1).lower().replace("_", "-"))
+    if missing := sorted(declared - pinned):
+        rep.fail("pinned env", f"declared in pyproject.toml, not pinned: {', '.join(missing)}")
+        return
+
+    appliers = {
+        "Makefile": "-c constraints.txt",
+        "deploy/update.sh": "-c constraints.txt",
+    }
+    silent = [f for f, needle in appliers.items() if needle not in (ROOT / f).read_text(encoding="utf-8")]
+    if silent:
+        rep.fail("pinned env", "the pin is not applied where the app is installed: " + ", ".join(silent))
+        return
+    rep.ok("pinned env", f"{len(pinned)} packages pinned, applied by make venv and deploy/update.sh")
 
 
 def committed_files() -> set[str]:
@@ -429,8 +586,6 @@ def check_guest_contract(rep: Report) -> None:
         for name in ROLE_OUTPUTS:
             if name not in (roles.get("roles") or {}):
                 problems.append(f"the app dispatches {name} and agent-config has no such role")
-        if "synopsis" in ROLE_OUTPUTS:
-            problems.append("synopsis is dispatched as an agent: it has no role brief — keep it on chat")
     if problems:
         rep.fail("guest image", "; ".join(problems))
     else:
@@ -487,18 +642,83 @@ def check_frontend(rep: Report) -> None:
     rep.ok("static/", f"{len(needed)} files, app.js parses, no innerHTML injection")
 
 
+def check_ui_api_wiring(rep: Report) -> None:
+    """Every path the SPA asks for is a path the app answers.
+
+    The UI is a pile of `fetch()` calls with no compiler between them and the routes, so a renamed route
+    is not a build failure — it is a button that quietly stops working. Deleting the glossary tab, the
+    `runtime` select and `/library/export`, and adding `/library/rebuild` and `/library/rename`, is
+    exactly the change where a stale string survives in `app.js` and the operator finds it by clicking.
+
+    A JS template literal's `${...}` matches any single path segment, and the SPA's catch-all
+    `/{path:path}` is excluded from the route set — otherwise it would answer for `/api/anything` and the
+    gate would prove nothing. What it cannot see is the method: `POST /api/novels/7/library/export` still
+    *looks* declared because `library/{slug}` answers that shape for GET and PUT. It also fails the other
+    way round — a route the UI never mentions is not a failure — so it is a tripwire for a deleted route,
+    not a description of the surface.
+
+    The one direction it can be strict about is `/machine/`: the submit listener is never browser-facing
+    (machine token in both directions, no model, no panel), so a browser path that names it is a bug in
+    the worst possible direction.
+    """
+    SEGMENT = "__segment__"
+    routes: set[str] = set()
+    for path in sorted((ROOT / "app" / "api").glob("*.py")):
+        for _, template in re.findall(
+            r'@(?:app|router)\.(get|post|put|delete)\("([^"]+)"', path.read_text(encoding="utf-8")
+        ):
+            if ":path" in template:
+                continue
+            routes.add(template)
+
+    js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
+    used = {m.split("?")[0] for m in re.findall(r"[`'\"](/api/[^`'\"]*)[`'\"]", js)}
+    browser_on_submit_port = sorted(
+        {m.split("?")[0] for m in re.findall(r"[`'\"](/machine/[^`'\"]*)[`'\"]", js)}
+        | set(re.findall(r"/machine/[a-z_]+", js))
+    )
+    if browser_on_submit_port:
+        rep.fail(
+            "ui wiring",
+            "static/ calls the machine submit listener, which is never browser-facing: "
+            + ", ".join(browser_on_submit_port),
+        )
+        return
+
+    def route_pattern(template: str) -> re.Pattern[str]:
+        parts = [
+            r"[^/]+" if part.startswith("{") else re.escape(part) for part in template.strip("/").split("/")
+        ]
+        return re.compile("^/" + "/".join(parts) + "$")
+
+    def matches(url: str) -> bool:
+        # a JS `${...}` is one segment whatever it holds, so it is matched by any parameter
+        probe = "/" + "/".join(SEGMENT if part == "*" else part for part in url.strip("/").split("/"))
+        return any(pattern.match(probe) for pattern in patterns)
+
+    patterns = [route_pattern(template) for template in routes]
+    orphan = sorted(url for url in used if not matches(url))
+    if orphan:
+        rep.fail("ui wiring", "the SPA asks for routes the app does not declare: " + ", ".join(orphan))
+        return
+    rep.ok("ui wiring", f"{len(used)} API path(s) the SPA asks for are all declared by app/api")
+
+
 def main() -> int:
     rep = Report()
     print("contract gates")
     check_syntax(rep)
     check_embedded_python(rep)
     check_env_names(rep)
+    check_pinned_env(rep)
     check_no_hardcoded_wiring(rep)
     check_no_site_knowledge(rep)
     check_reference_adapters(rep)
-    check_prompts(rep)
+    check_role_briefs(rep)
+    check_no_chat_path(rep)
     check_guest_contract(rep)
     check_frontend(rep)
+    check_ui_api_wiring(rep)
     check_internal_namespace(rep)
     if rep.failures:
         print(f"\n{len(rep.failures)} gate(s) failed")

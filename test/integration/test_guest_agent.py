@@ -440,6 +440,33 @@ def test_an_empty_applied_allowlist_reports_the_digest_of_empty(tmp_path):
         server.shutdown(), server.server_close()
 
 
+def test_an_empty_applied_allowlist_refuses_every_fetch(tmp_path):
+    """Agreeing about an empty list is not the same as being able to fetch anything.
+
+    The test above pins that the *digest* comparison is honest about emptiness; this one pins what the
+    box then does with it. `/var/lib/armarium` is tmpfs and the proxy's config is seeded empty by the
+    build, so "no domains" is the state of a rebuilt or rebooted guest and of a push that never landed.
+    The proxy reads that as deny-all (`armarium-proxy.py: allows()`), so the agent's own fetcher has to
+    read it the same way: it used to pass an empty allowlist to a fetcher that treated empty as
+    unchecked, which made the defence-in-depth layer wide open in precisely the case the proxy sealed.
+    """
+    from app.fetch import FetchError
+
+    guest, server = _standalone_guest(tmp_path)
+    try:
+        assert guest.allowlist == [], "a standalone guest has been told nothing"
+        with guest.fetcher() as fetch, pytest.raises(FetchError) as exc:
+            fetch.fetch("http://example.com/")
+        assert "no site allowlist" in str(exc.value), str(exc.value)
+        # and the moment the app pushes one, the same box fetches it
+        guest.apply_allowlist(["example.com"], note="test")
+        assert guest.allowlist == ["example.com"]
+        with guest.fetcher() as fetch:
+            fetch._check("http://example.com/")  # raises nothing: it is on the list
+    finally:
+        server.shutdown(), server.server_close()
+
+
 # --- the router exception: what makes an agent in this box able to answer -----------------
 
 

@@ -18,7 +18,27 @@
 set -uo pipefail
 
 ENV_FILE=/etc/armarium/guest.env
-[[ -r $ENV_FILE ]] && { set -a; . "$ENV_FILE"; set +a; }
+# Literal parse, never `source`. A value in this file is allowed to contain `$(...)`, a backtick or
+# a space, because nothing is meant to interpret it: the app parses it line by line, `make` splits
+# each line on the first `=`, and systemd and docker compose read the same bytes. A shell that
+# sources the file instead runs whatever a secret happens to say — as root, in the guest's case.
+load_env() { # load_env <file>: export every NAME=value line, each as one literal word
+  local _line _n _v
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+      ''|'#'*) continue ;;
+      [A-Za-z_]*) ;;
+      *) continue ;;
+    esac
+    _n=${_line%%=*}
+    _v=${_line#*=}
+    _v=${_v%\"}; _v=${_v#\"}; _v=${_v%\'}; _v=${_v#\'}
+    export "$_n=$_v"
+  done < "$1"
+  return 0
+}
+
+[[ -r $ENV_FILE ]] && load_env "$ENV_FILE"
 
 BASE="${ARMARIUM_ROUTER_BASE_URL:?ARMARIUM_ROUTER_BASE_URL (the router the agent must reach)}"
 MODEL="${ARMARIUM_PI_MODEL:?ARMARIUM_PI_MODEL (which model to run the smoke test with)}"

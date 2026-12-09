@@ -88,7 +88,19 @@ The guest image gets built by `deploy/guest/build.sh` (fork of Servitor’s buil
 sudo unshare -m deploy/guest/build.sh --env $PWD/.env --out /models/armarium/images
 ```
 
-It must bake in: the guest-side dispatch agent listening on `ARMARIUM_PORT`, nftables (ingress only from the edge subnet plus the app exception; egress proxy-only, deny RFC1918/link-local except the app, one documented router exception), the egress proxy with a DB-pushed domain allowlist, the agent model config convention `agent-config/models.json`, and a `/guest/healthz` endpoint that reports firewall state (active, egress.proxy_only, egress.deny_private, egress.deny_direct_80_443, router_exception, app_exception) because the doctor reads it. THE SCRIPT IS NOT WRITTEN YET: say so in step 1, list exactly what it has to produce, and tell the operator to port Servitor’s and diff it. Same for the domain XML: it is Servitor’s pattern with two NICs (libvirt default network for ops, the edge bridge for app traffic).
+It bakes in: the guest-side dispatch agent listening on `ARMARIUM_PORT`, nftables (ingress only from the edge subnet plus the app exception; egress proxy-only, deny RFC1918/link-local except the app, one documented router exception), the egress proxy with a DB-pushed domain allowlist, the agent model config convention `agent-config/models.json`, and a `/guest/healthz` endpoint that reports firewall state (active, egress.proxy_only, egress.deny_private, egress.deny_direct_80_443, router_exception, app_exception) because the doctor reads it.
+
+**Two secrets are baked into the image and the build refuses to bake them empty**: `ARMARIUM_SUBMIT_TOKEN`
+(the machine token the agent authenticates with, and the only credential that can push anything into the
+box — so a guest built without one cannot be repaired, only rebuilt) and `ARMARIUM_LLM_API_KEY` (the
+model key, step 4). Both are blank in a fresh `.env`, which is why the refusal comes first in the script
+and before the root check: an empty line in a config file should not cost a rebuild of the disk.
+
+`build.sh` also writes `/etc/systemd/system/armarium-agent.service.d/30-memory.conf`, sizing the agent
+session cgroup from the guest's RAM (`ARMARIUM_GUEST_RAM_MB`, 8192 on the server profile) rather than
+shipping one constant for every box. It is a drop-in and not an edit of the unit because the image
+manifest hashes the installed unit against the checkout to answer "is this VM behind?", and rewriting the
+unit during the build would report permanent drift. See step 4 for what that means for `agent_concurrency`.
 
 ## Step 2: Define and start the scraper VM
 
@@ -201,10 +213,24 @@ mapped - `/opt/armarium-repo` is already what the panel-do merge below expects; 
 when the scripts are written and use it everywhere.
 
 So: do not add a Dockerfile or a workflow to this repo, and do not wait on a
-`ghcr.io/pietrasik/armarium` tag, because nothing builds one. The compose block below stays as the
-shape the panel would use if the app were ever containerised, and it is unverified either way.
+`ghcr.io/pietrasik/armarium` tag, because nothing builds one.
 
-Add the following to `docker-compose.yml`
+**What supervises the app: a systemd unit, not compose.** `deploy/systemd/armarium.service` is the unit,
+and `sudo deploy/setup.sh` installs it — rewriting the `/opt/armarium-repo` prefix if the checkout lives
+elsewhere, and writing `/etc/systemd/system/armarium.service.d/state.conf` with a `ReadWritePaths=` list
+generated from `.env`, because `ProtectSystem=strict` makes the rest of the filesystem read-only and
+systemd cannot interpolate an `EnvironmentFile` value into a path. The unit is `Type=exec`,
+`User=armarium`/`Group=armarium`, `Restart=always`, `TimeoutStopSec=180` (a chapter is a model call, and
+killing it at 90 s would abort work the guest is billing for), and it runs
+`.venv/bin/python -m app.main --role all`. `setup.sh` also creates that user, owns the state directories
+named in `.env` (the DB's directory, the store, the adapter directory, the library) to it, and puts
+`.env` at `root:armarium` `0640` — the app needs to read it, nothing needs to write it as itself.
+Enable it, do not start it: the doctor in step 8 is the gate.
+
+The compose block below is kept as the shape the panel would use if the app were ever containerised. It
+is **not** the deployment path and nothing in this repo builds the image it names.
+
+Add the following to `docker-compose.yml` *(not the deployment path — see above)*
 
 ```
     armarium:
@@ -249,13 +275,44 @@ The env variables and secrets needed:
 | ARMARIUM_VM_IP, ARMARIUM_PORT | /opt/armarium-repo/.env | address/port for the VM’s ingress/dispatch API (the app’s outbound target) |
 | ARMARIUM_SUBMIT_PORT | portcullis .env | the app’s internal submit listener port (the port the Traefik service URL must never point at) |
 | ARMARIUM_BIND, ARMARIUM_EDGE_SUBNET, ARMARIUM_OPS_SUBNET | /opt/armarium-repo/.env | guest firewall configuration |
-| ARMARIUM_SUBMIT_TOKEN | app container and VM env (both halves verify it) | credential for the machine API in both directions |
-| ARMARIUM_DB, ARMARIUM_STORE | .env | paths to SQLite DB and on-disk file store |
-| OMNISSIAH_API_KEY (== LLM_API_KEY value) | app container env and VM env | credential for the fleet’s LLM router for both planes - the VM’s Pi sessions and the app’s translation calls |
-| ARMARIUM_LLM_API_KEY | app container env | name of the env var holding the model key, resolved at call time |
+| ARMARIUM_SUBMIT_TOKEN | the app's env and the VM's env (both halves verify it) | credential for the machine API in both directions || ARMARIUM_DB, ARMARIUM_STORE | .env | paths to SQLite DB and on-disk file store |
+| OMNISSIAH_API_KEY (== LLM_API_KEY value) | the app's env and the VM's env | credential for the fleet’s LLM router for both planes - the VM’s Pi sessions and the app’s translation calls |
+| ARMARIUM_LLM_API_KEY | the app's env | name of the env var holding the model key, resolved at call time |
 | ARMARIUM_STORE_PREFIX, ARMARIUM_PANEL_ENV, ARMARIUM_REPO_ENV, ARMARIUM_TRAEFIK_DYNAMIC | /opt/armarium-repo/.env | host paths the doctor reads (they exist so none of them are hardcoded in the app) |
 
-`python -m app.main` (role all) starts UI/API server + SPA + submit listener + the workers (can start `ui`, `submit` and `worker` roles separately if needed). The app has no internet route because it doesn’t need it.
+`setup.sh` writes the secrets themselves, and the split between them is the thing to understand before
+routing anything:
+
+- `ARMARIUM_EDGE_KEY` and `ARMARIUM_SUBMIT_TOKEN` are **generated** here (48 random bytes each) when the
+  line is missing or empty, and an existing value is never overwritten — so a re-run is safe and a key
+  rotation is a deliberate edit. The edge key then has to be copied into the panel's `secrets.d` by hand,
+  because issuing a Traefik secret is Portcullis' job and Armarium has no business writing into another
+  service's secrets.
+- `ARMARIUM_LLM_API_KEY` is **not** generated. It is the fleet's model key, and Portcullis is its source:
+  `setup.sh` reads `LLM_API_KEY` out of the panel's env (`ARMARIUM_PANEL_ENV`, which names that file and
+  is unset by default so nothing goes looking for it on a box with no panel) and copies it across. The
+  legacy name `OMNISSIAH_API_KEY` is tried second for older panel checkouts. If neither is there the
+  script warns and leaves the line alone, because minting a key the router will refuse is worse: every
+  agent run comes back with a 401 and the operations page just says `failed`.
+- Armarium never writes to the panel's `.env`. Portcullis deliberately does not generate `LLM_API_KEY`
+  either (`setup/01-secrets.sh` only warns when it is unset) — the fleet's model key is issued outside the
+  panel, the operator pastes it once, and Armarium mirrors it instead of keeping a second one to rotate.
+- The read goes through `deploy/guest/parse_env.py --only NAME FILE` rather than `grep` or `source`: the
+  panel's env is parsed literally everywhere in this fleet (sourcing it as root runs whatever a stray
+  `$(...)` inside a secret says), and dumping the file to read one line prints every other secret in it.
+- Both secrets are baked into the guest image by step 1, which refuses to build without them. That is why
+  the key must be in the panel's env *before* the image is built, and why rotating it means a rebuild: the
+  running image holds the value its agents call with.
+
+`python -m app.main` (default `--role all`) starts the UI/API listener, the SPA and the machine submit
+listener in one event loop, and the queue loop in a thread of the same process (start `ui`, `submit` or
+`worker` separately only when you are debugging one of them — a production unit runs `all`). Until
+December 2026 `--role all` started the two listeners and nothing else, which is how a server can sit with
+a full queue translating nothing while every page looks alive; the queue loop now reports itself every 15
+seconds into a `worker_heartbeat` setting, `/healthz` answers with `worker_age_s`, the Operations page
+prints it, `doctor.check_worker` warns when it is more than two minutes old, and a worker thread that
+dies takes the process down with it rather than leaving a listener serving an unread queue. The app has
+no internet route because it doesn't need it.
 
 Without setting ARMARIUM_EDGE_KEY it will refuse to listen on anything but loopback (so if a container comes up and “works” without that key, it’s a misconfiguration not a success). It runs both listeners in the same event loop so a listener that fails to bind will not limp on.
 
@@ -322,7 +379,26 @@ No Traefik route for the scraper VM as it only communicates with the app contain
 
 ## Step 7: Updating Armarium
 
-The update script will update the guest image on disk (when userland inside it has outgrown its freshness floor), update the container tag, then restart the VM, then restart the container. `sudo make update` (in /opt/armarium-repo, requires sudo since the target runs as root) will check out a known-good tag from the repo, check the doctor on a scratch container, update the VM image, restart the VM, restart the container, doctor again after restarts, rollback on failure.
+There is no container tag to update. `sudo make update` (in `/opt/armarium-repo`, needs sudo because the
+unit is root-managed) does this, in this order: refuse to start while an agent run is in flight (a chapter
+the guest is billing for is not something to interrupt), `git checkout --detach <ref>` in the host
+checkout, restage the venv with `pip install -c constraints.txt -e .`, `systemctl restart armarium`, poll
+`/healthz`, and then — separately, because `/healthz` answers from the listener and would happily answer
+with a dead queue inside — wait for a *fresh* `worker_age_s` before calling the update done, and run
+`deploy/doctor.sh` if the heartbeat is missing or stale.
+
+`REF=<ref>` names what to check out (default `HEAD` of the current branch); `DRY=1` prints it all. It
+touches code and the venv only: never the store, the database, the adapter directory or the guest image.
+
+Rolling back is the same script with the previous ref (`sudo make update REF=<old>`), and it works because
+the deployment is a git checkout — but the database does not go backwards with it. `migrate()` only adds
+columns, so a rollback to code that does not know about a column is fine and a rollback to code that
+*reads* a column a newer release stopped writing is not. If a release needed a real data change, take a
+copy of the SQLite file and the store prefix before applying it (step 10).
+
+The guest image is a separate act on purpose: `make guest` (or `deploy/guest/build.sh`), then the
+undefine/define/start dance in AGENTS rule 26, because a rebuilt image and a stale registered domain boot
+into a root filesystem that no longer exists.
 
 ## Step 8: Running the doctor
 
@@ -359,6 +435,22 @@ The doctor checks:
 | allowlist_sync | allowlist of novel site domains applied in the guest matches the DB row | panel -> armarium-sync |
 | adapter_fixture | run one scraper session for an adapter fixture | make update, panel -> armarium-sync |
 | model_call | call the model router end-to-end | make update, panel -> armarium-sync |
+| worker | did the queue loop report a heartbeat in the last two minutes | `journalctl -u armarium` — a unit can be up, answering `/healthz` and translating nothing (see step 4) |
+| systemd_unit | `armarium.service` is installed, enabled and active | `deploy/setup.sh` installs it; `systemctl status armarium` for why not |
+| guest_domain | the libvirt domain exists and is running, and is on the network `.env` names | `virsh -c qemu:///system list --all`, `virsh start armarium-guest`; a rebuilt image with a stale registered definition is AGENTS rule 26 |
+| guest_network | the libvirt network is active and autostarted, and its address agrees with `ARMARIUM_VM_IP`'s network | `virsh net-start default && virsh net-autostart default` |
+| ufw_guest_dns | DNS from the guest reaches the host on `virbr0` (a `route allow` rule matches nothing here) | the exact `ufw allow in on virbr0 … port 53` line is in step 3 — prove it with `getent ahostsv4 github.com` inside the guest, never with a name from `/etc/hosts` |
+| ufw_submit_port | the app's submit port is reachable from the guest's network, on the bridge interface | the `ufw allow … on virbr0` line in step 3; with `INPUT DROP` a ping is answered and a TCP connect is not, which looks like a dead app |
+| state_dirs | the DB/store/adapter/library directories exist and are writable by the service user, and nothing state-bearing is world-writable | chown to `armarium` (step 4), or re-run `deploy/setup.sh` |
+
+`deploy/doctor.sh` (which is what `make doctor` runs) exits 0 ok, 1 warn, 2 fail, and it captures the
+Python doctor's status rather than letting `set -e` end the script before the live edge probe runs — that
+bug made the edge probe dead code. The host checks in `app/doctor_host.py` **skip** with a reason when a
+tool or a privilege is missing (a laptop is not the server, and a laptop that fails for not being the
+server teaches nobody anything), and they never guess an address: the host address and network come from
+`virsh net-dumpxml`, and they talk to `qemu:///system` because the boot unit starts the guest as root and
+a bare `virsh` from a normal user's shell reads a session URI that has no domains in it. `fail` is
+reserved for what is actually wrong on the box that claims to be the server.
 
 ## Step 9: Day 2
 
@@ -366,24 +458,101 @@ The doctor checks:
 |------|----|
 | status | panel -> armarium-status |
 | planned reboot of VM | panel -> armarium-vm-restart |
-| config sync | panel -> armarium-sync |
+| config sync (allowlist + adapters by digest) | `make sync` until the panel action exists, then panel -> armarium-sync |
+| library cache disagrees with the cast files | `python -m app.library.reconcile --all` (the files are the truth; `library_index` is the cache) |
 | doctor | panel -> armarium-doctor |
 | add a novel | paste URL into the UI |
 | retry a failed chapter | button on chapter page |
-| rename term everywhere | glossary edit, hit “rename term” button |
+| rename a name everywhere | “Rename…” on the cast card (`POST /api/novels/{id}/library/rename`): re-renders the final chapters into new stored objects, re-queues the rest, and reports the spellings it rewrote and the annotations that could not follow |
 | rotate keys | edit both .env files, make update, then armarium-sync |
 | update VM guest image | sudo make update in /opt/armarium-repo |
 
 ## Step 10: Backups and rollback
 
-TODO
+Decided December 2026: **there is no backup tooling and none is planned.** `specs.md` does not ask for
+any, and a half-trusted first deploy is not the place to invent one. What this section is therefore for is
+the two facts that remain true with or without a tool: what would have to be taken together, and what
+rebuilds itself. `DESIGN.md` says the same thing, and one of them used to promise a tool the other said
+did not exist.
+
+The other half of the same worry is the opposite direction - a store that only ever grows - and that has an
+answer: a finished book is archived, and an archived novel can be purged (`DELETE /api/novels/{id}`,
+or the button on the archived shelf), which reports the bytes first via `GET /api/novels/{id}/space` and
+reclaims the raw pages, the extracted text, every translation candidate, the model answers that failed to
+parse, the job directories and the novel's library directory. A purge will not touch a novel that is still
+on the shelf or one with work in flight, and it never deletes the site's adapter or the site's politeness
+ledger, neither of which belongs to one book. The object store is immutable for the life of a novel; this is
+the act that ends the life.
+
+What a backup has to contain, if the operator ever decides to take one — small, and it has to be taken
+together, because the database holds *pointers* into the store:
+
+| what | where | why it is on the list |
+|------|-------|------------------------|
+| SQLite database | `ARMARIUM_DB` | every pointer: which revision and which translation is current, the queue, the pace ledger, the allowlist, the adapter rows |
+| object store | `ARMARIUM_STORE` | the bytes those pointers name: raw HTML, extracted text, every translation ever accepted, model answers that failed to parse, stored adapter sources |
+| cast files | `ARMARIUM_LIBRARY` | the human's decisions — `locked:`, the names, `style.md`, the open questions. Nowhere else in the system holds them |
+
+Take them consistently: `systemctl stop armarium && cp -a <db> <store> <library> <backup> && systemctl start
+armarium`, or `sqlite3 <db> '.backup <path>'` while it runs and copy the rest — a store copied against a
+database copied ten minutes later is a book whose chapters point at objects that did not exist yet.
+
+What deliberately does **not** need a backup, because the system rebuilds it: `ARMARIUM_ADAPTER_DIR`
+(materialised from store + table on every start), `library_index` (a cache rebuilt from the cast files by
+`python -m app.library/reconcile`), the guest's `/var/lib/armarium` (tmpfs: the allowlist, the router
+exception, the adapters and the pacing all get re-pushed, and pacing re-learns in one chapter), the guest
+image (rebuildable from `pins.json` + `build.sh`, which is why `build.sh` prunes old images instead of
+hoarding them — each one is a plaintext copy of the machine token and the model key), and the venv
+(`constraints.txt` pins it).
+
+Rollback is `sudo make update REF=<previous>` plus, if the release changed data, the copies taken above.
+`migrate()` only ever adds columns, so old code against a newer database is the safe direction.
 
 ## Step 11: Troubleshooting
 
-TODO
+In the order that has actually found things:
+
+1. `systemctl status armarium` and `journalctl -u armarium -n 100`. The unit is `Type=exec`, so the
+   reason a listener refused to bind is in the journal, not in a mystery restart.
+2. `curl -s http://127.0.0.1:$ARMARIUM_PORT/healthz` and read `worker_age_s`. `null` or large means the
+   HTTP face is alive and **nobody is working the queue** — that is a different failure from a down app,
+   and the Operations page shows the same number next to the queue for exactly that reason.
+3. `python -m app.doctor --host` (as root, or `deploy/doctor.sh`). Anything that SKIPs is a check that
+   could not run here, not a pass.
+4. Queue stuck on `ready` with a `not_before` on it? That is the pace ledger, not a hang: the Operations
+   page shows the host and when it may be asked next. `site_request_gap_s` defaults to 240 s plus jitter,
+   per host, and two novels on one host are one site being asked twice.
+5. A scrape that fails *after* the site was contacted, with `422 no adapter matches` or a `403` from the
+   guest's own proxy: the guest is a rebuilt or rebooted box and has no site knowledge at all (adapters
+   and allowlist live in tmpfs). The worker pushes both before it spends a site's bound; if you are
+   seeing this, the push is what broke, not the adapter.
+6. Guest up but nothing answers the app: check the host firewall first (`ufw status numbered`, step 3)
+   with the rule on `virbr0` — with `INPUT DROP` the guest pings the host fine and every TCP connect to it
+   times out, and guest DNS is a packet *to* the host, not a forwarded one.
+7. A chapter that will not converge: read the chapter's log, then its findings. Rounds count as *reviews
+   of the chapter*, not as rows on one candidate — a fix stores a new candidate, and a per-candidate
+   counter would restart at one and make the bound unreachable — so `stalled` names how many blocking
+   findings survived how many fix rounds, and the findings are kept verbatim against the candidate they
+   describe. Read the current candidate's list rather than reconstructing history.
 
 ## Step 12: What’s not implemented yet
 
-Written and dry-run proven on a dev box: `deploy/sync.sh` (asks the guest what it holds and pushes only a difference, through the worker's own two methods), `deploy/doctor.sh` (`app.doctor` plus the live `/healthz` probe the app cannot make of itself), `deploy/update.sh` (refuses while an agent run is in flight; never touches the store, the database, the adapter directory or the guest image), and `deploy/guest/armarium-vm-boot.service`.
+Written and dry-run proven on a dev box: `deploy/sync.sh` (asks the guest what it holds and pushes only a difference, through the worker's own two methods), `deploy/doctor.sh` (`app.doctor` — including the host checks in `app/doctor_host.py` — plus the live `/healthz` probe the app cannot make of itself), `deploy/update.sh` (refuses while an agent run is in flight, installs against `constraints.txt`, and refuses to call an update done until the worker heartbeat is fresh), `deploy/setup.sh` (packages, the `armarium` service user, the state directories, the systemd unit and its `ReadWritePaths` drop-in, the libvirt network and the firewall rules), `deploy/systemd/armarium.service`, and `deploy/guest/armarium-vm-boot.service`.
 
-Still genuinely unimplemented, and not scriptable from a laptop: the Portcullis merges (the `armarium-edge` middleware that injects the edge credential, the Authelia rule, `check_armarium_edge_key()`, the `panel-do` actions, the doctor section in the panel's own doctor), the server-profile guest image (8 GB / 4 vCPU — every image built so far records the laptop profile in its manifest), and the enable step for the boot unit. Until the edge middleware and the Authelia rule exist, nothing may be routed: with `ARMARIUM_EDGE_KEY` unset the app binds loopback by design, and that is the state to deploy into first.
+Not proven from a dev box, and that is the honest list: `setup.sh`, `doctor.sh` and `update.sh` have never
+run against a real `armarium.service` on the server, the host checks have never seen the server's ufw
+state, and the guest images built here record the laptop profile in their manifest.
+
+Still genuinely unimplemented, and not scriptable from a laptop: the Portcullis merges (the `armarium-edge` middleware that injects the edge credential, the Authelia rule, `check_armarium_edge_key()`, the `panel-do` actions, the doctor section in the panel's own doctor) and the server-profile guest image (8 GB / 4 vCPU — every image built so far records the laptop profile in its manifest). Until the edge middleware and the Authelia rule exist, nothing may be routed: with `ARMARIUM_EDGE_KEY` unset the app binds loopback by design, and that is the state to deploy into first.
+
+Two things this document used to call unimplemented and are not: the boot unit's enable step (`setup.sh`
+installs `armarium-vm-boot.service`, enables it, and restarts it if libvirt is already up; step 2's
+`systemctl is-enabled` is how to check a box you did not set up yourself) and the *real browser* tier in
+`app/fetch.py`. That one is still open and is written here as open on purpose: the adapter contract can
+ask for a browser (politeness tier `browser`) and `HttpFetcher` implements the protocol, but no
+implementation ships, `pins.json` installs no browser, and a scraper that reaches a site the plain fetcher
+cannot read fails with `NoBrowser` and the reason 'this box has no browser' — which is the correct answer,
+not a bug. The brief for it is `specs.md`: *"if website requires real browser with adblock to not block
+the scraping then it should be used"*. It needs a second uid (the browser holds the egress; the agent that
+writes code must not drive it), its own entry in `ARMARIUM_EGRESS_PORTS`, an adblocker whose updates need
+egress at boot, and a memory ceiling of its own. Nobody has priced any of that.

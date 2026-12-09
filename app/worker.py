@@ -1,20 +1,25 @@
 """Job worker. One process, nothing privileged; concurrency is a setting.
 
 The provider is re-read from settings for every model call batch, so switching the
-translation endpoint in the Settings view takes effect without a redeploy. Before the
-first model job of a run the preflight gate runs: if the configured endpoint is not
-serving the configured model, jobs go back to ready with the reason recorded — the app
-never silently translates somewhere else.
+translation endpoint in the Settings view takes effect without a redeploy. Every chapter role is
+a `pi` run inside the scraper VM, so the app never calls the model on a chapter job: it resolves
+the router, learns each model's own window, and pushes both to the box, which is the only
+component with a route to the router and to a novel site. `preflight()` remains the gate the
+doctor and the Settings view use; `model_windows()` is the cheap half, safe to consult on a
+dispatch.
 """
 
 from __future__ import annotations
 
 import contextlib
+import os
 import signal
 import socket
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from app import (
     adapter_loop,
@@ -29,12 +34,29 @@ from app import (
 )
 from app.db import DB
 from app.jobs import Job
-from app.llm import LLM, Provider
-from app.pipeline import loop
+from app.llm import LLM, LLModelError, Provider
 from app.store import Store
 from app.vm_client import VMClient, VMError
 
 log_none: Callable[[str], None] = lambda _m: None  # noqa: E731
+
+#: the fields of `/proc/<pid>/stat` after `) `, which is where the readable part of the line starts
+_STAT_AFTER_COMM = 19  # index 19 here is field 22 of the line: `starttime`, clock ticks since boot
+
+
+def identity() -> str:
+    """A name that says *which* worker: host, pid, and the moment the process started.
+
+    The start time is not decoration. Pids get reused, and `host:pid` alone would let a fresh process
+    release jobs that a *different, still running* worker holds — which runs one chapter twice and
+    bills it twice. `/proc` is Linux, which is where this runs; where it cannot be read the name is
+    still unique enough to be worth reading in the queue.
+    """
+    started = ""
+    with contextlib.suppress(OSError, IndexError):
+        fields = Path("/proc/self/stat").read_text(encoding="utf-8").rsplit(") ", 1)[-1].split()
+        started = fields[_STAT_AFTER_COMM]
+    return f"{socket.gethostname()}:{os.getpid()}" + (f":{started}" if started else "")
 
 
 @dataclass
@@ -43,7 +65,11 @@ class Worker:
     store: Store
     vm: VMClient | None = None
     submit_url: str = ""
-    name: str = "worker"
+    #: who holds a claim. Empty means "this process": host, pid and start time, so a claim says which
+    #: worker wrote it and a restarted worker can find and release its own rows (see
+    #: `jobs.release_claims_by`). A constant `"worker"` cannot do either, and two workers on one host
+    #: with the same name make a released job indistinguishable from a stolen one.
+    name: str = ""
     #: where installed adapters live; empty means var/adapters (app.adapters_runtime)
     adapter_dir: str = ""
     # A job type missing here is a job that is never run, and `fix` used to be missing: a reviewer's
@@ -66,7 +92,18 @@ class Worker:
     )
     log: Callable[[str], None] = log_none
     _preflight: dict | None = field(default=None, init=False)
+    _windows: dict[str, int] | None = field(default=None, init=False)
+    _windows_at: float = field(default=0.0, init=False)
     _stop: bool = field(default=False, init=False)
+
+    #: how often the router is asked for its models' own windows (a GET /models, no completion)
+    WINDOW_TTL_S = 300.0
+    #: how often the loop says "still here" in a place the UI can read (see `heartbeat`)
+    HEARTBEAT_S = 15.0
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            self.name = identity()
 
     # --- provider ---------------------------------------------------------
 
@@ -84,6 +121,37 @@ class Worker:
             self.db.event("preflight", f"{self._preflight['ok']}: {self._preflight['reason']}")
         return self._preflight or {}
 
+    def model_windows(self, *, force: bool = False) -> dict[str, int]:
+        """model id -> the window the router says that model has, from its own `/models` answer.
+
+        This is not `preflight()`. Preflight answers "may a model job run here" and it costs a
+        completion, so it stays the operator's gate and the doctor's; this answers "what number should
+        the guest be told to ask for", and it has to be cheap enough to consult on a dispatch.
+        Every `pi` run needs it: pi defaults a model to a 128 000 window and 16 384 output tokens
+        *shared with reasoning*, and a run cut off inside its own thinking returns no files at all.
+        Nothing here caps anything — it is the router's own number sent instead of pi's guess.
+
+        An empty answer is not a failure: the guest falls back to `ARMARIUM_PI_CONTEXT` and the doctor
+        reports the router as unreachable. A worker that could not ask is not a reason to stall a queue.
+        """
+        now = time.time()
+        if not force and self._windows is not None and now - self._windows_at < self.WINDOW_TTL_S:
+            return self._windows
+        got: dict[str, int] = {}
+        try:
+            for d in self.llm().list_model_details():
+                mid = str(d.get("id") or "")
+                win = d.get("max_model_len") or d.get("context_length") or d.get("max_context_length")
+                if mid and win:
+                    with contextlib.suppress(TypeError, ValueError):
+                        got[mid] = int(win)
+        except LLModelError as e:  # a router that will not answer is the doctor's news, not this call's
+            self.log(f"model windows: {e.reason}")
+        except OSError as e:  # dns/unreachable
+            self.log(f"model windows: {e}")
+        self._windows, self._windows_at = got, now
+        return got
+
     # --- loop -------------------------------------------------------------
 
     def tick(self, *, max_jobs: int = 8) -> list[tuple[int, str]]:
@@ -96,9 +164,14 @@ class Worker:
             try:
                 outcome = self.handle(job)
             except Exception as e:  # a job that raises must not take the worker down
+                # The frames, not just the sentence. A parked job is read by a person, usually over a
+                # phone, and `KeyError: 'files'` tells them nothing about which line of which module
+                # asked for it; the last few frames fit in an event and answer the question in one look.
+                frames = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+                tail = frames[-1500:] if len(frames) > 1500 else frames
                 self.db.event(
                     "worker",
-                    f"job {job.id} {job.type} crashed: {type(e).__name__}: {e}",
+                    f"job {job.id} {job.type} crashed: {type(e).__name__}: {e}\n{tail}",
                     job.novel_id,
                     job.chapter_id,
                 )
@@ -162,13 +235,32 @@ class Worker:
             with contextlib.suppress(ValueError):  # not the main thread: the caller owns signals
                 signal.signal(sig, self.ask_to_stop)
 
+    def heartbeat(self) -> None:
+        """Say "the queue loop is alive, and this long ago" somewhere a page can read.
+
+        A worker that died of an uncaught error in `sync_adapters` leaves a perfectly healthy HTTP
+        server behind: `/healthz` keeps answering, the queue keeps showing its rows, and nothing moves.
+        The age is what makes that visible — the UI and the doctor ask "when did the worker last pass?"
+        and a big number is the answer. It is a setting, not a table, because it is one number about one
+        process and nothing else reads it.
+        """
+        self.db.set_setting("worker_heartbeat", {"at": repo.now(), "worker": self.name})
+
     def run(self, *, once: bool = False, idle_s: float = 2.0, stale_s: float = 3600.0) -> None:
         self.watch_signals()
+        mine = jobs.release_claims_by(self.db, self.name)
+        if mine:
+            self.db.event("worker", f"{self.name}: released {mine} job(s) it was holding when it died")
+        self.heartbeat()
+        beat = time.monotonic()
         while not self._stop:
             jobs.release_stale(self.db, stale_s)
             self.sync_allowlist()
             self.sync_adapters()
             got = self.tick()
+            if time.monotonic() - beat >= self.HEARTBEAT_S:
+                self.heartbeat()
+                beat = time.monotonic()
             if once:
                 return
             if not got:
@@ -181,6 +273,20 @@ class Worker:
     # --- handlers ---------------------------------------------------------
 
     def handle(self, job: Job) -> dict:
+        # An archived novel gets no new work. The archive route parks the rows that are already waiting,
+        # but a job can be queued after that by anything — a poll that was already claimed, a retry from
+        # the UI, a librarian a final chapter queues — and "off the shelf" has to mean the box stops
+        # spending model hours on it, not merely that it is hidden from the library page. Parked rather
+        # than failed, and named as an archive, so un-archiving can wake the right rows (`jobs
+        # .requeue_archived`) and a person reading the queue knows why the row is sitting there.
+        if job.novel_id is not None:
+            novel = repo.get_novel(self.db, job.novel_id)
+            if novel is not None and novel["archived"]:
+                return {
+                    "ok": False,
+                    "park": True,
+                    "reason": f"{jobs.ARCHIVED_PREFIX} novel {job.novel_id} is archived: un-archive it to run this",
+                }
         if job.type == "poll":
             return self.handle_poll(job)
         if job.type == "scrape":
@@ -192,54 +298,20 @@ class Worker:
             return self.handle_adapter(job)
         if job.chapter_id is None or job.novel_id is None:
             return {"ok": False, "reason": "job has no chapter"}
-        # A role whose runtime is `pi` is an agent run in the scraper VM, and it is the *guest*
-        # that has to reach the router: asking the app to preflight the model here would test the
-        # wrong machine's network and then refuse work the VM could have done.
+        # Every chapter role is a `pi` run in the scraper VM, and it is the *guest* that has to reach
+        # the router: asking the app to preflight the model here would test the wrong machine's
+        # network and then refuse work the VM could have done. There is no second way to run a role;
+        # the chat pipeline that used to sit behind this branch is gone, so a role with no brief and
+        # no contract is a bug in the role table rather than a fallback.
         provider = self.provider()
         role = role_for(job)
-        if role in translate_contract.ROLE_OUTPUTS and provider.uses_agents(role):
-            return self.handle_agent(job, provider)
-        gate = self.preflight()
-        if not gate.get("ok"):
-            # The endpoint is not serving the configured model: leave the queue alone.
-            return {"ok": False, "requeue": True, "reason": f"preflight: {gate.get('reason')}"}
-        if job.type == "translate":
-            res = loop.translate_chapter(
-                self.db,
-                self.store,
-                self.llm(),
-                novel_id=job.novel_id,
-                chapter_id=job.chapter_id,
-                log=self.log,
-            )
+        if role not in translate_contract.ROLE_OUTPUTS:
             return {
-                "ok": res.status in ("final", "stalled"),
-                "status": res.status,
-                "reason": res.reason,
-                "park": res.status == "rejected",
-                "tokens": (res.tokens_in, res.tokens_out),
+                "ok": False,
+                "reason": f"no agent role for job type {job.type!r}",
+                "park": True,
             }
-        if job.type == "review":
-            res = loop.review_chapter(
-                self.db,
-                self.store,
-                self.llm(),
-                novel_id=job.novel_id,
-                chapter_id=job.chapter_id,
-                log=self.log,
-            )
-            return {"ok": bool(res.get("ok")), "status": res.get("status"), "reason": res.get("reason")}
-        if job.type == "fix":
-            res = loop.review_chapter(
-                self.db,
-                self.store,
-                self.llm(),
-                novel_id=job.novel_id,
-                chapter_id=job.chapter_id,
-                log=self.log,
-            )
-            return {"ok": bool(res.get("ok")), "status": res.get("status")}
-        return {"ok": False, "reason": f"unhandled job type {job.type!r}"}
+        return self.handle_agent(job, provider)
 
     def router_resolver(self, host: str, port: int):
         """Resolve the router, or refuse the dispatch.
@@ -264,8 +336,9 @@ class Worker:
         """
         settings = dict(self.db.setting("provider") or {})
         resolved = self.provider().for_role(role)
+        learned = self.model_windows().get(resolved.model or "") or 0
         for key, value in (
-            ("context_window", resolved.context_window or self.provider().context_window),
+            ("context_window", resolved.context_window or self.provider().context_window or learned),
             ("max_output_tokens", resolved.max_output_tokens),
         ):
             if value:

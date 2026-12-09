@@ -6,14 +6,14 @@ doctor and the pipeline depend on, so a green suite can never mean "the mock agr
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import httpx
 import pytest
 
 from app.fetch import Blocked, HttpFetcher
-from test.mocks.llm_server import MOCK_KEY, MockRouter
+from app.llm import Provider
+from test.mocks.llm_server import DEFAULT_ANSWER, MOCK_KEY, MockRouter
 from test.mocks.site_server import BOOK_ID, DOWNLOAD_HOSTS, MockSite
 from test.mocks.synthetic_site import chapter_titles, pilot_like
 from test.mocks.vm_stub import MockVM
@@ -188,41 +188,60 @@ def test_router_is_openai_compatible_and_keyed(router):
     assert httpx.get(f"{router.base_url}/models").status_code == 401
     ok = httpx.get(f"{router.base_url}/models", headers={"authorization": f"Bearer {MOCK_KEY}"}, timeout=10)
     assert ok.status_code == 200 and ok.json()["data"][0]["id"] == router.model
-    data = call(router, "Translator — task contract (zh -> en)", "### source chapter\n你好").json()
+    data = call(router, "Answer briefly.", "你好").json()
     assert data["choices"][0]["message"]["content"]
     assert data["usage"]["prompt_tokens"] > 0 and data["usage"]["completion_tokens"] > 0
 
 
-def test_role_detection_drives_scripting_and_the_last_entry_repeats(router):
-    router.script(
-        translator=[{"translation": "ONE", "annotations": []}, {"translation": "TWO", "annotations": []}],
-        reviewer=[{"verdict": "clean", "findings": []}],
-    )
-    assert "ONE" in call(router, "Translator — task contract").json()["choices"][0]["message"]["content"]
-    assert "TWO" in call(router, "Translator — task contract").json()["choices"][0]["message"]["content"]
-    assert "clean" in call(router, "Reviewer — task contract").json()["choices"][0]["message"]["content"]
-    assert "TWO" in call(router, "Translator — task contract").json()["choices"][0]["message"]["content"]
+def test_scripting_is_per_model_and_the_last_entry_repeats(router):
+    """The mock scripts on the model, because that is all the wire says.
+
+    It used to sniff the role out of the system prompt (`"Reviewer — task contract" in system`) and
+    answer in the JSON shape that role's deleted prompt demanded. A real OpenAI router cannot tell
+    those apart, so the mock was testing an interface that does not exist — and it broke the moment
+    the prompt files it read were deleted, which is the tell: a mock whose behaviour depends on the
+    wording of a prompt is a mock of the prompt, not of the router.
+    """
+    router.script(**{router.model: [{"answer": "ONE"}, {"answer": "TWO"}]})
+    assert "ONE" in call(router, "q").json()["choices"][0]["message"]["content"]
+    assert "TWO" in call(router, "q").json()["choices"][0]["message"]["content"]
+    # the queue is exhausted, so the last entry repeats rather than the mock going silent
+    assert "TWO" in call(router, "q").json()["choices"][0]["message"]["content"]
 
 
-def test_stub_translation_is_paragraph_aligned(router):
-    source = "第一段内容\n\n第二段内容\n\n第三段内容"
-    out = call(router, "Translator — task contract", f"### source chapter (translate this)\n{source}").json()
-    text = json.loads(out["choices"][0]["message"]["content"])["translation"]
-    assert len([p for p in text.split("\n\n") if p.strip()]) == 3
+def test_a_scripted_raw_body_is_sent_verbatim(router):
+    """A test can put exact bytes on the wire, which is how a malformed answer is proved."""
+    router.script(**{router.model: [{"raw": {"detail": "not-json"}, "status": 500}]})
+    got = call(router, "q")
+    assert got.status_code == 500 and got.json() == {"detail": "not-json"}
 
 
 def test_reset_clears_scripts_and_the_log(router):
-    router.script(reviewer=[{"verdict": "issues", "findings": []}])
-    call(router, "Reviewer — task contract")
+    router.script(**{router.model: ["scripted"]})
+    call(router, "q")
     router.reset()
     assert router.requests() == []
-    assert "clean" in call(router, "Reviewer — task contract").json()["choices"][0]["message"]["content"]
+    assert DEFAULT_ANSWER in call(router, "q").json()["choices"][0]["message"]["content"]
 
 
-def test_faults_are_scoped_per_role(router):
-    router.faults(status={"reviewer": 503})
-    assert call(router, "Translator — task contract").status_code == 200
-    assert call(router, "Reviewer — task contract").status_code == 503
+def test_faults_are_scoped_per_model(router):
+    other = Provider.from_settings(
+        {
+            "base_url": router.base_url,
+            "model": "other-model",
+            "api_key_env": "ARMARIUM_LLM_API_KEY",
+            "retries": 0,
+        }
+    )
+    router.faults(status={"other-model": 503})
+    assert call(router, "q").status_code == 200
+    got = httpx.post(
+        f"{router.base_url}/chat/completions",
+        headers={"authorization": f"Bearer {MOCK_KEY}", "content-type": "application/json"},
+        json={"model": other.model, "messages": [{"role": "user", "content": "x"}]},
+        timeout=10,
+    )
+    assert got.status_code == 503, "the fault applied to the model it names and to no other"
 
 
 # --- mock VM ------------------------------------------------------------------
@@ -252,6 +271,23 @@ def test_vm_refuses_to_fetch_what_is_not_allowlisted(site, tmp_path):
         with pytest.raises(Exception) as exc:
             vm.scrape({"novel_id": 1, "url": site.url(CHAPTER_URL), "mode": "chapter"})
         assert "allow" in str(exc.value).lower() or "not allowed" in str(exc.value).lower()
+
+
+def test_an_empty_allowlist_denies_everything_rather_than_permitting_it(site, tmp_path):
+    """The state every deployment actually starts in, and the one the mock used to paper over.
+
+    The real box seeds `/var/lib/armarium/proxy-allowlist.json` empty at build time and its proxy reads
+    an empty list as deny. The mock used to read the same emptiness as "no restriction" - and then
+    rewrite its own allowlist to include the origin it was asked for - so every offline scrape ran
+    against a box that would have refused nothing, while the real guest refuses everything.
+    """
+    with MockVM(site=site, state_dir=tmp_path, allowlist=()) as vm:
+        assert vm.allowlist == []
+        with pytest.raises(Exception) as exc:
+            vm.scrape({"novel_id": 1, "url": site.url(CHAPTER_URL), "mode": "chapter"})
+        assert "no site allowlist" in str(exc.value), str(exc.value)
+        # and the refusal did not quietly invent a policy for itself
+        assert vm.allowlist == []
 
 
 def test_vm_healthz_reports_firewall_state_for_the_doctor(site, tmp_path):

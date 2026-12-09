@@ -17,7 +17,10 @@ PINS="$HERE/pins.json"
 GUEST_SRC="$HERE/guest"
 IMAGES="$HERE/images"
 ENV_FILE="${ARMARIUM_ENV_FILE:-$REPO/.env}"
-[[ $EUID -eq 0 ]] || { echo "run as root (loop devices + chroot): sudo ./build.sh" >&2; exit 1; }
+# Root is asked for further down, after the env file has been read and its secrets checked. The order is
+# deliberate: a blank `ARMARIUM_SUBMIT_TOKEN` is a five-second configuration fault, and a script that
+# demands root first makes the operator become root to learn it — and leaves the check untestable from an
+# ordinary shell. Nothing destructive happens before the root check below.
 [[ -r $ENV_FILE ]] || { echo "no env file at $ENV_FILE (copy .env.example and fill it)" >&2; exit 1; }
 for tool in qemu-img rsync curl losetup mkfs.ext4 blkid chroot tar zstd; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
@@ -55,6 +58,28 @@ eval "$(python3 "$HERE/parse_env.py" "$ENV_FILE")"
 : "${ARMARIUM_OPS_SUBNET:?ARMARIUM_OPS_SUBNET missing in $ENV_FILE}"
 : "${ARMARIUM_GUEST_PORT:?ARMARIUM_GUEST_PORT missing in $ENV_FILE}"
 : "${ARMARIUM_SUBMIT_PORT:?ARMARIUM_SUBMIT_PORT missing in $ENV_FILE}"
+
+# Two secrets are baked into the image, and both are useless if they are baked empty — which is exactly
+# what a first deploy does by accident, because a fresh .env has both lines present and blank.
+# They cannot be pushed later the way the allowlist and the router exception can: the machine token *is*
+# the credential every push is authenticated with, so a box built without one has no door left to walk
+# in through, and fixing it costs a full rebuild. So the refusal belongs here, at the last moment it is
+# still cheap.
+for secret in ARMARIUM_SUBMIT_TOKEN ARMARIUM_LLM_API_KEY; do
+  if [[ -z ${!secret:-} ]]; then
+    echo "FATAL: $secret is empty in $ENV_FILE, and it would be baked into /etc/armarium/guest.env." >&2
+    case "$secret" in
+      ARMARIUM_SUBMIT_TOKEN) echo "  Without it the agent exits at startup ('ARMARIUM_SUBMIT_TOKEN is empty')" >&2
+        echo "  and the app's submit listener answers 403 to everything. deploy/setup.sh generates one." >&2;;
+      ARMARIUM_LLM_API_KEY) echo "  Without it no agent in this box can answer. It is the panel's" >&2
+        echo "  LLM_API_KEY (ARMARIUM_PANEL_ENV); deploy/setup.sh copies it across." >&2;;
+    esac
+    exit 1
+  fi
+done
+
+# ... and now the privilege. Everything above this line reads two files; everything below it mounts disks.
+[[ $EUID -eq 0 ]] || { echo "run as root (loop devices + chroot): sudo ./build.sh" >&2; exit 1; }
 GUEST_NET="${ARMARIUM_OPS_SUBNET}"
 GUEST_GW="$(python3 -c "import ipaddress; print(next(ipaddress.ip_network('$GUEST_NET').hosts()))")"
 GUEST_DNS="${ARMARIUM_GUEST_DNS:-$GUEST_GW}"
@@ -174,12 +199,11 @@ GUEST_MODULES=(
   # what comes back, and it reaches the box through `agent_config` (the role's tool list and
   # flags) and through `app.library` (which cast entries the chapter names, and how a file
   # parses). None of them reads a database, a blob store or a model client: the guest holds the
-  # rules of the contract, never the app's state. `app.library.export` is deliberately absent —
-  # it imports `repo`, `db` and `store`, and a guest that can open the chapter table is a guest
+  # rules of the contract, never the app's state. `app.library.reconcile` and `app.library.migrate` are deliberately absent —
+  # they import `repo`, `db` and `store`, and a guest that can open the chapter table is a guest
   # that has more ways to be wrong than this one should have.
   app/translate_contract.py app/agent_config.py
   app/library/__init__.py app/library/entries.py app/library/index.py app/library/layout.py
-  app/pipeline/__init__.py app/pipeline/prompts.py app/text/chunks.py
   app/text/__init__.py app/text/encoding.py app/text/normalize.py
   app/text/html_extract.py app/text/split.py app/text/numerals.py
   app/guest/__init__.py app/guest/agent.py
@@ -212,6 +236,28 @@ chmod 0755 "$WORK/disk/usr/local/bin/armarium-proxy.py" \
   "$WORK/disk/usr/local/bin/armarium-agent-smoke.sh" \
   "$WORK/disk/usr/local/sbin/armarium-nftables.sh" "$WORK/disk/usr/local/sbin/armarium-bootreport.sh"
 rsync -a --chown=0:0 "$GUEST_SRC/systemd/" "$WORK/disk/etc/systemd/system/"
+
+# The agent's memory ceiling is a generated drop-in, not a value in the shipped unit. It is the cap that
+# decides how many `pi` sessions fit in this box — `agent_concurrency` in the app's settings asks for a
+# number, and this is the number that answers it — so a constant baked into the image contradicts every
+# guest built at a different size: the 8 GB server profile would ship `MemoryMax=3G`, letting the operator
+# raise concurrency in the UI and then have the cgroup kill the runs for a reason no screen mentions.
+# A drop-in rather than an in-place rewrite because the manifest hashes the installed unit against the
+# checkout's copy to answer "is this VM behind?" — editing the file during the build would report that
+# unit as drift on every boot, forever. Same shape as the app's own `ReadWritePaths` drop-in.
+# Leave about a gigabyte for the rest of the box (proxy, nftables, sshd, node's page cache) and give the
+# agent the rest; floor of 1G so a small dev guest still gets a usable ceiling.
+AGENT_MEM_MB=$(( RAM_MB > 2048 ? RAM_MB - 1024 : 1024 ))
+install -d -m 0755 "$WORK/disk/etc/systemd/system/armarium-agent.service.d"
+{
+  echo "# generated by deploy/guest/build.sh — this box was built with ${RAM_MB} MB for ${VCPUS} vCPU(s)"
+  echo "# Change the size with ARMARIUM_GUEST_RAM_MB and rebuild; change the shipped default in"
+  echo "# deploy/guest/guest/systemd/armarium-agent.service, which this file overrides."
+  echo "[Service]"
+  echo "MemoryMax=${AGENT_MEM_MB}M"
+} > "$WORK/disk/etc/systemd/system/armarium-agent.service.d/30-memory.conf"
+chmod 0644 "$WORK/disk/etc/systemd/system/armarium-agent.service.d/30-memory.conf"
+echo "    agent memory ceiling: ${AGENT_MEM_MB}M of ${RAM_MB}M (drop-in; the unit's own default is overridden)"
 
 # two unprivileged users: the agent holds the machine token, the proxy holds nothing but
 # the allowlist. Running both as root would make the uid match in the firewall meaningless.
@@ -295,6 +341,11 @@ ARMARIUM_GUEST_BIND=0.0.0.0
 ARMARIUM_EGRESS_PORTS="${ARMARIUM_EGRESS_PORTS:-80 443}"
 ARMARIUM_GUEST_PROXY=http://127.0.0.1:${ARMARIUM_GUEST_PROXY##*:}
 ARMARIUM_GUEST_STATE=/var/lib/armarium
+# How many agent runs this box accepts at once. It has to match the app's `agent_concurrency` setting or
+# the extra jobs queue inside the box instead of in the queue where the operator can see them, and until
+# now the only way to set it was to edit /etc/armarium/guest.env on a running guest — a file the image
+# overwrites at the next build, so the box silently went back to 1.
+ARMARIUM_GUEST_CONCURRENCY=${ARMARIUM_GUEST_CONCURRENCY:-1}
 ARMARIUM_GUEST_FIREWALL_STATE=${ARMARIUM_GUEST_FIREWALL_STATE:-/run/armarium}
 ARMARIUM_SUBMIT_URL=http://$SUBMIT_HOST:$ARMARIUM_SUBMIT_PORT
 ARMARIUM_SUBMIT_HOST=$SUBMIT_HOST
@@ -639,4 +690,50 @@ sed -e "s|@IMAGE@|$IMAGES/$IMAGE|g" -e "s|@VMLINUZ@|$IMAGES/${IMAGE%.qcow2}.vmli
     "$HERE/domain.xml.in" >"$HERE/domain.xml"
 echo "    deploy/guest/domain.xml: ${RAM_MB} MB / ${VCPUS} vCPU / ${DISK_GB} G (pins: "\
     "$(json "['ram_mb']")/$(json "['vcpus']")/$(json "['disk_gb']"); the built profile is in the manifest)"
+# --- prune what this build replaces -----------------------------------------------------------------
+# Every published image is a plaintext copy of two secrets — the machine token in
+# /etc/armarium/guest.env and the model key in the agent's environment file — sitting on the build host
+# at about a gigabyte a pop, and this directory is the proof: seven builds, seven copies of both, seven
+# gigabytes on the volume libvirt boots from. Nothing about an old image is worth that. The manifest
+# records what was in it, and the image itself is rebuildable from pins.json plus this file, which is
+# the only reason deleting it is a comfort and not a loss.
+#
+# Keep the newest $ARMARIUM_GUEST_KEEP (2 by default) *plus* anything a domain still names: the freshly
+# written deploy/guest/domain.xml, and the *registered* definition — which after a rebuild is stale
+# (rule 26) but is still what `virsh start` reads if the operator has not undefine/defined yet. Deleting
+# the disk a domain points at produces "Cannot access storage file" on the next boot, and that is not a
+# price worth paying for space.
+KEEP="${ARMARIUM_GUEST_KEEP:-2}"
+case "$KEEP" in
+  ''|*[!0-9]*) echo "  ARMARIUM_GUEST_KEEP=$KEEP is not a number; keeping 2 image(s)" >&2; KEEP=2 ;;
+esac
+REGISTERED_XML="$(virsh dumpxml armarium-guest 2>/dev/null || true)"
+python3 - "$IMAGES" "$HERE/domain.xml" "$KEEP" "$REGISTERED_XML" <<'PYPRUNE'
+import pathlib, re, sys
+
+images = pathlib.Path(sys.argv[1])
+domain, keep, registered = pathlib.Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+published = sorted(images.glob("armarium-guest-*.qcow2"), key=lambda p: p.stat().st_mtime, reverse=True)
+must_keep = {published[0].stem} if published else set()
+sources = []
+if domain.is_file():
+    sources += re.findall(r"""source file=['"]([^'"]+)['"]""", domain.read_text(encoding="utf-8"))
+sources += re.findall(r"""source file=['"]([^'"]+)['"]""", registered)
+for path in sources:
+    must_keep.add(pathlib.Path(path).stem)
+
+kept, pruned = [], []
+for index, disk in enumerate(published):
+    if index < keep or disk.stem in must_keep:
+        kept.append(disk.name)
+        continue
+    for sibling in sorted(images.glob(disk.stem + ".*")):
+        sibling.unlink(missing_ok=True)
+    pruned.append(disk.name)
+print("    images kept: " + (", ".join(kept) or "none"))
+if pruned:
+    print("    images pruned: " + ", ".join(pruned) + " (each one held the machine token and the model key)")
+PYPRUNE
+chmod 0644 "$IMAGES/manifest.json"
+
 echo "done: $IMAGE"

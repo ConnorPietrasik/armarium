@@ -9,7 +9,7 @@ v0.6 — 2026-12-07
 
 Self-hosted novel scraping and translation site. Give it a novel URL and it scrapes the novel slowly on purpose to avoid being blocked.
 
-It then translates the novel chapter-by-chapter, reviews the translation and tries to maintain glossary consistency (names, places, concepts, pronouns, terms). Then you read it there.
+It then translates the novel chapter-by-chapter, reviews the translation and keeps the names, places, concepts and terms consistent from chapter to chapter (the cast files). Then you read it there.
 
 The app doesn’t require any authentication - it’s fronted with authelia.
 
@@ -76,15 +76,12 @@ These are the invariants:
 
 ## Components
 
-* app/ - FastAPI (uv) app, SQLite index, filesystem store, workers (scrape submit/receive, translator, fixer, reviewer, poll), annotation store, pronoun evidence builder and web UI server
-* ui/ - React + Vite SPA, served statically by the app on the same port (like servitor)
-* adapters/ - Site adapters, one file each
-* agent-config/ - Pi config for scraper VM (prompts, skills, system rules)
-* languages/ - translation settings per language
-    * languages//translator.md
-    * languages//reviewer.md
-    * Any decent CN->EN model will understand the language better than a coding agent can describe it. The only thing to include in there is the TASK contract for the translator/reviewer - the output shape, annotation rules, no-domestication etc, glossary and evidence handling, reviewer finding kinds.
-    * Chapter-number and title parsing (including Chinese numerals - 第123章, 第一千二百三十四章 -> int) is done by code. As is the CN pronoun-evidence analyzer which feeds the reviewer’s gender-conflict check.
+* app/ - one unprivileged process (`python -m app.main --role all`): the UI/API listener, the machine submit listener and the queue loop, plus every worker handler (scrape dispatch, translate, review, fix, library, poll), the annotation store and the doctor. The chapter roles are not code paths in here - they are `pi` runs in the guest; what runs in the app is the dispatch, the byte checks on what comes back, and the only writer of the database, the store and the library files.
+* static/ - the SPA. Vanilla JS, no build step, served by the app on the same port (`/static`, sent with `cache-control: no-cache` because a stale app.js is a UI that lies about what the server can do). No bundler, no framework, deliberately.
+* adapters/ - only the contract (`base.py`), the run-time loader and its safety boundary (`registry.py`), and the two reference shapes shipped to the drafter. **No site adapter lives here or anywhere in git** (`app/adapters_runtime.py`): adapters are stored objects + table rows + a materialised directory, pushed to the guest by digest.
+* agent-config/ - the role table (`roles.json`) and the role briefs (`roles/*.md`) shipped read-only into the image at `/opt/armarium/agent-config`. These are the prompt contracts: translator, reviewer, fixer, librarian, adapter_drafter, adapter_reviewer. Any decent CN->EN model understands its language better than a coding agent can describe it, so a brief carries the TASK contract - output shape, annotation rules, no-domestication, what a finding is - not a style lecture. A brief change reaches a running guest only through an image rebuild.
+* app/library/ - the cast files and their half of the code: `entries.py` (a card, its `locked:` fields), `index.py` (the cache rebuilt from files), `ledger.py` (the create-only librarian), `rename.py` (a rename that reaches into stored chapters), `migrate.py` and `reconcile.py` (the operator CLIs).
+* Chapter-number and title parsing (including Chinese numerals - 第123章, 第一千二百三十四章 -> int) is done by code, in `app/text/numerals.py`.
 * deploy/guest/ - build.sh, image.qcow2, sync.sh, doctor.sh, update.sh, nftables.conf (clone of servitor’s)
 * deploy/portcullis/ - INSTALL.md, RUNBOOK.md, traefik-dynamic/armarium.yml, panel-do/armarium_actions.go
 * test/ - tests for everything else
@@ -98,19 +95,24 @@ The guest build script will output its result (root disk + kernel and initrd - G
 SQLite:
 
 ```sql
-create table novels (id, url, title, author, synopsis, state, progress, created_at, last_poll, error, source_lang, target_lang, politeness_tier, fix_rounds, tokens_in, tokens_out);
-create table chapters (id, novel_id, number, title, state, failure_reason, current_translation);
+create table novels (id, url, title, author, synopsis, status, complete, state, progress, created_at, last_poll, error, source_lang, target_lang, politeness_tier, fix_rounds, tokens_in, tokens_out, adapter_id, cover_path, bulk_path, bulk_sha256, bulk_bytes, last_read_number);
+create table chapters (id, novel_id, number, kind, title, state, failure_reason, current_translation, current_revision, url, adapter_id, content_hash, word_count);
 create table chapter_revisions (id, chapter_id, created_at, raw_html_path, extracted_text_path, content_hash, fetch_metadata_json, adapter_version);
-create table translations (id, chapter_id, revision_id, model, prompt_version, glossary_version, target_path, completeness_ratio, reviewer_verdict_json);
+create table translations (id, chapter_id, revision_id, created_at, model, prompt_version, target_path, completeness_ratio, reviewer_verdict_json, fix_rounds_used, tokens_in, tokens_out, status);
 create table annotations (id, translation_id, span_start, span_end, kind, note);
-create table glossary (id, novel_id, term, aliases_json, target, gender, role, notes, source, locked, glossary_version, updated_at);
 create table review_findings (id, translation_id, iteration, severity, kind, span_start, span_end, detail, resolved);
-create table synopses (id, novel_id, chapter_id, summary); -- rolling, one row per processed chapter
-create table jobs (id, type, novel_id, chapter_id, payload_json, priority, claimed_by, claimed_at);
-create table sessions (id, kind, novel_id, adapter_id, pi_session_id, state, created_at, finished_at, exit_code);
+create table jobs (id, type, novel_id, chapter_id, payload_json, priority, state, claimed_by, claimed_at, attempts, last_error, not_before, created_at, finished_at);
+create table site_contacts (host, last_at, next_at, fetches, last_job_id);
+create table sessions (id, kind, novel_id, adapter_id, pi_session_id, state, created_at, finished_at, exit_code, provenance_json);
 create table events (id, novel_id, chapter_id, type, message, created_at);
-create table pronoun_evidence (id, novel_id, glossary_id, chapter_id, token, context_excerpt);
+create table allowlist (id, domain, note, added_at, applied_at);
+create table settings (key, value_json, updated_at);
+create table adapters (id, site_id, adapter_version, hosts_json, state, source, pi_session_id, model, created_at, diff_path);
+create table library_index (novel_id, term, target, kind, literal, aliases_json, slug, gender, role, locked, first_seen, last_seen, mentions, sha256, path, updated_at);
+create table agent_runs (job_id, role, novel_id, chapter_id, revision_id, library_digest, job_path, events_path, state, queue_job_id, translation_id, files_json, problems_json, directives_json, reason, tokens_in, tokens_out, reasoning_tokens, dispatched_at, finished_at);
+create table meta (key, value);
 ```
+
 
 The provider settings (base URL, model name, key reference, optional window, concurrency) are a set of settings rows in the app, edited through the UI Settings view (never env).
 
@@ -130,11 +132,26 @@ The root filesystem of my server is nearly full so nothing large can go on it. A
 
 Text is small (a few thousand chapters will be a few hundred megabytes) but cover art and browser profiles are fat.
 
-There’s no backup infrastructure on my server and I trust my drives, so no backup tooling in v1. Keep in mind that raw HTML text is re-derivable at politeness cost (a full 2000 chapter recrawl is a day of requests) but the translations are irreplaceable (many LLM hours). The current layout (one SQLite file and one directory tree) is easy to copy if I decide to back it up later.
+There’s no backup infrastructure on my server and I trust my drives, so no backup tooling in v1 - and that
+is a decision, not a gap to close before the first deploy: `specs.md` does not ask for one and nothing in
+the tree promises one. Keep in mind that raw HTML text is re-derivable at politeness cost (a full 2000
+chapter recrawl is a day of requests) but the translations are irreplaceable (many LLM hours). The current
+layout (one SQLite file and one directory tree) is easy to copy if I decide to back it up later - and if
+that day comes, the database is in WAL mode, so it is `sqlite3 <db> '.backup <path>'` and not a `cp` of a
+live file. `deploy/portcullis/RUNBOOK.md` step 10 lists what would have to be taken together and what
+rebuilds itself.
 
 ## Sizing
 
 Servitor guest default sizing: 24 vCPU, a 64 GB memory ceiling with 16 GB initial memory, and a separate 200 G state disk.
+
+Armarium's guest is sized by `ARMARIUM_GUEST_RAM_MB` (8192 in `pins.json`, which carries the server profile;
+a laptop build passes 4096 and the manifest records which was built). The agent's own cgroup ceiling is a
+build-time drop-in, `/etc/systemd/system/armarium-agent.service.d/30-memory.conf`, sized as the guest's RAM
+minus about a gigabyte - so `agent_concurrency` in the UI, `ARMARIUM_GUEST_CONCURRENCY` in the image, and the
+memory that actually backs them are three numbers that all have to move together, and the reason the ceiling
+is generated rather than a constant in the shipped unit. Ask for more sessions than the ceiling holds and the
+runs die in the cgroup, which reaches the queue as a failed job that never mentions memory.
 
 Armarium guest sizing recommendation: 8 vCPU, 8 GB initial memory with a 32 GB ceiling (as Servitor’s domain template’s <memory> and <currentMemory> elements with hotplug via balloon device), 40 GB root qcow2 image and a 100 GB state disk at /models/armarium/disks/armarium-state.raw.
 
@@ -248,27 +265,27 @@ The convergence loop is:
 5. Repeat until reviewer reports no blocking findings or you used up the configured number of fix rounds (fix_rounds setting, default 4 - raise it as far as you want)
 6. Reviewer still had findings when the number of fix rounds ran out - this is the chapter’s stalled status. It keeps its best translation AND stores the reviewer’s residual findings verbatim (surfaced in the UI, never silently dropped).
 
-Measured 2026-12-06, one 128-paragraph chapter: asked for the whole chapter in one answer, the loop spent 141k input / 126k output tokens over four fix rounds and parked the chapter as stalled. Asked for ~1500-word segments of the same chapter (whole chapter still in the prompt as context), a 27B model answered in two calls for 24k input / 68k output. The translate ask is therefore segmented (`translate_chunk_words`, 0 restores one call); the reviewer and fixer stay whole-chapter because they answer with findings and edits, not prose.
+Measured 2026-12-06, one 128-paragraph chapter: asked for the whole chapter in one *answer*, the loop spent 141k input / 126k output tokens over four fix rounds and parked the chapter as stalled; asking a 27B model for ~1500-word segments of the same chapter answered in two calls for 24k input / 68k output. That measurement is why `translate_chunk_words` existed, and the segment machinery went away with the chat path it belonged to: one chapter is now one `pi` run, which reads the chapter off disk and writes `draft.md`, so there is no answer length to segment and nothing gets elided (AGENTS rule 15). What the measurement still buys is the number that matters on this router - a model's own window and output limit, learned from the router and put on the dispatch rather than defaulted by pi to 128 000 / 16 384, reasoning and answer sharing one output limit (AGENTS rule 36).
 
 Cost estimate (CN->EN): a typical chapter of 3000 English words will be about 4-6k source tokens and 6k output tokens. The translator+reviewer+fixer loop will run 3-5 calls typically (up to 9 when fix_rounds is left at its default of 4). So expect 25-40k input and 30k output tokens per chapter. tokens_in and tokens_out are counters on the novel row to keep an eye on spending, no budget is enforced and no throttling happens on their basis.
 
-## Glossary semantics
+## Name semantics (the library)
 
-Extract a glossary automatically as first few chapters are translated. Edit it in the UI. Mark entries as locked - agents never rewrite those. The glossary version is stored on the translation.
+Names are `cast/*.md` files now, not a table: the librarian role adds a card when a name appears that nobody owns, the UI edits cards, and a field named in `locked:` is off-limits to every agent - `entries.patch()` refuses it unless the caller is the authenticated route or the operator CLI passing `force=True`. `library_index` is a cache rebuilt from the files (`python -m app.library.reconcile`), so nothing about a decision lives only in a row.
 
-If the reader hates this name: rename it, re-render the target text for the final chapters immediately (cheap), re-queue the affected other chapters through reviewer/fixer (or mark them stalled with a reason if it can’t converge), never re-scrape.
+If the reader hates a name: rename it. `POST /api/novels/{id}/library/rename` re-renders the `final` chapters immediately (a string substitution over stored text, no model), stores the result as a **new** immutable object and moves the pointer so the old rendering stays readable, re-queues the chapters that were not final, and reports what it touched - including the reader annotations that could not follow the change, which are dropped and counted rather than left pointing at the wrong word. Never re-scrape. The card route refuses a changed `target` once the novel has stored text, because an edit that leaves the book spelling the old name creates two truths.
 
 ### CN->EN hard problem
 
-Chinese pronouns (他/她/它) are ambiguous in context. Sometimes they are not even specified in web novels. So the English text is forced to make this decision (but the Chinese text does not).
+Chinese pronouns (他/她/它) are ambiguous in context, and sometimes the source does not decide at all. English has to pick; Chinese did not.
 
-Design for this by:
+The design answered this with a pronoun-evidence table and a proximity-based checker over the English. That checker is deleted (with the table), and the reason is worth keeping: on a real chapter it reported "National Defense Student college: pronouns he×3, it×1", the fixer answered every one with "false positive from proximity-based detection", made no edit, and the chapter stalled with the reviewer saying clean. A defect nobody can edit must not be a loop blocker (AGENTS rule 20). What remains is the shape that survives contact with that lesson:
 
-1. storing pronoun evidence from each raw chapter in the DB. There will be a per-novel “pronoun evidence index”: number of occurrences of 他/她/它 around each character name/alias.
-2. each glossary entry for a character will have “gender” field with “unknown” state and “evidence” state (which chapter did the character appear with which pronoun and with what contextual word)
-3. a “conflict” is when the same character is referred to by different pronouns - this gets flagged for the reviewer (with citations), never resolved silently.
+1. a card carries `gender` only while `kind` is `person`, and `locked: gender` is how a decision stops being re-litigated by the next chapter;
+2. the reviewer flags a name spelled two ways or a pronoun switch with a citation, as a finding, and the fixer edits it - the checker that "found" these had no edit to make and blocked convergence;
+3. an unresolved gender question is a line in `open-questions.md` for the human, which is a thing the reader can answer and no agent can.
 
-Gender and honorific register choices which get made will be locked glossary entries, thus carried into every chapter which comes after.
+Gender and honorific register choices that *are* made become locked fields on the card, so every chapter after them inherits the decision.
 
 Chinese chapters have a lot of watermarking and advertising injected into body text too.
 
@@ -300,7 +317,7 @@ Both kinds are blocking findings.
 ## UI
 
 * Library: novel grid with cover, progress (number of chapters up-to-date by stage), new-chapter badge
-* Novel page: list of chapters with state and failure reason, pause/resume/retry buttons, glossary editor, diff view of raw and translation
+* Novel page: list of chapters with state and failure reason, pause/resume/retry buttons, the library tab (cast cards, style, open questions), diff view of raw and translation
 * Chapter page: reviewer findings + fixer iteration history; stalled chapters show residual findings verbatim
 * Reader: phone-first; paged text, font size/width, dark mode, keyboard nav; stores reading position; annotations shown as footnotes/tooltips; novel-level “cultural notes” panel
 * Add novel: user pastes URL and clicks “start scraping”. UI will show a probe: first 5 chapters discovered then a dry-run translation of the first few paragraphs. Only then start a real run.
@@ -372,15 +389,29 @@ The armarium repo: mirror servitor’s deploy/portcullis/{INSTALL.md,RUNBOOK.md,
 
 ## Secrets and env vars
 
+Portcullis (`/opt/panel`) is the admin and secrets source for everything on the server, and Armarium takes
+its model key from there rather than keeping its own. One key serves the whole fleet and the panel holds it
+as `LLM_API_KEY`; Armarium's copy of the value sits in its own env as `ARMARIUM_LLM_API_KEY`, because
+nothing in a guest may have a path to the panel's secrets. `deploy/setup.sh` copies it across at install
+from `ARMARIUM_PANEL_ENV`, which is the only place the panel's path appears in this repo's configuration,
+and it is unset by default so a dev box never goes looking. Armarium never writes to the panel's env: the
+edge key it generates is printed and left for the operator to carry into the panel's `secrets.d`, which is
+Portcullis' job and not this app's.
+
 | var | where | what it does |
 |-----|-------|--------------|
-| ARMARIUM_EDGE_KEY | .env and /opt/armarium-repo/.env | credential for the app (Traefik armarium-edge middleware) |
+| ARMARIUM_EDGE_KEY | .env and /opt/armarium-repo/.env | credential for the app (Traefik armarium-edge middleware); generated by setup.sh, then copied into the panel's secrets by hand |
 | ARMARIUM_VM_IP, ARMARIUM_PORT | /opt/armarium-repo/.env | address/port for the VM’s ingress/dispatch API (the app’s outbound target) |
 | ARMARIUM_SUBMIT_PORT | portcullis .env | the app’s internal submit listener port (the port the Traefik service URL must never point at) |
 | ARMARIUM_BIND, ARMARIUM_EDGE_SUBNET, ARMARIUM_OPS_SUBNET | /opt/armarium-repo/.env | guest firewall configuration |
-| OMNISSIAH_API_KEY (== LLM_API_KEY value, same in both) | app container env and VM env | credential for the fleet’s LLM router for both planes - the VM’s Pi sessions and the app’s translation calls |
-| ARMARIUM_SUBMIT_TOKEN | app container and VM env (both halves verify it) | credential for the machine API in both directions (doesn’t have access to model or panel API) |
+| ARMARIUM_LLM_API_KEY | app env **and** the guest image | the model key itself - Portcullis' `LLM_API_KEY`, mirrored. The name is the odd thing about it: it reads as the *name* of another variable and it holds the value, which is what `provider.api_key_env` defaults to. `OMNISSIAH_API_KEY` is the same value under the old fleet name and is read only if that setting is changed to name it |
+| ARMARIUM_PANEL_ENV | /opt/armarium-repo/.env | where Portcullis keeps its env file: read by setup.sh for the key above, and by the host doctor to compare the two edge keys. Never read by the running app |
+| ARMARIUM_SUBMIT_TOKEN | app env **and** the guest image (both halves verify it) | credential for the machine API in both directions (doesn’t have access to model or panel API). Generated by setup.sh; `build.sh` refuses to bake an image without it, because it is the credential every push into the box is authenticated with and a guest built without one is rebuilt, not repaired |
 | ARMARIUM_DB, ARMARIUM_STORE | .env | paths to SQLite DB and on-disk file store |
+
+Nothing here is generated *for* the guest by hand: both baked values come from the same env file `build.sh`
+reads for the guest's addresses, so an image and an app cannot disagree about the machine token by
+accident - which is the only way a guest ends up answering 401 to the app that owns it.
 
 The guest proxy’s allowlist of domains is a table in the app’s SQLite database, editable in the UI (with the domain name, a note and the time it was added).
 
@@ -417,7 +448,7 @@ The following checks pass:
 | doctor | panel → armarium-doctor |
 | add a novel | paste URL into the UI |
 | retry a failed chapter | button on chapter page |
-| rename term everywhere | glossary edit, hit “rename term” button |
+| rename a name everywhere | “Rename…” on the card → `POST /api/novels/{id}/library/rename`, which re-renders stored chapters and says what it touched |
 | rotate keys | edit both .env files, make update, then armarium-sync |
 | update VM guest image | sudo make update (in /opt/armarium-repo; needs sudo because target runs as root). Servitor pattern: float versions, rebuild when guest userland outgrows its freshness floor, doctor-gated swap with automatic rollback. Optional hook as best-effort tail of portcullis’ make update (skip with ARMARIUM_UPDATE=0) |
 
@@ -426,7 +457,7 @@ The following checks pass:
 * Adapter tests run against **generated** pages (`test/mocks/synthetic_site.py`) with the two reference adapters in `adapters/examples/shape_a.py` and `shape_b.py`. No site, no capture, and nothing site-specific committed — which is also why the suite gives the same bytes on every machine.
     * Shape A: index page, one chapter page, the download landing page, the whole-novel TXT (GB18030, CRLF). Shape B: the page-that-is-a-chapter and its table of contents, with no list and no file.
 * An adapter cannot be activated unless it satisfies the contract and passes `adapters/registry.check_source` — in the app and in the guest.
-* Translator prompts tested against golden files
+* Role briefs are gated, not free text: `check_role_briefs` fails the build if a dispatched role has no brief, if a brief is a stub, or if a brief belongs to no role
 * Replay harness runs the whole pipeline on a fixture novel with a stub model
 * Run guest conformance tests over the VM’s firewall
 * New adapter can’t merge without a fixture
@@ -484,7 +515,7 @@ The bulk tier requires a single request to download the whole novel from beginni
 
 The bulk/per-chapter page cross-check in the previous section works for this shape of site.
 
-The bulk novel file also has other data than the body text: there’s a header block at the beginning of the file (“《书名》 / 作者： / 文案”) with the title, author and the novel blurb (which belongs in the synopses table row and title and author can be the values in the novel row), and it ends with a series of author notes after the novel is finished. These should be stored as records when we split the file into chapters and not just thrown away.
+The bulk novel file also has other data than the body text: there’s a header block at the beginning of the file (“《书名》 / 作者： / 文案”) with the title, author and the novel blurb (which belongs in `novels.synopsis`, and title and author in the novel row; the per-chapter digests that used to have a table of their own are gone - previous chapters travel to the translator whole), and it ends with a series of author notes after the novel is finished. These should be stored as records when we split the file into chapters and not just thrown away.
 
 Chapter page structure: the chapter text is in `<span id="Content" class="f20">`, one paragraph per `<p>`, indented with ideographic spaces U+3000; the first `<p>` is a repeat of the `<h1>` chapter title (we strip this). There are no watermarking strings in the chapter body of this shape. So the cleaning rules in the contract are easy here but they’re still part of the contract for an adapter as we know other sites in this family aren’t so neat.
 
@@ -512,9 +543,28 @@ Pages of this shape load a guard javascript which checks for a marker in the Use
 
 ## Not in v1
 
+* **The browser fetch tier itself.** The contract asks for it and the plan is written above (`needs_browser`,
+  the per-site chromium profile with uBlock Origin, three fetch kinds) and `specs.md` requires it when a site
+  blocks plain scraping - but no `BrowserDriver` implementation ships, `pins.json` installs no browser, and a
+  scraper that asks for one is refused with `NoBrowser` and a reason naming the absence. That is the honest
+  state, written down because `app/fetch.py` contains a `BrowserDriver` protocol and a politeness tier named
+  `browser` and reads as if it were wired. Building it means a second uid in the guest (the browser holds the
+  egress; the agent that writes code must not drive it), an entry in `ARMARIUM_EGRESS_PORTS`, adblock updates
+  needing egress at boot, and its own memory ceiling. None of that is priced yet.
+* **Archiving is a flag, and purging is one act.** `POST /api/novels/{id}/archive` sets `novels.archived`: the novel
+  leaves the default library list, stops being polled, and no new work runs for it (`Worker.handle` parks what
+  arrives, and the route parks what was already waiting). Nothing is deleted, because the store is immutable on
+  purpose and the alternative was a delete button on a system whose whole argument is that a superseded answer
+  stays readable. Un-archiving re-queues exactly the jobs archiving stopped - not the ones a reviewer parked.
+  A book you have finished can then be deleted outright (`DELETE /api/novels/{id}`, `app/purge.py`), which is what
+  stops a finished novel sitting on the drive: the bytes are reported by `GET /api/novels/{id}/space` before
+  anything is taken, and a novel that is still on the shelf or has work in flight is refused. What it refuses to
+  delete is the point of the module - the site's adapter (site knowledge, no novel column on its table, no copy in
+  git) and the site's politeness wait both outlive the book.
+
 * User-written marginalia/highlights and multi-user accounts. The translator's structured cultural annotations from the accuracy contract (the annotation spans) are in scope.
 * Auto-login to any site’s account (beyond a stored cookie profile if the site needs a logged-in reader).
 * TTS / audio.
 * Anything on Portcullis other than the four panel-do actions.
 * Sharing / distribution.
-* Other languages’ prompt sets (the mechanism is in scope; v1 ships languages/zh and the EN target descriptor, adding another language is adding a directory)
+* Other languages’ brief sets (v1 ships the zh->en briefs in `agent-config/roles/`; adding a language means a brief set and an image rebuild, not a directory of prompt files)
