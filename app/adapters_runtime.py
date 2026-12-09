@@ -157,10 +157,34 @@ def sync_to_vm(
     if vm is None:
         return None
     want: dict[str, tuple[str, str]] = {}
-    for site_id in registry:
-        path = active(db, site_id)
-        if path:
-            want[site_id] = (store.read_text(path), sha256(store.read_text(path)))
+    # The table decides what the guest should hold — not this process's registry. `install` loads into the
+    # registry it happens to run in, so an adapter put in through the operator's own door (`python -m
+    # app.adapters_runtime install`, the one the first deploy uses) or activated by a run in another
+    # process was invisible here: the sync walked a registry that had never read the row, pushed nothing,
+    # and every scrape came back "no adapter matches" until the service was restarted. Rule 36's three
+    # places that have to agree are the store, the table and the directory; a fourth, the registry of
+    # whichever process is syncing, must not be one of them.
+    for row in repo.adapter_rows(db):
+        site_id = str(row["site_id"])
+        if str(row["state"]) != "active" or site_id in want:
+            continue
+        path = str(row["diff_path"] or "")
+        if not path:
+            continue
+        try:
+            source = store.read_text(path)
+        except OSError as e:  # an active row with no object behind it is named, not skipped quietly
+            db.event("adapter", f"{site_id} has no stored source at {path}: {e}", novel_id=None)
+            continue
+        if site_id not in registry:
+            try:
+                registry.load_text(site_id, source)
+            except AdapterRejected as e:
+                # Refused here and in the guest, and the guest is the one that matters; the event is so
+                # the operator reads the reason instead of wondering why a row is active and unused.
+                db.event("adapter", f"{site_id} refused at load, not pushed: {e.problems}", novel_id=None)
+                continue
+        want[site_id] = (source, sha256(source))
     try:
         health = vm.healthz()
     except Exception as e:  # an unreachable VM is reported by check_vm; here it means "nothing synced"

@@ -552,3 +552,63 @@ def test_a_draft_that_writes_nothing_parks_the_novel_instead_of_leaving_it_draft
     assert repo.active_adapter(pipe["db"], "shape_a") is None
     run = pipe["db"].conn.execute("select state, reason from agent_runs").fetchone()
     assert run["state"] == "refused" and "out/adapter.py" in run["reason"], dict(run)
+
+
+def test_an_adapter_recorded_by_another_process_is_pushed_without_a_restart(
+    pipe_db, pipe_store, vm, submit_token
+):
+    """The operator's own door is a different process, and the guest used to never hear about it.
+
+    `python -m app.adapters_runtime install` is how an adapter arrives on a fresh server (the RUNBOOK's
+    first-deploy sequence), and `install` loads into the registry of the process that ran it. The worker's
+    sync walked *its* registry — a table it had never read — so the row was active, the doctor was happy,
+    and the guest was pushed nothing until the service was restarted, at which point every scrape said
+    "no adapter matches" (AGENTS rule 36) about an adapter the database says is installed.
+
+    So the sync reads the table. A cold `Registry` here is the worker's, not the installer's.
+    """
+    from adapters.registry import Registry
+    from app import adapters_runtime
+
+    adapters_runtime.install(pipe_db, pipe_store, site_id="shape_a", source=SHAPE_A_SOURCE, version="1.0.0")
+    guest = VMClient("127.0.0.1", vm.port, submit_token)
+    cold = Registry()
+    assert "shape_a" not in cold, "this is the process that never ran the installer"
+
+    out = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store, registry=cold)
+    assert out and out["pushed"] == ["shape_a"], out
+    assert "shape_a" in cold, "the process that pushed it now holds it too, not just the box"
+    assert guest.healthz()["adapter_digests"], "and the guest answers with what it loaded, not what it was told"
+
+    again = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store, registry=cold)
+    assert again["pushed"] == [], "compared by digest: a box that already holds it is not asked twice"
+
+    adapters_runtime.quarantine(pipe_db, "shape_a", "the operator took it out of service")
+    after = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store, registry=Registry())
+    assert after["wanted"] == [], "an active row is what travels; a quarantined one never is"
+
+
+def test_an_active_row_with_no_object_behind_it_is_named_and_not_pushed(
+    pipe_db, pipe_store, vm, submit_token
+):
+    """A row is a pointer, and a pointer to nothing must not become a crash or a silent skip.
+
+    The store is immutable and the table is the decision, so a row whose object is gone means somebody
+    moved state by hand. The pass keeps running for the sites that do work and says which one did not.
+    """
+    from adapters.registry import Registry
+    from app import adapters_runtime
+
+    adapters_runtime.install(
+        pipe_db, pipe_store, site_id="ghost_site_test", source=SHAPE_A_SOURCE, version="1.0.0"
+    )
+    guest = VMClient("127.0.0.1", vm.port, submit_token)
+    row = pipe_db.conn.execute(
+        "update adapters set diff_path = ? where site_id = 'ghost_site_test'", ("adapters/9/missing.py",)
+    )
+    assert row.rowcount == 1
+
+    out = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store, registry=Registry())
+    assert out["wanted"] == [], out
+    events = [str(r["message"]) for r in pipe_db.conn.execute("select message from events").fetchall()]
+    assert any("ghost_site_test" in m and "no stored source" in m for m in events), events
