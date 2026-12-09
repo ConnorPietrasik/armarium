@@ -2,11 +2,27 @@ Armarium RUNBOOK.md
 
 This runbook covers installing Armarium to your home server for the first time (by your hand) and then doing Day 2 operations after that.
 
-What has and has not been run, stated where the operator will read it: the guest image has been built
-(`0.2.6`) and booted under libvirt on the dev box, and the loop has been closed through that real box and
-a real router — including a real site's adapter drafted by the pipeline and ten chapters translated,
-reviewed and marked `final` (`ARMARIUM_LIVE=1 make test-live`). All 636 offline tests pass without
-network, VM, model or server (`make test` 324, `make integration` 312). What has **not** been run
+What has and has not been run, stated where the operator will read it: the guest image has been
+built and booted under libvirt on the dev box. `0.2.6` is the image that carried the long proof — a
+real site's adapter drafted by the pipeline, ten chapters translated, reviewed and marked `final`,
+through `ARMARIUM_LIVE=1 make test-live` — and it is still the only image that carries ten chapters.
+`0.2.13` is the image this checkout builds and the one booted here, proved three ways on 2026-12-09:
+the box's own `armarium-agent-smoke.sh` (one translator turn — tools, proxy, a file left behind);
+`deploy/guest/local-loop.sh` end to end (61 chapters fetched through the guest's proxy into the
+database, allowlist and adapter pushed by the worker, the guest's egress still shut behind its
+proxy); and `ARMARIUM_LIVE=1 make test-live` against the real router — `4 passed, 1 skipped`, the
+skip being the real-site scrape, and the pass including one chapter driven from Chinese to a `final`
+translation with the librarian filing what it learned. Six builds sit between them and four were
+failures the offline suite structurally cannot see: `0.2.8` baked a `guest.env` corrupted by a
+backtick in an unquoted heredoc (rule 6a); `0.2.9` could not translate a single chapter because `pi`
+sends a thinking level this router refuses (rule 55); `0.2.10` shipped a per-provider level map that
+is false for any fleet of two models (same rule); `0.2.13` fixed the image's own smoke script, which
+had been rendering an unparseable `models.json` and blaming the model (rule 57). Running the loop
+found a sixth, app-side: an adapter installed while the service runs never reached the guest until a
+restart (rule 58). So after any rebuild: boot it the way rule 26 says, run the smoke script, then
+`ARMARIUM_LIVE=1 make test-live`, before believing a translation.
+All 668 offline tests pass without
+network, VM, model or server (`make test` 340, `make integration` 328). What has **not** been run
 anywhere: this whole runbook on the server. `deploy/setup.sh`, `doctor.sh`, `update.sh` and `sync.sh`
 have never run against the server's `armarium.service`, the host checks have never seen the server's ufw
 state, and nothing in `deploy/portcullis/` has been merged into the panel. Every command below that
@@ -81,7 +97,7 @@ Facts, not assumptions, and each one changes a step below:
   edited nothing at all; step 6 now names the real directories. The panel's update snapshots `/opt/panel/.update-snapshot-*` and rolls back on a red doctor, so the
   doctor section is what protects a merge rather than a courtesy.- **Traefik runs in docker** (static config: file provider at `/etc/traefik/dynamic` — the mounted view of
   `/opt/panel/traefik/dynamic` — `aliasHeadersStrategy: delete`, ACME dns-challenge for the wildcard cert).
-  So the app's `__ARMARIUM_HOST__` is a docker host-gateway address, and `ARMARIUM_BIND` has to name an
+  So the app's `REPLACE_ME_HOST` (step 6) is a docker host-gateway address, and `ARMARIUM_BIND` has to name an
   address on that network or the route 502s with nothing in the app's log because the connection never
   arrives; the survey prints every network's gateway for that substitution. `aliasHeadersStrategy: delete`
   is also why a browser cannot forge the edge header under an alias spelling — a guarantee the app assumes,
@@ -196,6 +212,18 @@ sudo ufw allow in on virbr0 to 192.168.122.1 port 53 proto tcp comment 'armarium
 # from inside the guest, and it must answer for a name that is NOT in /etc/hosts:
 getent ahostsv4 github.com
 ```
+
+To check for a rule without adding one — the same judgement `deploy/setup.sh` uses before it offers to add
+one, and the same one `app.doctor` reports as `ufw_guest_dns` / `ufw_submit_port`:
+
+```sh
+sudo ufw status | deploy/ufw_rule.sh --port 53 --proto udp --iface virbr0 --dest 192.168.122.1; echo $?
+```
+
+Exit 0 present, 1 absent. AGENTS rule 59 is why that script exists rather than a grep: `ufw status` renders
+an ingress rule as a bare `ALLOW` and only `ufw status verbose` renders `ALLOW IN`, so a matcher written
+against one of the two reads a healthy box as unguarded — which is exactly what the doctor did here, about
+rules that were installed and working, while every fixture in the suite was written from the other printing.
 
 **What this failure looks like when you get it wrong.** The agent's own egress is covered by
 `hosts_pin` and by the router exception, so translation keeps working and every health check stays
@@ -385,17 +413,40 @@ route *and* the middleware *and* the Authelia pair exist, the app binds loopback
 bind with no edge key) and that is the intended first state, not a broken install.
 
 - [x] Scraper VM defined and started (steps 1-2), and `deploy/guest/armarium-vm-boot.service` boots it after libvirt — `deploy/setup.sh` installs and enables it
-- [x] `/opt/panel/traefik/dynamic/armarium.yml` — the file to merge is `deploy/portcullis/traefik-dynamic/armarium.yml`; substitute `__ARMARIUM_HOST__` / `__ARMARIUM_PORT__`. **Do not retype it from memory or from an older copy of this document:** the upstream is the docker *host-gateway* address the app binds (a host process, not a container name), and `entryPoints` is capital-P. One route only — the submit port is never routed, ever.
+- [x] `compose/traefik/dynamic/armarium.yml` — the file to merge is `deploy/portcullis/traefik-dynamic/armarium.yml`; substitute `REPLACE_ME_HOST` / `REPLACE_ME_PORT`. **Do not retype it from memory or from an older copy of this document:** the upstream is the docker *host-gateway* address the app binds (a host process, not a container name), and `entryPoints` is capital-P. One route only — the submit port is never routed, ever.
 - [x] The `armarium-edge` middleware — `deploy/portcullis/traefik-dynamic/armarium-edge-middleware.yml` is the block to paste into the panel's `middlewares.yml` at the indentation it shows (a sibling of `auth-chain` and `servitor-edge`), injecting `X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__`
 - [x] Authelia pair — `deploy/portcullis/authelia-rule.yml`: `two_factor` for `subject: ['group:admins']` and its `deny`, inserted as a pair **above** the `'*.pietrasik.top'` rule
-- [ ] `/opt/panel/traefik/dynamic/armarium.yml` merged + `/opt/panel/traefik/dynamic/middlewares.yml` edited + the Authelia pair merged, then `make update` in the panel (it snapshots `/opt/panel` and rolls back on a red doctor)
-- [ ] panel `setup/01-secrets.sh` — `deploy/portcullis/fragments.md` §1. It **fills** `__ARMARIUM_EDGE_KEY__` with the value Armarium generated; it does not generate one (two generators guarantee a disagreement)
-- [ ] panel `setup/common.sh` — add `__ARMARIUM_EDGE_KEY__` to `stack_sync_configs`' sed list (fragments §2) and add `check_armarium_edge_key()` (fragments §3)
-- [ ] panel `setup/07-doctor.sh` — the `armarium` section (fragments §4); absent checkout = `skip`
-- [ ] `panel-do`: actions `armarium-status`, `armarium-vm-restart`, `armarium-sync`, `armarium-doctor` in the ACTIONS map of `panel-do/main.go`, transcribed from the four `servitor-*` entries with `armariumRepoPath = "/opt/armarium-repo"` and `armariumVMName = "armarium-guest"`, `checkManagedScript()` before every exec, timeout 600 s (panel-api clamps to `timeout + 10` capped at 660). **Not written:** there is no Go toolchain on this box, and a `main.go` that looks merged and has never compiled is worse than none — see `deploy/portcullis/fragments.md` §5. `make panel-do` afterwards.
-- [ ] `setup/08-update.sh` — the Armarium tail, gated `ARMARIUM_UPDATE=0` like `SERVITOR_UPDATE`, with the same `managed_script_check` treatment the servitor scripts get
+- [ ] `compose/traefik/dynamic/armarium.yml` added + `compose/traefik/dynamic/middlewares.yml` edited + the Authelia pair added, **in the panel checkout**, then `make update` in the panel (it snapshots `/opt/panel` and rolls back on a red doctor)
+- [ ] panel `setup/01-secrets.sh` — `deploy/portcullis/fragments.md` §1. It **fills** `__ARMARIUM_EDGE_KEY__` with the value Armarium generated; it does not generate one (two generators guarantee a disagreement). On an installed server this line never runs (`01-secrets.sh` refuses to touch an existing `.env`), so add the `ARMARIUM_EDGE_KEY=` line to `/opt/panel/.env` by hand
+- [ ] panel `setup/common.sh` — add `__ARMARIUM_EDGE_KEY__` to `stack_sync_configs`' sed list **with the guard and the empty-value `die` fragments §2 writes out** (`common.sh` is `set -euo pipefail`: a bare `$ARMARIUM_EDGE_KEY` dies half-way through the sync, and an unset one sedds to an empty header that passes the leftover-placeholder grep), and add `check_armarium_edge_key()` (fragments §3), which is called from both places that can act on it — that sync, and the doctor section below
+- [ ] panel `setup/07-doctor.sh` — the `armarium` section (fragments §4); no route here = `skip`, routed-but-not-installed = `warn`, and **never `bad` for anything Armarium's own doctor reports**: `make update` rolls the whole fleet back on a red doctor, and the app's doctor FAILs for ordinary states like a guest that is switched off or a forwarded rule nobody has added yet (rule 60). `bad` is for the panel's own two facts: the edge key and the installed `panel-do` registry.
+- [ ] `panel-do`: the five actions in `deploy/portcullis/panel-do/armarium_actions.go`, appended to the `registry` map of `panel-do/main.go` with `armariumRepoPath = "/opt/armarium-repo"` and `armariumVMName = "armarium-guest"`, `checkManagedScript()` before every exec, timeout 600 s (panel-api clamps to `timeout + 10` capped at 660). The file compiles — `go build` + `go vet` clean against `panel-do/main.go`, re-proved 2026-12-09 with go 1.27.4 (fragments §5 has the recipe); it has never been *run*. Add the arity smoke lines to `setup/04-panel-do.sh` beside the servitor ones, then `make panel-do`.
+- [ ] `setup/08-update.sh` — the Armarium tail, non-gating like the servitor one and gated `${ARMARIUM_UPDATE:-1}`, which is the default `SERVITOR_UPDATE` actually has (`if [[ "${SERVITOR_UPDATE:-1}" == "1" ]]`, not `0`). That is right as long as the tail is only `deploy/update.sh` — a venv restage and a restart, ~2 min, and it refuses while a run is in flight. If the tail ever grows the guest rebuild, flip the default to `0`: a 40-minute rebuild started by an unattended tick is a different decision, and the servitor tail's own "VM is shut off → skip" guard is the pattern to copy if so. Same `managed_script_check` treatment the servitor scripts get.
 - [ ] `tools/panel-hosts.sh` — nothing to do: it reads the Host() names out of the routes on `make update`
 - [x] `sudo ufw route allow from <ARMARIUM_VM_IP>/32 comment 'armarium VM egress'` is documented in step 3, and `deploy/setup.sh` prints it rather than running it (on a host with `DEFAULT_FORWARD_POLICY="DROP"` the policy can outrank the rule, and switching the policy is an operator's call). `app.doctor` answers whether the guest can get out at all as **`vm_egress_rule`**.
+
+### Where the merge goes: the panel checkout, never `/opt/panel`
+
+`stack_sync_configs` (`setup/common.sh`) copies `compose/` into `/opt/panel` with `tar` and then **deletes
+every file under the deployed `traefik/` that the repo tree does not contain** ("Removing stale managed
+config") — `gpu-configs/` is pruned the same way. Editing the live `/opt/panel/traefik/dynamic/` is
+therefore a route that works until the next `make update`, which removes it and 404s the site with
+nothing in any log naming the reason. Same reason the middleware and the Authelia pair go in the repo:
+`middlewares.yml` and `authelia/configuration.yml` are overwritten wholesale from `compose/`.
+
+The second trap is the token spelling, and it is the panel's own gate rather than ours.
+`setup/07-doctor.sh` asserts that the set of `__X__` tokens under `compose/traefik/` equals the set the
+sync's sed lines own, **and** that every file carrying one is a file that sed rewrites — which is exactly
+`traefik/traefik.yml`, `traefik/dynamic/middlewares.yml` and `searxng/settings.yml`. A route file is not
+one of those three, so a `__ARMARIUM_HOST__` left in it turns the panel's doctor red and rolls back a
+stack update that had nothing else wrong with it — Armarium taking the panel down over a substitution
+nobody made. That is why `armarium.yml` carries `REPLACE_ME_HOST` / `REPLACE_ME_PORT` instead: the panel
+only ever greps `__[A-Z_]+__`. `make check` (`test/check_contract.py`) holds the line so this repo cannot
+ship a stray token back into that trap, and `app.doctor`'s `traefik_routes` fails on a `REPLACE_ME` or a
+`__` upstream so the substitution cannot silently survive into Traefik.
+
+The one token Armarium does add to the panel's tree is `__ARMARIUM_EDGE_KEY__`, and it is legal precisely
+because it sits in `middlewares.yml`, which the sed rewrites and which the doctor knows is a target.
 
 No Traefik route for the scraper VM: it talks to the app over `virbr0`, and the only door it may ever
 reach is the unrouted submit listener.
@@ -410,7 +461,12 @@ checkout, restage the venv with `pip install -c constraints.txt -e .`, `systemct
 with a dead queue inside — wait for a *fresh* `worker_age_s` before calling the update done, and run
 `deploy/doctor.sh` if the heartbeat is missing or stale.
 
-`REF=<ref>` names what to check out (default `HEAD` of the current branch); `DRY=1` prints it all. It
+`REF=<ref>` names what to check out; `DRY=1` prints it all. **Without `REF` there is no git operation at
+all, and the script never fetches** — the deploy is a checkout that an operator moves on purpose (the same
+rule Portcullis's own update follows), so an update with no `REF` restages the code that is already there.
+That is why it prints `checkout: <sha> (<branch>) from <remote>` and says outright when it did not move:
+"doing: systemctl restart" followed by a fresh heartbeat is exactly how an update that installed nothing
+would otherwise be reported as finished. To move the code, pull or fetch first and pass `REF`. It
 touches code and the venv only: never the store, the database, the adapter directory or the guest image.
 
 Rolling back is the same script with the previous ref (`sudo make update REF=<old>`), and it works because
@@ -461,7 +517,9 @@ first, then `app/doctor_host.py`'s host half):
 | vm | the guest answers `/guest/healthz` | `virsh -c qemu:///system start armarium-guest`, then step 3's firewall rules |
 | vm_firewall | the guest's nftables are active and its defaults are the ones the design requires (`proxy_only`, `deny_private`, the app exception, exactly one router exception) | make update, panel -> armarium-vm-restart; see step 3 |
 | vm_agent_router | the **guest** can reach the configured model router | the exception is pushed by the app and installed on the guest by `armarium-nft.path`; the reason names which half. `model_router` green with this red is a guest with no route to the model — every future translate job is doomed while the app looks fine |
+| vm_agent_model_key | the **guest's own copy of the model key** is accepted by the router (it asks: `GET /models`, no completion, no site contacted) | rule 43: the key lives in the app's env *and* baked into the image, so a panel rotation leaves a guest that cannot translate anything until it is rebuilt. `model_router` asks with the new key and stays green, `vm_agent_router` reads the firewall and stays green, `agents.key` says only "a string is present" — and every chapter comes back a 401. Red here means copy the value into `.env` and `make guest`; `make update` cannot deliver it |
 | worker_loop | did the queue loop report a heartbeat in the last two minutes | `journalctl -u armarium` — a unit can be up, answering `/healthz` and translating nothing (see step 4) |
+| vm_agent_version | the agent running in the guest is the version this checkout dispatches jobs to | rule 26 again, from the other side: `make guest` writes a new disk and libvirt keeps booting the old one, and `local-loop.sh` and `deploy/sync.sh` *printed* this pair for weeks without ever comparing it. The number is the handle on which `pi` invocation, which tool allowlist, which briefs and which rendered `models.json` answered the chapter — so a disk behind the code means the fix you just wrote is not the one running. Fix: `make guest`, then undefine/define/start |
 | systemd_unit | `armarium.service` is installed, enabled and active | `deploy/setup.sh` installs it; `systemctl status armarium` for why not |
 | guest_domain | the libvirt domain exists and is running; a `shut off` domain warns, a missing one fails | `virsh -c qemu:///system list --all`, `virsh start armarium-guest`; a rebuilt image with a stale registered definition is AGENTS rule 26 |
 | guest_image_address | the address baked into the image at build time is the address `.env` tells the app to dial | the guest's address is rendered into its network config by `build.sh`, so fix `.env` or rebuild — a mismatch is a running domain that answers nothing. It reads the manifest from the checkout `ARMARIUM_REPO_ENV` names (default `/opt/armarium-repo`), so it SKIPs if your checkout is elsewhere and you did not say so |
@@ -491,11 +549,11 @@ reserved for what is actually wrong on the box that claims to be the server.
 | config sync (allowlist + adapters by digest) | `make sync` until the panel action exists, then panel -> armarium-sync |
 | library cache disagrees with the cast files | `python -m app.library.reconcile --all` (the files are the truth; `library_index` is the cache) |
 | doctor | panel -> armarium-doctor |
-| add a novel | paste URL into the UI |
+| add a novel | add its host to the site allowlist in Operations **first** (an empty allowlist denies in both boxes, and adding a novel does not extend it — rule 44), then paste the URL into the UI. The UI says so on the response when the host is missing, and the response names the step |
 | retry a failed chapter | button on chapter page |
 | rename a name everywhere | “Rename…” on the cast card (`POST /api/novels/{id}/library/rename`): re-renders the final chapters into new stored objects, re-queues the rest, and reports the spellings it rewrote and the annotations that could not follow |
 | rotate keys | edit both .env files, make update, then armarium-sync |
-| rebuild the guest image (any change under `app/guest/`, `adapters/`, `agent-config/` or `deploy/guest/`) | `sudo -E unshare -m deploy/guest/build.sh` (step 1), then the undefine/define/start of AGENTS rule 26, then `make sync`. `make update` does **not** rebuild the guest — it restarts it only when the manifest version changed. `deploy/guest/local-loop.sh` closes the loop through the box afterwards |
+| rebuild the guest image (any change under `app/guest/`, `adapters/`, `agent-config/` or `deploy/guest/`) | `sudo -E unshare -m deploy/guest/build.sh` (step 1), then the undefine/define/start of AGENTS rule 26, then `make sync`. `make update` does **not** rebuild the guest and does not restart it either — it touches the checkout, the venv and `armarium.service`, nothing else; the only thing that says the running box is behind the code is the doctor's `vm_agent_version`, and the fix for that is a rebuild. Then prove the box: `ARMARIUM_PI_RUN=1 deploy/guest/local-loop.sh` closes the loop through it *and* runs one translator turn inside it (rule 61 — without that variable the loop proves the scrape path only, and its verdict now says which), then `ARMARIUM_LIVE=1 make test-live` for a chapter to `final` |
 
 ## Step 10: Backups and rollback
 
@@ -589,7 +647,10 @@ installs `armarium-vm-boot.service`, enables it, and restarts it if libvirt is a
 ask for a browser (politeness tier `browser`) and `HttpFetcher` implements the protocol, but no
 implementation ships, `pins.json` installs no browser, and a scraper that reaches a site the plain fetcher
 cannot read fails with `NoBrowser` and the reason 'this box has no browser' — which is the correct answer,
-not a bug. The brief for it is `specs.md`: *"if website requires real browser with adblock to not block
-the scraping then it should be used"*. It needs a second uid (the browser holds the egress; the agent that
+not a bug. What `specs.md` actually asks for is one optional sentence — *"Maybe even loading it in a real
+browser (with adblock) if required"* — so this is an unpriced option in the owner's brief, not a promise
+the design owes; an earlier copy of this document put it in quotation marks that `specs.md` does not
+contain, which is how an option turns into a requirement in the next reader's head. It needs a second uid
+(the browser holds the egress; the agent that
 writes code must not drive it), its own entry in `ARMARIUM_EGRESS_PORTS`, an adblocker whose updates need
 egress at boot, and a memory ceiling of its own. Nobody has priced any of that.

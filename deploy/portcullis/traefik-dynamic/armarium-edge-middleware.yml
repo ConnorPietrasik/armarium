@@ -27,8 +27,12 @@
 #             X-Armarium-Edge-Key: __ARMARIUM_EDGE_KEY__
 #
 # The value is a placeholder substituted by `stack_sync_configs` (panel `setup/common.sh`) from the
-# panel's `.env`, where it was *copied in* — Armarium generates its own edge key (`deploy/setup.sh`)
-# and prints it, because both sides must hold the same string. See ../fragments.md §1 and §3.
+# panel's `.env`, where it was *copied in* — Armarium generates its own edge key (`deploy/setup.sh`, which
+# never overwrites an existing one) and keeps it in its own `.env`, because both sides must hold the same
+# string. It is deliberately never printed: read it with
+# `sudo grep '^ARMARIUM_EDGE_KEY=' /opt/armarium-repo/.env`, for the reason in ../fragments.md §1 — a setup
+# script's output lands in terminals, scrollbacks and pasted transcripts, and an edge credential in any of
+# those is a way past Authelia. See ../fragments.md §1 and §3.
 #
 # Two ways this goes wrong silently, and both are guarded on the panel side: the sed does not run
 # (Traefik then sends the literal placeholder, and every request 401s with a reason that names neither

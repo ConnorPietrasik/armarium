@@ -33,29 +33,110 @@ never appears in the panel's Traefik config, and a rotation means restaging or r
 that in the app's own docs, because the alternative is someone rotating it and reading the resulting
 silence as an app bug.
 
+**On an already-installed server this fragment does nothing by itself.** `01-secrets.sh` begins with
+"`.env` already exists — leaving it alone" and exits, so the fill line runs only on a fresh generation.
+The pietrasik.top host has run the panel for a long time, so the operator adds
+`ARMARIUM_EDGE_KEY=<the value /opt/armarium-repo/.env holds>` to **the panel checkout's own `.env`** by
+hand, and `check_armarium_edge_key()` below is what proves the two files agree. The sed line is still worth
+adding: it is what keeps a *future* regeneration from shipping the placeholder, and the script's own
+placeholder-survival assert derives its owned set from the sed list, so a `__ARMARIUM_EDGE_KEY__` in
+`.env.example` with no sed line fails that assert.
+
+**Which `.env`, exactly — because the wrong one of these two files is a trap with a delayed fuse.** The
+file every panel script reads is `$REPO_ROOT/.env`: `00-preflight`/`load_env` die without it
+(`common.sh:31`, "`.env` not found — run: make secrets"), `stack_sync_configs` substitutes from the values
+that file loaded, and it then **installs that file over `/opt/panel/.env`** (`common.sh:209`,
+`sudo install -m 600 "$REPO_ROOT/.env" "$target/.env"`). So `/opt/panel/.env` is a *copy* the sync
+overwrites, not a place to configure anything: an operator who adds the key there gets a working site
+today and an empty `armarium-edge` header after the next `make update`, which is 401 on every Armarium
+request with nothing in the panel's output naming a key. Added to `compose/.env` (not an env file at all —
+`compose/` is config *input*, its placeholders are filled by that sed) or pasted into the deployed
+`traefik/dynamic/middlewares.yml` (which the sync replaces from the repo), the same thing happens in
+reverse: the value is present where nothing reads it and absent where something does.
+
 ## 2. `setup/common.sh` — substitute, then refuse to ship leftovers
 
-Add `__ARMARIUM_EDGE_KEY__` to the sed list that `stack_sync_configs` (`setup/common.sh:118`) runs over
-the deployed dynamic config — `/opt/panel/traefik/dynamic/*.yml`, which is where `armarium.yml` and the
-`armarium-edge` middleware land. `setup/01-secrets.sh` holds the placeholder assert and
-`setup/07-doctor.sh` re-asserts the same ownership rule (every `__*__` token owned by a sed line and
-vice versa), so a placeholder with no sed line fails there rather than shipping. Both failure modes
-matter and look identical from a browser: an unsubstituted placeholder makes Traefik send the literal
-string `__ARMARIUM_EDGE_KEY__` (every request 401s, and the reason names neither the key nor the
-middleware), and an *empty* substitution sends an empty header, which the app also refuses. They are one
-`grep` apart and nothing else distinguishes them.
+`stack_sync_configs` (`setup/common.sh:118`) runs one `sudo sed -i` over exactly **two** files:
+`$target/traefik/traefik.yml` and `$target/traefik/dynamic/middlewares.yml`. Add
+`__ARMARIUM_EDGE_KEY__` to that sed list *and* to the leftover-placeholder `grep -RqE` a few lines below
+it (the one that lists `__ACME_EMAIL__|__ACME_CA_SERVER__|__PANEL_TOKEN__|__SERVITOR_EDGE_KEY__|__SEARXNG_SECRET__`)
+— adding the sed without the grep leaves the new token outside the survival assert, which is the check
+that turns "nobody substituted it" from a 401 mystery into one line of output.
+
+Write the substitution as three lines, not one, and in this order:
+
+```sh
+  # armarium: read it guarded, then refuse to ship an empty one. `common.sh` is `set -euo pipefail`, so a
+  # bare "$ARMARIUM_EDGE_KEY" in the middle of `stack_sync_configs` does not print a useful error — it
+  # dies half-way through the sync, with the deployed middleware still holding the literal placeholder
+  # and `up -d` never reached. And sed answers an *unset* variable by writing nothing at all: no
+  # placeholder survives, the leftover grep below passes, and Traefik sends an empty header, which the
+  # app refuses exactly like a wrong one. "Auth is broken" from a browser; nothing on the panel side
+  # says the word key.
+  armarium_edge_key="${ARMARIUM_EDGE_KEY:-}"
+  if grep -q '__ARMARIUM_EDGE_KEY__' "$REPO_ROOT/compose/traefik/dynamic/middlewares.yml" \
+     && { [ -z "$armarium_edge_key" ] || [ "$armarium_edge_key" = '__ARMARIUM_EDGE_KEY__' ]; }; then
+    die "ARMARIUM_EDGE_KEY is empty in \$REPO_ROOT/.env and compose/traefik/dynamic/middlewares.yml defines armarium-edge: copy the value out of /opt/armarium-repo/.env (sudo grep '^ARMARIUM_EDGE_KEY=' /opt/armarium-repo/.env). An empty value ships as an empty header and every armarium request 401s."
+  fi
+  -e "s|__ARMARIUM_EDGE_KEY__|${armarium_edge_key}|g" \
+```
+
+The `grep` guard is what stops this becoming the panel's own servitor problem: `load_env()` dies
+unconditionally when `SERVITOR_EDGE_KEY` is missing, because servitor is always installed here. Armarium
+is not, so the requirement is conditional on the middleware block having been merged — which is the same
+condition as "a route exists that can 401". Servitor can afford its `die` inside `load_env()` precisely
+because that runs before any file is copied; a `die` placed beside the sed, where it belongs, would
+otherwise land in the middle of a sync.
+
+Only those two files are sed targets, and the panel's doctor enforces it both ways (placeholder set
+equality against `compose/traefik/` *and* a placement check naming the three sed targets), which is why
+`deploy/portcullis/traefik-dynamic/armarium.yml` carries `REPLACE_ME_HOST` / `REPLACE_ME_PORT` rather
+than `__ARMARIUM_HOST__` / `__ARMARIUM_PORT__`: pasted with an Armarium-owned token in a file no sed
+rewrites, it turns the **panel's** doctor red and rolls back a stack update whose only fault was this
+repo's placeholder. `make check` enforces that rule here so it cannot regress.
+
+`setup/01-secrets.sh` holds the placeholder assert and
+`setup/07-doctor.sh` re-asserts the same ownership rule, so a placeholder with no sed line fails there
+rather than shipping. Both failure modes matter and look identical from a browser: an unsubstituted
+placeholder makes Traefik send the literal string `__ARMARIUM_EDGE_KEY__` (every request 401s, and the
+reason names neither the key nor the middleware), and an *empty* substitution sends an empty header,
+which the app also refuses. They are one `grep` apart and nothing else distinguishes them.
+
+One more consequence of the same sync: it copies `compose/` into `/opt/panel` and then deletes every file
+under the deployed `traefik/` that the repo tree does not carry. Every fragment in this document is
+therefore a change to the panel **checkout**; anything hand-edited into `/opt/panel` is a change until
+the next `make update`.
 
 ## 3. `setup/common.sh` — `check_armarium_edge_key()`
 
 ```sh
 # armarium: the key Traefik injects must equal the key the app expects. The app does no authentication
 # of its own, so a missing or mismatched key is not a warning — the site is up and every route 401s.
-check_armarium_edge_key() {
-  local panel_key app_key
-  panel_key="$(grep -m1 '^ARMARIUM_EDGE_KEY=' "$REPO_ROOT/.env" | cut -d= -f2- | tr -d '"')"
-  app_key="$(sed -n 's/^ARMARIUM_EDGE_KEY=//p' /opt/armarium-repo/.env 2>/dev/null | head -1)"
-  [ -n "$panel_key" ] || { echo "armarium: ARMARIUM_EDGE_KEY is not filled in"; return 1; }
-  [ "$panel_key" = "$app_key" ] || { echo "armarium: panel and app edge keys differ"; return 1; }
+#
+# Both files are root-owned and mode 0600/0640, and `make update` / `make doctor` run as the operator:
+# 07-doctor.sh reads the panel's own .env with `sudo grep` for exactly that reason, and so must this, or
+# both variables come back empty and this reports "not filled in" about a key that is sitting there.
+# The normalisation is the servitor drift check's (`serv_pk_norm`): trim, then strip one pair of matching
+# quotes — the panel's sed, systemd's EnvironmentFile and Armarium's own literal parser all agree on that,
+# so a value quoted on one side and bare on the other is the SAME key, and calling that drift sends an
+# operator off to regenerate a secret that never changed. Neither branch ever prints a value: either side
+# may be the only readable record of the string.
+check_armarium_edge_key() { # 0 agree, 1 unusable/empty, 2 mismatch — the caller decides how loud
+  local a b
+  a="$(sudo grep -m1 -E '^[[:space:]]*ARMARIUM_EDGE_KEY[[:space:]]*=' "$REPO_ROOT/.env" 2>/dev/null | cut -d= -f2- || true)"
+  b="$(sudo grep -m1 -E '^[[:space:]]*ARMARIUM_EDGE_KEY[[:space:]]*=' /opt/armarium-repo/.env 2>/dev/null | cut -d= -f2- || true)"
+  a="$(armarium_key_norm "$a")"; b="$(armarium_key_norm "$b")"
+  [ -n "$a" ] || { echo "armarium: ARMARIUM_EDGE_KEY is not filled in $REPO_ROOT/.env"; return 1; }
+  [ -n "$b" ] || { echo "armarium: no ARMARIUM_EDGE_KEY in /opt/armarium-repo/.env"; return 1; }
+  [ "$a" != "$b" ] || return 0
+  echo "armarium: the panel's ARMARIUM_EDGE_KEY and /opt/armarium-repo/.env disagree — every request 401s"
+  return 2
+}
+armarium_key_norm() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+  case "$v" in '"'*'"') v="${v:1:${#v}-2}" ;; "'"*"'") v="${v:1:${#v}-2}" ;; esac
+  printf '%s' "$v"
 }
 ```
 
@@ -64,38 +145,101 @@ file that holds it, the way the panel's own scripts do. **Parse it, never `sourc
 allowed to contain `$(...)`, and a shell that sources the file runs the secret (AGENTS rule 42 — the
 same reason `deploy/guest/parse_env.py` exists).
 
+Two callers, and write both. A check with no caller is worse than no check — this repo has one
+(`anomaly.check_identity`) that passed its own unit tests for months with nothing ever calling it — so:
+
+- **`stack_sync_configs`, before the sed** — the §2 block, which `die`s when the middleware is merged and
+  the key is empty or still a placeholder. It is the only place that can stop an empty header ever
+  reaching a deployed file.
+- **`setup/07-doctor.sh`, the armarium section** — `bad` on a mismatch (§4), because that is panel-owned
+  config and the fix is in this repo's files; `warn` when Armarium is routed from here but has no
+  checkout yet, because that is a schedule and not a fault.
+
 `/opt/armarium-repo` is the checkout the panel-do actions below assume; if the app directory ends up
 somewhere else, change it here and in `deploy/setup.sh` — one of the two is how that drift starts.
 
 ## 4. The panel's doctor — an `armarium` section, absent means skip
 
 The panel already snapshots (`/opt/panel/.update-snapshot-*`) and rolls back on a red doctor, so this
-section is load bearing during an update and not only decorative.
+section is load bearing during an update and not only decorative: `make update` runs `07-doctor.sh` twice,
+as a precondition and again after the restart, and `update_rollback_or_die` restores the snapshot and
+restarts the whole fleet on any `bad`.
+
+So the rule for this section, and the one thing in it that a well-meaning rewrite gets wrong: **Armarium's
+own doctor may print, but may never be the reason this section is red.** `deploy/doctor.sh` exits 2 for a
+long list of states that are normal somewhere on a home server and have nothing to do with the panel config
+being synced — `vm_egress_rule` fails on every box until somebody adds the forwarded rule by hand
+(`deploy/setup.sh` prints it instead of running it, on purpose), `vm_agent_model_key` fails the day the
+router key is rotated and the guest has not been rebuilt, `model_router` fails while the router is
+restarting, `systemd_unit` and the edge probe fail while the service is restarting or is deliberately
+stopped, `vm` fails whenever the scraper guest is off. Proxy those into `bad` and an unrelated `authelia`
+update ends in "rolled back because the translation VM is offline", with the real fix — a firewall rule,
+an image rebuild — invisible from the message. `bad` is therefore reserved for what this section can check
+itself, about the panel's own files: the edge key and the installed `panel-do` registry. That is the same
+division the servitor section draws, which `bad`s on its own key drift and its own missing actions and
+`warn`s on a VM that is down, because planned downtime is a schedule and not a fault.
 
 ```sh
 # `section` is the real helper (setup/07-doctor.sh:104) and the verbs under it are ok/warn/skip/bad/hint.
-# `deploy/doctor.sh` has no --json and no machine format: it prints and exits 0 ok / 1 warn / 2 fail, so
-# the section is a gate with the app's own lines on stdout — the shape the servitor section uses.
+# `deploy/doctor.sh` has no --json and no machine format: it prints and exits 0 ok / 1 warn / 2 fail.
 section "armarium (translation agent VM)"
-if [ ! -x /opt/armarium-repo/deploy/doctor.sh ]; then
-  skip "no /opt/armarium-repo checkout (not installed)"
+# Gated on the route, the way the servitor section is gated on `servitor_defined`: a project this edge
+# does not route is not this panel's business and must not be able to answer about it.
+armarium_route="$(grep -l 'armarium\.pietrasik\.top' \
+    "$REPO_ROOT"/compose/traefik/dynamic/*.yml /opt/panel/traefik/dynamic/*.yml 2>/dev/null | head -1 || true)"
+if [ -z "$armarium_route" ]; then
+  skip "no armarium route in this stack (not installed here)"
 else
-  ( cd /opt/armarium-repo && ./deploy/doctor.sh )
-  case $? in
-    0) ok "armarium doctor" ;;
-    1) warn "armarium doctor warned — see its lines above" ;;
-    *) bad "armarium doctor failed — see its lines above" ;;
+  # Panel-owned facts: allowed to be bad, because the fix lives in this repo's files.
+  check_armarium_edge_key; case $? in
+    0) ok "ARMARIUM_EDGE_KEY agrees between the panel and /opt/armarium-repo" ;;
+    1) warn "armarium edge key unusable — $(check_armarium_edge_key 2>&1 | head -1)" ; hint "copy the value from /opt/armarium-repo/.env into the panel checkout's own .env (sudo grep '^ARMARIUM_EDGE_KEY=' /opt/armarium-repo/.env); it is Armarium's key — never generate one here" ;;
+    *) bad "ARMARIUM_EDGE_KEY drift between the panel and the app — every armarium request 401s" ; hint "make the two .env files hold the SAME value, then make update" ;;
   esac
+  if sudo -u panel sudo -n /usr/local/libexec/panel-do --list 2>/dev/null \
+      | grep -q '"name":"armarium-status"'; then
+    ok "armarium-* actions present in the panel-do registry"
+  else
+    bad "panel-do registry missing armarium-status — the panel's armarium actions are dead"
+    hint "make panel-do (the installed /usr/local/libexec/panel-do predates the armarium entries)"
+  fi
+  # Armarium's own facts: printed, never bad.
+  if [ ! -x /opt/armarium-repo/deploy/doctor.sh ]; then
+    warn "armarium is routed here but /opt/armarium-repo/deploy/doctor.sh is not installed (RUNBOOK steps 1-5)"
+  else
+    # --host because this section runs on the server as somebody with sudo; without the host half the
+    # unit, its ReadWritePaths drop-in, the libvirt domain, the two INPUT rules, the forwarded egress
+    # rule and the state-directory ownership are never asked, and those are the ones that matter on a box
+    # in the middle of an update.
+    status=0
+    ( cd /opt/armarium-repo && sudo -E ./deploy/doctor.sh --host ) || status=$?
+    case "$status" in
+      0) ok "armarium doctor" ;;
+      1) warn "armarium doctor warned — see its lines above" ;;
+      *) warn "armarium doctor FAILED — see its lines above (not a stack fault: re-run it, or panel → armarium-doctor)" ;;
+    esac
+  fi
+  # A panel-do binary older than the merge makes the panel's armarium buttons 500 forever, and the only
+  # way to see that from the host is to ask the binary. Exactly the check the servitor section runs for
+  # its own four actions, for the same reason: the actions live in the installed binary, not in the repo.
+  if sudo -u panel sudo -n /usr/local/libexec/panel-do --list 2>/dev/null \
+      | grep -q '"name":"armarium-status"'; then
+    ok "armarium-* actions present in the panel-do registry"
+  else
+    bad "panel-do registry missing armarium-status — the panel's armarium actions are dead"
+    hint "make panel-do (the installed /usr/local/libexec/panel-do predates the armarium entries)"
+  fi
 fi
 ```
 
-No checkout, no libvirt, no domain defined = the section is `skip`, not red — which is what the
-app-side host checks already do for the same reason (`app/doctor_host.py`: a laptop that fails for not
-being the server teaches nobody anything). What this section deliberately does
-not re-assert is the guest's nft state and the allowlist digest: `app.doctor` certifies those from inside
-the process that owns the contract, and a second derivation on the panel side is a second definition —
-which is the exact shape of the allowlist bug this repo already paid for, where three layers away from the
-cause everything still reported green.
+No checkout, no libvirt, no domain defined = the section is `skip` (no route here) or `warn` (routed, not
+installed) — never red for a state that is somebody else's schedule. What this section deliberately does
+not re-derive is the guest's nft state, the allowlist digest, the adapter registry or the guest's address:
+`app.doctor` certifies those from inside the process that owns the contract, and a second derivation on
+the panel side is a second definition — which is the exact shape of the allowlist bug this repo already
+paid for, where three layers away from the cause everything still reported green. It deliberately does not
+turn the app's own FAIL into `bad` either, and the paragraph above is the reason: the panel's doctor has a
+rollback wired to it.
 
 ## 5. `panel-do` actions — a Go registry, and its shape is confirmed and compiled
 
@@ -110,8 +254,9 @@ same "canonical record, portcullis wins" shape as servitor's. It exists now and 
 a compiler: there was no Go toolchain on this box when this document was written, and a file that looks
 merged and has never compiled is worse than no file. It has compiled since — merged into a scratch copy of
 the real `panel-do/main.go`, which is what the merge actually is (the file has no `import` block, because
-its names come from `main.go`'s), `go vet` clean and the added lines `gofmt`-clean. Re-prove it in twenty
-seconds before trusting it after a change to either repo:
+its names come from `main.go`'s), `go vet` clean and the added lines `gofmt`-clean. Re-proved
+2026-12-09 against the panel checkout as it stands (go 1.27.4), which is the point of keeping the recipe
+below rather than a date. Re-prove it in twenty seconds before trusting it after a change to either repo:
 
 ```sh
 sudo pacman -S --needed go            # if it is not here
@@ -127,6 +272,11 @@ go build ./... && go vet ./...
 
 What that does **not** prove is that any of it has been *run*: no `armarium.service` existed on a build box
 for these actions to act on, which is the same honest limit `setup.sh`, `doctor.sh` and `update.sh` carry.
+`setup/04-panel-do.sh` is the one place that gets to be run, and it asserts the arity of every
+no-argument action it knows about (`expect_exit 65 servitor-sync extraarg`, `expect_exit 65
+servitor-doctor extraarg`) as part of `make panel-do`. Add the armarium pair beside them in the same
+commit — an action that silently began accepting an argument is an action whose argument is ignored, and
+that is the shape of "it ran and did the wrong thing" nobody can diagnose afterwards.
 
 | Action | What its Run runs | Refuses when |
 |---|---|---|
