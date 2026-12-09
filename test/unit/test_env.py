@@ -64,6 +64,7 @@ def test_the_doctor_says_where_the_guest_is_told_to_submit():
     assert wildcard.state == "fail" and "ARMARIUM_SUBMIT_HOST" in wildcard.detail
     assert check_submit_address(Config(bind="0.0.0.0")).state == "warn"
 
+
 # --- where the edge points ---------------------------------------------------
 
 
@@ -122,9 +123,15 @@ def test_a_route_dialling_loopback_is_the_container_dialling_itself(tmp_path):
 
 
 def test_a_route_dialling_the_wrong_port_or_a_placeholder_fails(tmp_path):
-    """`stack_sync_configs` substitutes the placeholder, and the port is the app's own `ARMARIUM_PORT`."""
-    got = check_traefik(Config(traefik_dynamic=_route(tmp_path, "__ARMARIUM_HOST__"), bind="10.0.0.5"))
-    assert got.state == "fail" and "__ARMARIUM_HOST__" in got.detail, got.detail
+    """The route file is substituted by hand, so a leftover marker is the operator's mistake, not the panel's.
+
+    Both shapes are refused. `REPLACE_ME_*` is the one this repo ships (the panel's doctor fails a
+    `__X__` token that sits outside its sed targets, so the route file must not carry one); `__X__` is
+    refused too, because a hand-merged file that grew one would make the *panel's* update go red.
+    """
+    for marker in ("REPLACE_ME_HOST", "__ARMARIUM_HOST__"):
+        got = check_traefik(Config(traefik_dynamic=_route(tmp_path, marker), bind="10.0.0.5"))
+        assert got.state == "fail" and marker in got.detail, (marker, got.detail)
 
     wrong = check_traefik(Config(traefik_dynamic=_route(tmp_path, "10.0.0.5", port=9999), bind="10.0.0.5"))
     assert wrong.state == "fail" and "9999" in wrong.detail, wrong.detail
