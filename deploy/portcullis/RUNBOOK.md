@@ -94,6 +94,13 @@ Facts, not assumptions, and each one changes a step below:
 
 The guest image gets built by `deploy/guest/build.sh` (fork of Servitor’s build.sh: root, qemu-img, Arch bootstrap, loop mounts, runs in a private mount namespace). It takes **no arguments**: the env file is `$ARMARIUM_ENV_FILE` or `$REPO/.env`, and the image, its kernel, its initrd and `manifest.json` are written to `deploy/guest/images/` in the checkout — that is also where `app.doctor`'s `guest_image_address` check looks, so do not move the directory by hand and expect the doctor to keep comparing the baked address with `.env`:
 
+On a box that has never built a guest, generate the deploy keypair **first** —
+`ssh-keygen -t ed25519 -N '' -f deploy/guest/guest_key` — because `build.sh` bakes `guest_key.pub` into
+the image and stops with that exact command when it is missing. Both halves are gitignored on purpose:
+the private half must never be in git, and committing only the public half would bake a root door into
+every image whose private key nobody holds. A fresh clone therefore cannot build until someone makes a
+key *on the box that builds*, which is the point.
+
 ```
 sudo unshare -m deploy/guest/build.sh                    # the server profile: 8 GB / 4 vCPU / 12 G
 ARMARIUM_GUEST_RAM_MB=4096 ARMARIUM_GUEST_VCPUS=2 sudo -E unshare -m deploy/guest/build.sh   # a laptop
