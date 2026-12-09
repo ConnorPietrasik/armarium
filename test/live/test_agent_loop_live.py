@@ -3,11 +3,13 @@
 Never part of `make test` or `make integration`, and the only file besides
 `test/live/test_real_model.py` that may send text to a model:
 
-    set -a; . ./.env; set +a
-    ARMARIUM_LIVE=1 ARMARIUM_VM_IP=192.168.122.91 ARMARIUM_SUBMIT_TOKEN=… \
-      ARMARIUM_ROUTER_BASE_URL=https://tp2.pietrasik.top/v1 \
-      ARMARIUM_LIVE_TRANSLATOR_MODEL=Qwen4-35B ARMARIUM_LIVE_REVIEWER_MODEL=Qwen3.8-27B \
-      make test-live
+    ARMARIUM_LIVE=1 make test-live
+
+That is the whole command on a box where the app is configured: the guest address and the machine token
+come from `.env` (which `make` exports), and the router and every role's model come from the `provider`
+row of the database the app itself uses — see `live_provider.py`, and rule 56 for what it costs when this
+file asks for names the deployment has never needed to set. `ARMARIUM_ROUTER_BASE_URL` and
+`ARMARIUM_LIVE_<ROLE>_MODEL` still override, and win when they are set.
 
 Everything here is a question a stub cannot answer. The offline suite can prove the app assembles a
 job and applies an answer; only a booted guest can prove `pi` is in there, that the router exception
@@ -49,19 +51,17 @@ SOURCE = (
     "青云宗的山门在云上，风很大。\n\n"
     "明野站了很久，还是没有上去。他袖中那枚青玉佩忽然发烫起来，烫得他几乎要叫出声来。"
 )
-# The sect arrives as a row in the name table and the person as a file, so the live run exercises
-# both ways a name can be decided: the table refresh that creates the missing card, and a card that
-# was written by hand.
-# The table cannot say `kind: org` or hold a `literal` — those are entry-file fields, and it is on
-# the deletion list for exactly this reason. What it *can* say is the spelling and the aliases, and
-# that is what has to reach the chapter.
-TABLE_NAME = {
-    "term": "青云宗",
-    "target": "Qingyun Sect",
-    "aliases": ["青云门"],
-    "notes": "The protagonist's sect; its gate sits above the clouds.",
-    "source": "human",
-}
+# Both names arrive as entry files, which is the only way a name is decided now: the glossary table is
+# gone (rule 19), and this fixture called `repo.upsert_glossary` for months after it was dropped, so the
+# one test that proves the whole loop through a real guest died at fixture setup with
+# `AttributeError` and nobody noticed — a suite that only ever runs by hand on purpose still has to be
+# run by hand sometimes. The sect is an org with a `literal`, because "blue cloud" is the wrong
+# translation the reviewer role exists to catch and the table could never have said either of those.
+ORG_NAME = (
+    "---\nterm: 青云宗\nkind: org\ntarget: Qingyun Sect\naliases: [青云门]\n"
+    'literal: "blue cloud sect"\n---\n\n'
+    "## note\n\nThe protagonist's sect; its gate sits above the clouds.\n"
+)
 FILE_NAME = (
     "---\nterm: 明野\nkind: person\ngender: male\ntarget: Ming Ye\n---\n\n"
     "## who\n\nA young man standing outside that gate, not going up.\n"
@@ -98,9 +98,20 @@ def live(tmp_path_factory):
     token = _env("ARMARIUM_SUBMIT_TOKEN")
     host_addr = _env("ARMARIUM_HOST_ADDR", "192.168.122.1")
     submit_port = int(_env("ARMARIUM_SUBMIT_PORT", "8791"))
-    base = _env("ARMARIUM_ROUTER_BASE_URL") or _env("ARMARIUM_LIVE_BASE_URL")
+    # The router and the models come from `live_provider`: the env names first, then the `provider` row of
+    # the database this app actually uses. Requiring ARMARIUM_ROUTER_BASE_URL here — which `.env.example`
+    # ships empty, because the app takes its router from Settings and not from the environment — made the
+    # one test that proves a chapter reaches `final` skip on a correctly configured box, and `make
+    # test-live` printed a cheerful `3 passed, 2 skipped`. That is rule 56 again, one level down.
+    from test.live.live_provider import live_provider
+
+    lp = live_provider()
+    base = lp.base_url if lp else ""
     if not (vm_ip and token and base):
-        pytest.skip("needs ARMARIUM_VM_IP, ARMARIUM_SUBMIT_TOKEN and ARMARIUM_ROUTER_BASE_URL")
+        pytest.skip(
+            "needs a guest (ARMARIUM_VM_IP), its machine token (ARMARIUM_SUBMIT_TOKEN) and a router "
+            "(ARMARIUM_ROUTER_BASE_URL, or a provider row in ARMARIUM_DB)"
+        )
 
     vm = VMClient(vm_ip, vm_port, token, timeout=8.0)
     try:
@@ -126,22 +137,25 @@ def live(tmp_path_factory):
     db.event("loop", "live agent loop starts")
 
     roles = {}
-    for role, model in (
-        ("translator", _env("ARMARIUM_LIVE_TRANSLATOR_MODEL", "Qwen4-35B")),
-        ("reviewer", _env("ARMARIUM_LIVE_REVIEWER_MODEL", "Qwen3.8-27B")),
-        ("fixer", _env("ARMARIUM_LIVE_FIXER_MODEL", "Qwen3.8-27B")),
-        # The librarian files what the chapter learned and writes no prose, so it is the role with the
-        # least excuse for the expensive model - which is also what the settings panel should say.
-        ("librarian", _env("ARMARIUM_LIVE_LIBRARIAN_MODEL", "Qwen3.8-27B")),
-    ):
+    # Role models from the deployment's own settings (env names win), falling back to the provider's
+    # default model. Nothing here names a model this checkout invented: a name the router does not serve
+    # is a 404 that reads like a model problem (rule 55), and the defaults this fixture used to hardcode
+    # were two models on one router on one machine.
+    for role in ("translator", "reviewer", "fixer", "librarian"):
+        model = (lp.roles.get(role) or lp.model).strip() if lp else ""
         if model:
-            roles[role] = {"model": model, "runtime": "pi"}
+            # no `runtime` key: that setting was deleted with the chat path (rule 19). A chapter role is
+            # a `pi` run because that is the only path there is now, and a stale key here reads like a
+            # switch that still exists.
+            roles[role] = {"model": model}
+    if not roles:
+        pytest.skip(f"no model name to run with, from {lp.source if lp else 'nowhere'}")
+    db.event("loop", f"live agent loop: {base} model {lp.model} roles {sorted(lp.roles) or '(default)'}")
     db.set_setting(
         "provider",
         {
             "base_url": base,
             "model": _env("ARMARIUM_PI_MODEL") or roles.get("translator", {}).get("model") or "default",
-            "runtime": "pi",
             "roles": roles,
             "api_key_env": "ARMARIUM_LLM_API_KEY",
             "extra_headers": {},
@@ -216,14 +230,14 @@ def live(tmp_path_factory):
     db.write(
         "update chapters set current_revision = ?, state = 'ready' where id = ?", (revision_id, chapter_id)
     )
-    repo.upsert_glossary(db, novel_id, **TABLE_NAME)
     library = agent_result.library_for(db, store, novel_id)
     library.ensure()
-    # The entry *file*, not just its index row: an entry file is the truth and `library_index` is a
-    # cache rebuilt from the files, so a row written without a file is gone by the next dispatch —
-    # which is exactly how the first live run lost 明野 from the cast and never checked the spelling.
-    person = from_text(FILE_NAME)
-    write_entry(library.entry_path(slug_of(person.term)), person)
+    # The entry *files*, not index rows: an entry file is the truth and `library_index` is a cache
+    # rebuilt from the files, so a row written without a file is gone by the next dispatch — which is
+    # exactly how the first live run lost 明野 from the cast and never checked the spelling.
+    for card in (ORG_NAME, FILE_NAME):
+        entry = from_text(card)
+        write_entry(library.entry_path(slug_of(entry.term)), entry)
     from app.library import index as library_index
 
     library_index.rebuild(db, novel_id, library)

@@ -1,13 +1,17 @@
-"""The last mile: one real chapter through the real router.
+"""The router itself: does the endpoint answer, and answer with the numbers the app needs.
 
-Never part of `make test`. This is `make test-live`, and it is the only suite allowed to
-send text to a model:
+Never part of `make test`. This is `make test-live`. A chapter through a real model now lives in
+`test_agent_loop_live.py`, because a chapter is a `pi` run in the guest (rule 19); what is left here is
+what only the app's own client can ask the router directly — preflight, the advertised window, and the
+per-role split — which is the half the guest cannot answer about itself:
 
     ARMARIUM_LIVE=1 ARMARIUM_LLM_API_KEY=… make test-live
 
-It checks the things a stub cannot: that the endpoint answers, that the model follows the
-contract (paragraph alignment, author notes kept, JSON parseable), that a reviewer round
-produces usable findings, and that the fixer edits in place instead of retranslating.
+It checks the things a stub cannot: that the endpoint serves the models every role is configured with,
+that it advertises a window big enough to hold a chapter, and that a per-role model split survives the
+way the app resolves it. The two tests that used to live here drove `app.pipeline.loop`, which rule 19
+deleted; they stayed importable-by-name for months and failed in 4 s with `ModuleNotFoundError` the
+first time anyone ran this file, which is what a suite that never runs in CI is worth without a look.
 
 It runs with production defaults, which means thinking=auto: every role first asks with
 reasoning enabled and only falls back if the model spends the whole budget thinking, so a
@@ -22,6 +26,8 @@ import re
 
 import pytest
 
+from app.llm import ROLES
+
 pytestmark = [
     pytest.mark.live,
     pytest.mark.skipif(
@@ -29,17 +35,28 @@ pytestmark = [
     ),
 ]
 
-BASE_URL = os.environ.get("ARMARIUM_LIVE_BASE_URL", "https://llm.pietrasik.top/v1")
-MODEL = os.environ.get("ARMARIUM_LIVE_MODEL", "default")  # llm.pietrasik.top serves "default"
+# The router this file certifies is the one the deployment uses, not the one the code ships with.
+# Hardcoded `https://llm.pietrasik.top/v1` + `default` here meant that on a host configured for
+# `https://tp2.pietrasik.top/v1` with `Qwen4-35B`, the live suite passed by certifying an endpoint nobody
+# is going to call — and rule 7 is exactly that the app must never be pointed at another endpoint. The
+# order is the env names, then the `provider` row of the app's own database (`live_provider.py`), then a
+# last resort so a laptop with no database still gets a named target rather than a crash.
+from test.live.live_provider import live_provider  # noqa: E402
+
+LP = live_provider()
+BASE_URL = (os.environ.get("ARMARIUM_LIVE_BASE_URL") or os.environ.get("ARMARIUM_ROUTER_BASE_URL") or
+            (LP.base_url if LP else "") or "https://llm.pietrasik.top/v1")
+MODEL = (os.environ.get("ARMARIUM_LIVE_MODEL") or (LP.model if LP else "") or "default")
 KEY_ENV = os.environ.get("ARMARIUM_LIVE_KEY_ENV", "ARMARIUM_LLM_API_KEY")
 THINKING = os.environ.get("ARMARIUM_LIVE_THINKING", "auto")
-# Set these to test a per-role split the way it is configured in production, e.g.
-#   ARMARIUM_LIVE_TRANSLATOR_MODEL=Qwen4-35B ARMARIUM_LIVE_REVIEWER_MODEL=Qwen3.8-27B
-ROLE_MODELS = {
-    role: {"model": os.environ[f"ARMARIUM_LIVE_{role.upper()}_MODEL"]}
-    for role in ("translator", "reviewer", "fixer", "synopsis", "librarian")
-    if os.environ.get(f"ARMARIUM_LIVE_{role.upper()}_MODEL")
-}
+# Where the answer came from, printed by the preflight test: "the provider row of …" and
+# "ARMARIUM_LIVE_BASE_URL/…" are different claims about the deployment, and the reader of a green line
+# is entitled to know which one ran.
+SOURCE = LP.source if LP else "the hardcoded fallback (no env names, no provider row in the database)"
+# The role list comes from the code, not from a copy of it: this one named `synopsis` for a while
+# after rule 19 deleted that role, which is harmless here (`_role_overrides` drops unknown roles)
+# and exactly the kind of quiet drift a live suite is supposed to catch by shouting.
+ROLE_MODELS = {role: {"model": model} for role, model in ((LP.roles if LP else {}) or {}).items() if role in ROLES}
 CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 
 
@@ -71,98 +88,9 @@ def test_preflight_against_the_real_router(live):
     assert res.latency_ms is not None
     split = {r: m for r, m in res.roles.items() if m != MODEL}
     print(
-        f"\npreflight ok: {len(res.models)} model(s), probe {res.latency_ms} ms"
-        + (f", roles {split}" if split else "")
+        f"\npreflight ok against {BASE_URL} (from {SOURCE}): {len(res.models)} model(s), "
+        f"probe {res.latency_ms} ms" + (f", roles {split}" if split else "")
     )
-
-
-def test_one_chapter_translates_reviews_and_counts_tokens(db, store, chapter, live):
-    from app import repo
-    from app.pipeline.loop import translate_chapter
-
-    novel_id, chapter_id = chapter
-    db.set_setting("provider", {"base_url": BASE_URL, "model": MODEL, "api_key_env": KEY_ENV})
-    log: list[str] = []
-    res = translate_chapter(db, store, live, novel_id=novel_id, chapter_id=chapter_id, log=log.append)
-    assert res.status in ("final", "stalled"), f"{res.status}: {res.reason}"
-    assert res.tokens_in > 0 and res.tokens_out > 0, "the router reported real usage"
-
-    source = store.text_of(
-        repo.get_revision(db, int(repo.get_chapter(db, chapter_id)["current_revision"]))[
-            "extracted_text_path"
-        ]
-    )
-    text = store.text_of(repo.get_translation(db, int(res.translation_id))["target_path"])
-    assert text.strip()
-
-    src_paras = [p for p in source.split("\n\n") if p.strip()]
-    out_paras = [p for p in text.split("\n\n") if p.strip()]
-    assert len(out_paras) >= int(len(src_paras) * 0.9), (
-        f"paragraph structure collapsed: {len(src_paras)} -> {len(out_paras)}"
-    )
-
-    src_notes = [p for p in src_paras if p.startswith(">")]
-    out_notes = [p for p in out_paras if p.startswith(">")]
-    assert len(out_notes) == len(src_notes), "author notes must survive, still quoted"
-
-    cjk = len(CJK.findall(text))
-    assert cjk <= max(8, int(len(text) * 0.02)), f"{cjk} CJK chars left in an English chapter"
-    print(
-        f"\n{res.status}: {res.tokens_in} in / {res.tokens_out} out, rounds {res.rounds}, "
-        f"{len(src_paras)} paragraphs, {len(out_notes)} notes kept, "
-        f"models {live.provider.models_in_use()}"
-    )
-    print("\n".join(f"  {line}" for line in log if " in / " in line))
-
-
-def test_the_fixer_edits_in_place_rather_than_retranslating(db, store, chapter, live):
-    """A synthetic blocking finding on a real candidate: the fixer must return an edit
-    whose span exists, and everything outside the edit must be byte-identical."""
-    from app import repo
-    from app.pipeline.fixer import apply_edits
-    from app.pipeline.loop import translate_chapter
-    from app.pipeline.parse import parse_fix
-    from app.pipeline.prompts import messages
-
-    novel_id, chapter_id = chapter
-    db.set_setting("provider", {"base_url": BASE_URL, "model": MODEL, "api_key_env": KEY_ENV})
-    res = translate_chapter(db, store, live, novel_id=novel_id, chapter_id=chapter_id, summarize=False)
-    text = store.text_of(repo.get_translation(db, int(res.translation_id))["target_path"])
-    paras = [p for p in text.split("\n\n") if p.strip()]
-    victim = next((p for p in paras if not p.startswith(">") and len(p) > 40), paras[0])
-
-    from app.pipeline.prompts import Context
-
-    source = store.text_of(
-        repo.get_revision(db, int(repo.get_chapter(db, chapter_id)["current_revision"]))[
-            "extracted_text_path"
-        ]
-    )
-    ctx = Context(
-        source_text=source, novel_title="例书", chapter_number=1, chapter_title="小甲寻家", translation=text
-    )
-    ctx.findings = [
-        {
-            "severity": "blocking",
-            "kind": "omission",
-            "span": victim[:40],
-            "detail": "the second half of this paragraph is missing from the translation; "
-            "restore it literally",
-        }
-    ]
-    out = parse_fix(live.chat(messages("fixer", "zh", ctx)).text)
-    assert out["edits"] or out["unfixable"], "the fixer answered with neither"
-
-    if out["edits"]:
-        applied = apply_edits(text, out["edits"])
-        assert applied.changed and applied.applied
-        untouched = [p for p in paras if p != victim and p.strip()]
-        assert untouched and all(p in applied.text for p in untouched), (
-            "everything outside the edit came through byte-identical"
-        )
-        print(f"\nfixer applied {len(applied.applied)} edit(s), skipped {len(applied.skipped)}")
-    else:
-        print(f"\nfixer refused: {out['unfixable']}")
 
 
 def test_the_app_asks_the_router_for_its_whole_window(live):
