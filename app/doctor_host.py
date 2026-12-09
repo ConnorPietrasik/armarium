@@ -237,6 +237,35 @@ def check_guest_network(run: Runner, network: str = GUEST_NETWORK) -> Check:
     return Check("guest_network", OK, detail)
 
 
+#: The action column of a rule ufw *allows*, in whichever of its two printings this line came from.
+#:
+#: `ufw status` renders an ingress rule as a bare `ALLOW` and keeps the two-word form for the others, so
+#: on a box with both armarium rules installed, plain `ufw status` prints
+#:
+#:     192.168.122.1 8791/tcp on virbr0 ALLOW       192.168.122.0/24   # armarium: VM submits home
+#:     Anywhere                        ALLOW FWD   Anywhere on virbr0
+#:
+#: and `ufw status verbose` / `numbered` print `ALLOW IN` on the first line and `ALLOW FWD` on the second.
+#: A matcher that required the words `allow in` therefore failed *every* ingress rule in the plain output it
+#: is handed, while passing the fixtures it was written against — which had been copied out of `numbered`.
+#: Measured on the dev box 2026-12-09: both rules present, the guest submitting fine, `ufw_guest_dns` and
+#: `ufw_submit_port` both FAIL. `ALLOW FWD`/`ALLOW OUT` stay excluded: a routed or outgoing allowance is
+#: not the ingress rule the guest needs, and matching one is how a `route allow` line — the wrong rule this
+#: fleet keeps paying for — reads as the right one.
+_ALLOW_ACTION = re.compile(r"\ballow\b(?!\s+(?:fwd|out|forward)\b)")
+
+
+def _to_column(line: str) -> str:
+    """The `To` column of an ingress allow line, or "" when the line is not one.
+
+    The comment is cut first: ufw prints a rule's `comment` on the same line, and a comment naming an
+    address or a number is prose somebody typed, not a fact about what the rule matches.
+    """
+    text = line.split("#", 1)[0].lower()
+    action = _ALLOW_ACTION.search(text)
+    return "" if action is None else text[: action.start()].strip()
+
+
 def _rule_present(
     lines: list[str], port: int | str, iface: str, proto: str = "", dest: str = ""
 ) -> bool:
@@ -252,15 +281,22 @@ def _rule_present(
     app told it to come back to (`Config.submit_url()`), so a rule scoped to a *different* destination is
     not this rule, however correct it looks in `ufw status numbered`. A wildcard bind leaves it empty and
     any destination will do.
+
+    The port is searched in the `To` column only (`_to_column`), because the `From` column is a network and
+    networks are full of digits: `192.168.122.0/24` is not a rule for port 24.
     """
     token = re.compile(rf"(?:^|[\s,]){re.escape(str(port))}(?:/(?:{re.escape(proto)}|any))?(?:$|[\s,])")
+    # The interface is matched as a whole word too: `br0` is a substring of `virbr0`, and a matcher that
+    # ignores the boundary answers "present" about an interface this box does not have.
+    iface_re = re.compile(rf"(?:^|[^a-z0-9]){re.escape(iface.lower())}(?:$|[^a-z0-9])")
     for line in lines:
-        low = line.lower()
-        if "allow in" not in low or iface not in low:
+        low = line.split("#", 1)[0].lower()
+        to = _to_column(line)
+        if not to or not iface_re.search(low):
             continue
         if dest and dest.lower() not in low:
             continue
-        if token.search(low.split("allow in", 1)[0].strip()):
+        if token.search(to):
             return True
     return False
 
@@ -275,7 +311,7 @@ def _fwd_rule_present(lines: list[str], ip: str) -> bool:
     if not ip:
         return False
     want = re.compile(rf"(^|[\s,]){re.escape(ip)}([\s,]|$)")
-    return any("allow fwd" in line.lower() and want.search(line) for line in lines)
+    return any("allow fwd" in line.split("#", 1)[0].lower() and want.search(line.split("#", 1)[0]) for line in lines)
 
 
 def check_vm_egress_rule(run: Runner, *, vm_ip: str = "", iface: str = GUEST_IFACE) -> Check:
@@ -367,15 +403,20 @@ def check_ufw(
         )
         for proto in ("tcp", "udp")
     ]
+    # Where the packets are going, in the operator's words. For DNS it is the bridge gateway (the host's
+    # own resolver); for the submit port it is whatever `Config.submit_url()` derived, which is the same
+    # address on a laptop and the docker host-gateway address on the server. Naming both when they are one
+    # address is how a message comes to read as two missing rules.
+    submit_target = submit_dest or addr
+    submit_where = f"on {iface}" + (f" to {submit_target}" if submit_target else "")
     submit_ok = bool(submit_port) and _rule_present(lines, submit_port, iface, "tcp", submit_dest)
-    submit_where = where + (f" {submit_dest}" if submit_dest else "")
     submit = Check(
         "ufw_submit_port",
         OK if submit_ok else FAIL,
         (
             f"rule present: tcp {submit_where} port {submit_port}"
             if submit_ok
-            else f"no rule for the submit port ({submit_port or 'unknown'}){submit_where}: the guest can "
+            else f"no rule for the submit port ({submit_port or 'unknown'}) {submit_where}: the guest can "
             "reach nothing back. The destination is the address the app binds (or ARMARIUM_SUBMIT_HOST), "
             "because that is the address it tells the guest to come back to"
         ),

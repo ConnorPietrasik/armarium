@@ -31,6 +31,54 @@ from app.doctor_host import (
 )
 from app.env import Config
 
+#: ── captured, 2026-12-09, from a box where the guest is working ─────────────────────────
+#: The whole point of these two is that they are what `ufw` (0.36.2) really prints, in both of its
+#: printings, for the same rules. `ufw status` renders an ingress rule as a bare `ALLOW`; `verbose` renders
+#: `ALLOW IN`. A matcher written against one of them fails on every real box served the other — which is
+#: exactly what happened here, on a box whose two armarium rules were installed and whose doctor reported
+#: both missing (see `_ALLOW_ACTION`). Everything above this block is hand-written shapes, including the
+#: `ALLOW IN` columns, which is how 668 offline tests stayed green through it.
+UFW_PLAIN_STATUS = """Status: active
+
+To                         Action      From
+--                         ------      ----
+KDE Connect                ALLOW       Anywhere
+192.168.122.1 8791/tcp on virbr0 ALLOW       192.168.122.0/24           # armarium: scraper VM submits chapters
+192.168.122.1 8931/tcp on virbr0 ALLOW       192.168.122.0/24           # armarium lab: fixture site for the guest
+192.168.122.1 53/udp on virbr0 ALLOW       Anywhere                   # armarium: guest DNS through the host resolver
+192.168.122.1 53/tcp on virbr0 ALLOW       Anywhere                   # armarium: guest DNS through the host resolver
+KDE Connect (v6)           ALLOW       Anywhere (v6)
+
+Anywhere                   ALLOW FWD   Anywhere on virbr0         # armarium lab: NAT egress for the scraper VM
+192.168.122.1 53           ALLOW FWD   Anywhere on virbr0         # armarium lab: guest DNS through the host resolver
+"""
+
+#: the same rules, `ufw status verbose`: same lines, and the ingress ones say `ALLOW IN`
+UFW_VERBOSE_STATUS = """Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), allow (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+1714:1764/udp (KDE Connect) ALLOW IN    Anywhere
+192.168.122.1 8791/tcp on virbr0 ALLOW IN    192.168.122.0/24           # armarium: scraper VM submits chapters
+192.168.122.1 8931/tcp on virbr0 ALLOW IN    192.168.122.0/24           # armarium lab: fixture site for the guest
+192.168.122.1 53/udp on virbr0 ALLOW IN    Anywhere                   # armarium: guest DNS through the host resolver
+192.168.122.1 53/tcp on virbr0 ALLOW IN    Anywhere                   # armarium: guest DNS through the host resolver
+Anywhere                   ALLOW FWD   Anywhere on virbr0         # armarium lab: NAT egress for the scraper VM
+"""
+
+#: the RUNBOOK's own first attempt, and the reason it is a fixture: `route allow` writes exactly this
+#: `ALLOW FWD` line, it names port 53 and it names virbr0, and it delivers nothing to the host resolver
+UFW_ROUTE_ALLOW_ONLY = """Status: active
+
+To                         Action      From
+--                         ------      ----
+192.168.122.1 53           ALLOW FWD   Anywhere on virbr0         # armarium: guest DNS
+192.168.122.1 8791         ALLOW FWD   192.168.122.0/24 on virbr0 # armarium: submits home
+"""
+
 #: `ufw status` on a box where the RUNBOOK's rules were applied, in the order this host prints them
 UFW_WITH_RULES = """Status: active
 
@@ -235,6 +283,73 @@ def test_a_rule_is_matched_by_port_and_interface_not_by_line_shape():
     )
     assert _rule_present(["8791/tcp   ALLOW IN   any"], 8791, "virbr0", "tcp") is False, "no virbr0, no rule"
     assert _rule_present(["53/tcp on virbr0  DENY IN  any"], 53, "virbr0", "tcp") is False
+    assert _rule_present(["53/tcp on virbr0   ALLOW IN   any"], 53, "br0", "tcp") is False, (
+        "`br0` is a substring of `virbr0`: the interface is matched as a word or the doctor certifies"
+        " an interface this box does not have"
+    )
+    assert _rule_present(
+        ["192.168.122.9 8791/tcp on virbr0   ALLOW IN   any   # written for 172.17.0.1"],
+        8791, "virbr0", "tcp", "172.17.0.1",
+    ) is False, "a comment is prose somebody typed; the destination is matched in the To column"
+
+
+def test_both_real_printings_pass_the_firewall_checks():
+    """The regression this whole block exists for.
+
+    Captured `ufw status` and captured `ufw status verbose`, same box, same rules. The matcher used to
+    require the words `allow in`, which only the second one prints, so on the running host
+    `ufw_guest_dns` and `ufw_submit_port` both FAILED against rules that were installed and working — and
+    every fixture in this file was written from `numbered`, so nothing here could see it. A doctor that
+    fails a healthy box is worse than one that passes a broken one: the operator is told to add a second
+    rule, and the first real lesson they learn about this deployment is that its checks are noise.
+    """
+    for shape in (UFW_PLAIN_STATUS, UFW_VERBOSE_STATUS):
+        run = stub(**{"ufw status": (0, shape), "net-dumpxml": (0, NET_XML)})
+        checks = check_ufw(run, submit_port=8791)
+        assert [c.name for c in checks] == ["ufw_guest_dns", "ufw_guest_dns", "ufw_submit_port"]
+        assert [c.state for c in checks] == ["ok", "ok", "ok"], [c.detail for c in checks]
+
+
+def test_a_route_allow_rule_answers_none_of_the_three_questions():
+    """`ufw route allow` is the command this RUNBOOK used to carry, and it writes an `ALLOW FWD` line that
+    names the port and the bridge. It is FORWARD: the DNS lookup and the submit POST are *delivered* to the
+    host, so they die in INPUT and the rule matches nothing. The doctor must read a `route allow` box as
+    missing rules, because that is what it is."""
+    run = stub(**{"ufw status": (0, UFW_ROUTE_ALLOW_ONLY), "net-dumpxml": (0, NET_XML)})
+    checks = check_ufw(run, submit_port=8791)
+    assert [c.state for c in checks] == ["fail", "fail", "fail"], [c.detail for c in checks]
+
+
+def test_the_shell_helper_and_the_doctor_answer_the_firewall_the_same_way():
+    """`deploy/setup.sh` asks `deploy/ufw_rule.sh` before it adds a rule; the doctor asks
+    `app.doctor_host._rule_present`. Two implementations of one rule, so they are fed the same captured
+    output here and any disagreement fails — a shell grep and a Python matcher drifting apart is how a
+    re-run of setup.sh offers to add a firewall rule that is already there."""
+    import subprocess
+    from pathlib import Path
+
+    helper = Path(__file__).resolve().parents[2] / "deploy" / "ufw_rule.sh"
+    for shape in (UFW_PLAIN_STATUS, UFW_VERBOSE_STATUS, UFW_ROUTE_ALLOW_ONLY, UFW_WITHOUT_RULES):
+        lines = shape.splitlines()
+        for port, proto, iface, dest in (
+            (53, "udp", "virbr0", ""),
+            (53, "tcp", "virbr0", "192.168.122.1"),
+            (53, "udp", "virbr0", "10.0.0.1"),
+            (8791, "tcp", "virbr0", "192.168.122.1"),
+            (8791, "tcp", "virbr0", "172.17.0.1"),
+            (8791, "tcp", "br0", ""),
+            (22, "tcp", "virbr0", ""),
+        ):
+            want = _rule_present(lines, port, iface, proto, dest or None)
+            argv = [str(helper), "--port", str(port), "--proto", proto, "--iface", iface]
+            if dest:
+                argv += ["--dest", dest]
+            got = subprocess.run(argv, input=shape, capture_output=True, text=True)
+            assert got.returncode in (0, 1), got.stderr
+            assert (got.returncode == 0) is want, (
+                f"{helper.name} and _rule_present disagree on {port}/{proto} {iface} -> {dest or 'any'}"
+                f" (shell={got.returncode}, doctor={want})"
+            )
 
 
 # --- who owns the state ------------------------------------------------------
