@@ -8,6 +8,8 @@ and a submitted payload that becomes chapters + queued work or a loud rejection.
 
 from __future__ import annotations
 
+import tempfile
+
 import httpx
 import pytest
 
@@ -15,6 +17,7 @@ from app import jobs, repo
 from app.doctor import check_agent_router, check_allowlist, check_vm, check_vm_firewall
 from app.env import Config
 from app.llm import Provider
+from app.pipeline import anomaly
 from app.vm_client import VMClient, VMError
 from app.worker import Worker
 
@@ -241,6 +244,124 @@ def test_site_change_parks_the_chapter_instead_of_guessing(db, store, vm, vm_cli
     assert "anomaly" in (repo.get_novel(db, novel_id)["error"] or "")
     types = [r["type"] for r in db.recent_events(50, novel_id)]
     assert "anomaly" in types, "the park is in the log the UI reads"
+
+
+def _submit(submit_server, novel_id, *, title, author="示例作者", number=1):
+    """One chapter home from the guest, posted the way the guest really posts it.
+
+    Direct to the listener rather than through a dispatch, because what these tests are about is what
+    ingest *does* with the site's own claim about the book - and that claim has to differ from the one
+    the novel was created with, which no honest mock-site fault produces.
+    """
+    body = {
+        "novel_id": novel_id,
+        "adapter": "shape_a@1.0.0",
+        "mode": "chapters",
+        "meta": {
+            "title": title,
+            "author": author,
+            "chapters_list": [{"number": number, "title": f"第{number}章"}],
+        },
+        "chapters": [
+            {
+                "number": number,
+                "title": f"第{number}章",
+                "url": f"http://127.0.0.1/read/27965/{number + 1}.html",
+                "text": f"第{number}章 " + "示例正文。" * 30,
+            }
+        ],
+    }
+    r = httpx.post(
+        f"{submit_server.base_url}/machine/scrape",
+        json=body,
+        headers={"authorization": "Bearer vm-token"},
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a_site_that_turns_out_to_be_a_different_novel_is_flagged(db, store, submit_server):
+    """`specs.md`'s third site glitch: "suddenly giving a totally different novel".
+
+    The comparison has to happen where a submit lands, because that is the only moment the site's own
+    claim is in the same room as the row - and `set_novel_meta` overwrites title and author from it, so
+    this used to be a book renaming itself on the library card with no event and nothing to look at.
+    """
+    novel_id = repo.create_novel(db, "http://127.0.0.1/read/27965/", title="例书", author="示例作者")
+
+    out = _submit(submit_server, novel_id, title="别的小说", author="别的作者")
+
+    assert {"title_changed", "author_changed"} <= {a["kind"] for a in out["anomalies"]}, out["anomalies"]
+    row = repo.get_novel(db, novel_id)
+    assert anomaly.classify(row["error"]) == "flag", row["error"]
+    assert row["title"] == "别的小说", "the site's title is still stored; the flag is what makes it visible"
+    assert "anomaly" in [r["type"] for r in db.recent_events(50, novel_id)], "the UI reads the event log"
+
+
+def test_a_title_that_grew_a_completion_suffix_is_not_a_swapped_novel(db, store, submit_server):
+    """Sites append 完结 to the same book. A check that lights up for that is a flag nobody reads twice."""
+    novel_id = repo.create_novel(db, "http://127.0.0.1/read/27965/", title="例书", author="示例作者")
+
+    out = _submit(submit_server, novel_id, title="例书（完结）")
+
+    assert out["anomalies"] == [], out["anomalies"]
+    assert repo.get_novel(db, novel_id)["error"] is None
+
+
+def test_a_flag_a_later_visit_supersedes_comes_off_the_novel(db, store, submit_server):
+    """`novels.error` must be forgettable, or the library card is red forever.
+
+    One flag on visit one - here a swapped title, anywhere else a site whose index carries bonus chapter
+    numbers - used to be reported as a broken book through the rest of its life, including the two
+    hundred clean chapters after it. The badge is on the screen `specs.md` asks for, so a permanent one
+    teaches the operator to ignore the badge.
+    """
+    novel_id = repo.create_novel(db, "http://127.0.0.1/read/27965/", title="例书", author="示例作者")
+
+    _submit(submit_server, novel_id, title="别的小说", number=1)
+    assert anomaly.classify(repo.get_novel(db, novel_id)["error"]) == "flag"
+
+    _submit(submit_server, novel_id, title="别的小说", number=2)  # agrees with the row now: a clean visit
+    assert repo.get_novel(db, novel_id)["error"] is None, "the flag is off, and the card says so"
+
+
+def test_a_clean_visit_never_forgets_a_failure_it_did_not_cause(db, store, submit_server):
+    """The clear is limited to notes the anomaly module wrote, and this is why.
+
+    The same column carries the adapter pipeline's failures and the blocked-site reason. A scrape that
+    happens to succeed says nothing about either, and wiping the sentence that explains a parked novel
+    would be a worse bug than the stale flag the test above fixes.
+    """
+    novel_id = repo.create_novel(db, "http://127.0.0.1/read/27965/", title="例书", author="示例作者")
+    _submit(submit_server, novel_id, title="例书", number=1)
+    repo.set_novel_state(db, novel_id, "failed", error="adapter pipeline: the drafter returned nothing")
+
+    _submit(submit_server, novel_id, title="例书", number=2)
+
+    row = repo.get_novel(db, novel_id)
+    assert anomaly.classify(row["error"]) == "failure"
+    assert "drafter returned nothing" in row["error"]
+
+
+def test_set_novel_state_can_clear_a_reason_it_is_asked_to_clear():
+    """`error=None` means "say nothing", which under coalesce *keeps* the old reason.
+
+    One caller on a success path passed `error=None` meaning the opposite, and no test noticed, because
+    the assertion nobody writes is the one about the absence of a stale error.
+    """
+    from app.db import DB
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = DB.open(f"{tmp}/p.sqlite3")
+        try:
+            nid = repo.create_novel(db, "http://127.0.0.1/x", title="例书")
+            repo.set_novel_state(db, nid, "failed", error="the adapter refused")
+            repo.set_novel_state(db, nid, "queued", progress="still queued")
+            assert "refused" in repo.get_novel(db, nid)["error"], "a bare state change keeps the reason"
+            repo.set_novel_state(db, nid, "queued", clear_error=True)
+            assert repo.get_novel(db, nid)["error"] is None
+        finally:
+            db.conn.close()
 
 
 # --- the submit listener's own gate ----------------------------------------
@@ -519,10 +640,19 @@ def test_the_doctor_asks_whether_the_guest_can_reach_the_router(db, vm, vm_clien
     moved = check_agent_router(Provider(base_url="https://other.example/v1", model="m"), vm_client)
     assert moved.state == "warn" and "still confined" in moved.detail
 
-    # pushed, but nothing reinstalled the rules: the file is intent, the ruleset is fact
-    vm.router_exception["port"] = 9999
+    # pushed, but nothing reinstalled the rules: the file is intent, the ruleset is fact. The window
+    # between them is real on a booted box (`armarium-nft.path` wakes a root unit after the write
+    # answers) and the mock can hold it open, so the check is tested against the shape rather than
+    # against a hand-edited internal.
+    vm.router_lag_s = 600.0
+    vm_client.push_router("router.example", ["198.51.100.9"], 9999)
     stale = check_agent_router(Provider(base_url="https://router.example:9999/v1", model="m"), vm_client)
-    assert stale.state == "ok", "the guest was told that port and the firewall agrees"
+    assert stale.state == "warn" and "not" in stale.detail.lower(), stale.detail
+    assert "armarium-nft" in stale.detail, "and it names the unit to go look at: " + stale.detail
+    vm.router_lag_s = 0.0
+    caught_up = check_agent_router(Provider(base_url="https://router.example:9999/v1", model="m"), vm_client)
+    assert caught_up.state == "ok", caught_up.detail
+    vm_client.push_router("router.example", ["203.0.113.7"], 443)
     vm.router_exception = None
     assert check_agent_router(provider, vm_client).state == "warn"
     assert check_agent_router(provider, None).state == "skip"

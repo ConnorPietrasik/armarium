@@ -174,6 +174,61 @@ PY
 # So: if the decision in the file is the decision already installed, there is nothing to do, and
 # the reload requests are consumed as satisfied rather than re-run. Only for a push: the boot-time
 # install must never skip, whatever a stale /run might claim.
+#
+# `nft_finish` is what consumes a request, and every exit from this unit goes through it rather than
+# a bare `rm` of the request glob. Why it exists is in its own comment.
+router_file_sha() {
+  # The digest of the decision on disk *right now*, or empty when there is none. The same formula the
+  # app and the doctor use (`app.scrape_contract.router_sha256`): two formulas would mean "is this box
+  # current?" depends on who is asking, which is the allowlist-drift bug in a different costume.
+  [[ -s $ROUTER_FILE ]] || return 0
+  PYTHONPATH=/opt/armarium /usr/bin/python - "$ROUTER_FILE" <<'PY' 2>/dev/null || true
+import ipaddress, json, sys
+from app.scrape_contract import router_sha256
+
+raw = json.load(open(sys.argv[1], encoding="utf-8"))
+addrs = [str(ipaddress.ip_address(a)) for a in raw.get("addrs") or []]
+print(router_sha256(raw.get("host"), addrs, int(raw.get("port") or 443)) if addrs else "")
+PY
+}
+
+nft_finish() {
+  # $1: the digest this pass installed ("" when there was no decision to install at all).
+  local installed="${1:-}" now want r
+  now="$(router_file_sha)"
+  if [[ -z $installed ]]; then
+    # Nothing to honour at all (no file, or an unreadable one): disarm. A request this box can never
+    # satisfy would re-arm the path unit forever, and a unit started too often is the failure that
+    # used to leave every later push ignored for the rest of the boot.
+    rm -f /var/lib/armarium/router-exception.*.req 2>/dev/null || true
+    return 0
+  fi
+  # A request only still means something if it names the decision just installed or the decision now
+  # on disk. Anything older describes a decision this box has already been told to forget.
+  want="${now:-$installed}"
+  for r in /var/lib/armarium/router-exception.*.req; do
+    [[ -e $r ]] || continue
+    [[ "$r" == *".${want:0:12}.req" ]] || rm -f "$r" 2>/dev/null || true
+  done
+  if [[ -n $now && "$now" != "$installed" ]]; then
+    # The file changed while this pass was installing, so this pass is behind. Run again while there is
+    # budget; when there is none, LEAVE the request armed instead of deleting it: `PathExistsGlob=`
+    # true re-arms `armarium-nft.path`, so a later activation catches up. What this replaces deleted
+    # every request unconditionally, which is how a guest ended up with the firewall open to the
+    # *previous* router and nothing left that intended to fix it — measured on a live guest on
+    # 2026-12-09: two of four pushes lost, permanently, until the unit was restarted by hand.
+    if [[ ${ARMARIUM_NFT_PASS:-1} -lt 8 ]]; then
+      echo "armarium-nft: a newer push arrived during this install, running again"
+      ARMARIUM_NFT_PASS=$(( ${ARMARIUM_NFT_PASS:-1} + 1 )) exec "${BASH_SOURCE[0]}" || true
+    fi
+    echo "armarium-nft: still behind the pushed decision, leaving it armed for the next activation"
+    return 0
+  fi
+  # Caught up: make the watched glob false again, so the next push is a fresh transition rather than a
+  # condition that has been true since boot.
+  rm -f /var/lib/armarium/router-exception.*.req 2>/dev/null || true
+}
+
 if [[ ${ARMARIUM_NFT_REASON:-} == push && -n $ROUTER_SHA && -r $STATE_DIR/firewall-state.json ]]; then
   INSTALLED_SHA="$(/usr/bin/python - "$STATE_DIR/firewall-state.json" <<'PY' 2>/dev/null
 import json, sys
@@ -181,7 +236,7 @@ print(json.load(open(sys.argv[1], encoding="utf-8")).get("egress", {}).get("rout
 PY
   )" || INSTALLED_SHA=""
   if [[ -n $INSTALLED_SHA && $INSTALLED_SHA == "$ROUTER_SHA" ]]; then
-    rm -f /var/lib/armarium/router-exception.*.req 2>/dev/null || true
+    nft_finish "$ROUTER_SHA"
     echo "armarium-nft: router exception $ROUTER_HOST already installed, nothing to do"
     exit 0
   fi
@@ -359,12 +414,21 @@ chown root:armarium "$STATE_DIR/firewall-state.json"
 /usr/bin/python -m json.tool "$STATE_DIR/firewall-state.json" >/dev/null 2>&1 \
   || echo "armarium-nft: WARNING: wrote an unreadable state file at $STATE_DIR/firewall-state.json" >&2
 
-# Consume the reload requests. `armarium-nft.path` watches a glob of these, and the agent
-# leaves one per distinct router exception because systemd's PathChanged= watches a file's inode
-# and a replaced file stops being watched. Deleting them here is what makes the glob go false
-# again, so the next push is a fresh transition instead of a condition that has been true since
-# boot. After the install, deliberately: a request that arrived while this was running describes
-# a newer file and would be honoured by the next run, not thrown away.
-rm -f /var/lib/armarium/router-exception.*.req 2>/dev/null || true
+# Consume the reload requests, and only the ones this pass can honour.
+#
+# `armarium-nft.path` watches a glob of these, and the agent leaves one per distinct router
+# exception (named for its digest) because systemd's PathChanged= watches a file's inode and a
+# replaced file stops being watched. Deleting the one just installed is what makes the glob go
+# false again, so the next push is a fresh transition instead of a condition true since boot.
+#
+# What must never be deleted is a request for a digest this pass did not install. This unit reads
+# `router-exception.json` once, near the top; a push that lands while the install is in flight
+# writes a newer file and its own request, and the bare `rm -f …*.req` this line replaces deleted
+# *that* request too. Measured on a live guest on 2026-12-09: push router A, then router B a fifth of
+# a second later, and the ruleset kept A while the file said B — permanently, because the app has
+# no reason to push a decision it believes is installed. The box then runs with a firewall hole open
+# to the *previous* router and closed to the current one: every model call times out, and the only
+# thing that says so is a digest comparison this repo did not have until the same day.
+nft_finish "$ROUTER_SHA"
 
 echo "armarium-nft: installed (egress: proxy uid $PROXY_UID on ${EGRESS_PORTS// /}, router uid ""$AGENT_UID -> $ROUTER_STATE, submit to $SUBMIT_HOST:$SUBMIT_PORT, dns to $GATEWAY, everything else dropped)"

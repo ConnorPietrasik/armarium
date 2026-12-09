@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -49,7 +50,7 @@ from app.pacing import Pacer
 # VM behind the checkout?" that the operator can see without root. 1.2.1: the scrape handler
 # honours `budget_s` (a visit stops inside its own time budget instead of running past the
 # app's patience) and a site that never answered is no longer reported as one that refused us.
-AGENT_VERSION = "1.5.0"  # 1.5: models.json declares the model's window and output limit
+AGENT_VERSION = "1.6.0"  # 1.6: the agent's env is an allowlist, and old failed runs are swept from tmpfs
 FIREWALL_UNIT = "armarium-nft.service"
 # The key's name in `/etc/armarium/guest.env`, and the *literal* placeholder the committed
 # `models.json.in` carries for pi to expand. The runner substitutes the base URL and the model and
@@ -57,6 +58,21 @@ FIREWALL_UNIT = "armarium-nft.service"
 # and the text it is translating was written by whoever runs the novel site.
 KEY_PLACEHOLDER = "$ARMARIUM_LLM_API_KEY"
 KEY_ENV = "ARMARIUM_LLM_API_KEY"
+#: The environment a `pi` run is spawned with: an allowlist, never this process's environment.
+#: This box's own environment comes from `/etc/armarium/guest.env` and carries
+#: `ARMARIUM_SUBMIT_TOKEN` — the one credential that may post into the app's machine listener — and
+#: every `pi` run is a process full of model-controlled code reading hostile text, whose tool list
+#: includes `read`, which is every thing it takes to open `/proc/self/environ`. The agent has no use
+#: for that token: it does not submit, this process posts the answer home after the run. Servitor's
+#: launcher makes the same cut for the same reason ("env is an explicit allowlist, never the app's
+#: inherited environment"), and `test_guest_runner` proves the machine token never arrives.
+PI_ENV_NAMES = ("PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME", "SHELL", "TERM")
+#: How many failed runs keep their evidence in `/var/lib/armarium` before the next run sweeps the
+#: older ones. A run that died leaves its work directory, its `models.json` and its event stream
+#: behind on purpose — "pi exited 1" is not a diagnosis — but that path is tmpfs, so the keeps are
+#: RAM, and a long night of failures is a guest that OOM-kills its own next run and reports it as a
+#: failed job with nothing in the UI naming memory as the cause.
+KEEP_FAILED_RUNS = 3
 # The two names `agent-config/models.json.in` carries for the runner to fill in per run: the base URL
 # and the model are the app's settings, not facts about this build, so they arrive in the job. Named
 # by concatenation, not as literals: the env gate reads every `ARMARIUM_*` word in this tree and asks
@@ -164,6 +180,10 @@ class Guest:
     api_key: str = ""
     #: one run at a time: `pi` is the heaviest thing in this box and `MemoryMax` is sized for it
     agent_concurrency: int = 1
+    #: Names added to the spawn env beyond `PI_ENV_NAMES`. Production passes nothing; the offline fake
+    #: `pi` needs two, and the allowlist means a test may no longer reach into a run by editing its own
+    #: environment — which is the point of having one.
+    pi_env_extra: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.state_dir = Path(self.state_dir)
@@ -288,6 +308,18 @@ class Guest:
         # changed on every push would ask the firewall to reinstall rules it had just installed.
         digest = scrape_contract.router_sha256(host, literals, port)
         with self._lock:
+            # The digest of what this box was told *before* this push, so "the provider moved" is a fact
+            # the app can log. `push_router` has always asked for `changed` and no guest ever sent it, so
+            # a router change left no line anywhere in the app's own event log.
+            before = (
+                scrape_contract.router_sha256(
+                    str(self.router.get("host") or ""),
+                    [str(a) for a in self.router.get("addrs") or []],
+                    int(self.router.get("port") or 0),
+                )
+                if self.router and self.router.get("addrs")
+                else ""
+            )
             try:
                 self.router_conf.parent.mkdir(parents=True, exist_ok=True)
                 _atomic_write(self.router_conf, payload)
@@ -306,6 +338,7 @@ class Guest:
         return {
             "applied": {"host": host, "addrs": literals, "port": port},
             "sha256": digest,
+            "changed": digest != before,
             "in_effect": self.firewall_state().get("egress", {}).get("router_exception", "unknown"),
             "restart": False,
         }
@@ -606,6 +639,14 @@ class Guest:
         role = str(payload.get("role") or "")
         self._agent_slots.acquire()
         try:
+            # Before this run needs its own room: the tmpfs a failed run left behind is memory, and the
+            # OOM killer does not explain itself in the queue. The bound is the run's own timeout times
+            # two, so a slow run in flight on another slot is never swept as debris.
+            try:
+                bound = float(payload.get("timeout_s") or translate_contract.DEFAULT_TIMEOUT_S) or 0.0
+            except (TypeError, ValueError):
+                bound = 0.0
+            self._prune_kept_runs(max(bound, 0.0) * 2)
             started = time.time()
             run = self._agent_run(job_id, payload)
         finally:
@@ -631,14 +672,59 @@ class Guest:
         }
 
     def pi_env(self, work: Path) -> dict[str, str]:
-        """The environment `pi` inherits: the key, a home inside the disposable run directory, and a
-        `PYTHONPATH` pointing at the tree this image installed.
+        """The environment `pi` is spawned with: an allowlist, the key, a home inside the disposable run
+        directory, and a `PYTHONPATH` pointing at the tree this image installed.
+
+        Never `**os.environ`: see `PI_ENV_NAMES`. Anything this box was started with would otherwise be
+        readable by a process whose prompt is somebody else's web page.
 
         The install root is `env.GUEST_REPO`, not a string here: the same path is written into
         `guest.env`, into the units and into this process's `sys.path` by the build, and a second copy
         in Python is how a rebuilt image keeps running an agent against a tree that is no longer there.
         """
-        return {**os.environ, KEY_ENV: self.api_key, "HOME": str(work), "PYTHONPATH": env.GUEST_REPO}
+        spawn = {k: v for k, v in os.environ.items() if k in PI_ENV_NAMES}
+        for name, value in (self.pi_env_extra or {}).items():
+            spawn[str(name)] = str(value)
+        spawn.update({KEY_ENV: self.api_key, "HOME": str(work), "PYTHONPATH": env.GUEST_REPO})
+        return spawn
+
+    def _prune_kept_runs(self, protect_s: float) -> int:
+        """Sweep the evidence of old failed runs; see `KEEP_FAILED_RUNS`. Returns what it deleted.
+
+        Three directories, newest first, each allowed to keep `KEEP_FAILED_RUNS` of its own; anything
+        written inside `protect_s` is left alone whatever its age, because a run in flight is not debris
+        and with `ARMARIUM_GUEST_CONCURRENCY` above 1 there can be one. A directory that cannot be
+        removed is not worth failing a run over, so it is counted and left.
+        """
+        buckets = [self.jobs_dir, self.agent_root, self.state_dir]
+        pruned = 0
+        cutoff = time.time() - max(protect_s, 0.0)
+
+        def mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        for d in buckets:
+            try:
+                entries = [
+                    p
+                    for p in d.iterdir()
+                    if p.is_dir() and (d != self.state_dir or p.name.startswith("events."))
+                ]
+            except OSError:
+                continue
+            entries.sort(key=mtime, reverse=True)
+            for old in entries[KEEP_FAILED_RUNS:]:
+                if mtime(old) > cutoff:
+                    continue
+                shutil.rmtree(old, ignore_errors=True)
+                if not old.exists():
+                    pruned += 1
+        if pruned:
+            self._log("armarium-agent", f"swept {pruned} kept run directory(ies) out of tmpfs")
+        return pruned
 
     def _agent_run(self, job_id: str, payload: dict) -> dict:
         """The run itself, one slot held. Refusals leave a dict; nothing here retries."""

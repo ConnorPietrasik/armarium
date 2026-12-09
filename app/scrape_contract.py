@@ -74,6 +74,25 @@ def router_sha256(host: str, addrs: object, port: int) -> str:
     ).hexdigest()
 
 
+def installed_router_sha(healthz: object) -> str:
+    """The digest of the router exception this guest's **ruleset** holds, from a `/guest/healthz` body.
+
+    Not `agents.router_sha256`, which is the digest of the *file the app pushed*: that is intent, and it
+    is written by the same request that asks a `path` unit to reinstall the rules. The number here is
+    written by the root-run installer out of what `nft` accepted, so it is the only field on that page
+    that can answer "is the hole actually open yet" — which is the question a dispatch is about to bet a
+    model run on, and the question `vm_agent_router` is supposed to answer.
+
+    Empty means the box does not report it: an image built before the installer recorded a digest. An
+    empty string is deliberately distinguishable from a mismatch, because "this guest is old" and "this
+    guest is lying" want different sentences, and the first is a rebuild while the second is a bug.
+    """
+    if not isinstance(healthz, dict):
+        return ""
+    egress = ((healthz.get("firewall") or {}).get("egress") or {})
+    return str(egress.get("router_sha256") or "").strip().lower()
+
+
 def host_of(url: str) -> str:
     return (urlparse(url or "").hostname or "").lower()
 

@@ -18,7 +18,7 @@ import re
 import httpx
 import pytest
 
-from app import agent_config, agent_result, jobs, repo, translate_contract
+from app import agent_config, agent_dispatch, agent_result, jobs, repo, translate_contract
 from app.api.submit import create_submit_app
 from app.db import DB
 from app.library import for_novel, sync
@@ -520,6 +520,49 @@ def test_the_dispatch_pushes_the_router_exception_it_needs(agents):
     _run(agents)
     installed = agents["vm"].installed_router()
     assert ROUTER_HOST in str(installed) and ROUTER_IP in str(installed), installed
+
+
+def test_the_dispatch_waits_for_the_ruleset_before_it_spends_a_run(agents):
+    """`POST /guest/router` answers when the *file* is written; the ruleset arrives a unit start later.
+
+    That window is where the first chapter after every guest reboot used to land: `pi` starts, every
+    model call times out, and the operator reads "the model is down" about a box whose firewall had not
+    caught up yet. The mock used to install synchronously, which is why 600 tests never saw it.
+    """
+    vm = agents["vm"]
+    _good(agents)
+    vm.router_exception = None
+    vm.router_installed = None
+    vm.router_lag_s = 0.25  # the `path` unit takes a moment; this is that moment
+    out = _run(agents)
+    assert len(vm.translate_jobs) == 1, f"a box that installs 0.25s late was refused anyway: {out!r}"
+    assert not any("armarium-nft" in str(o) for o in out), out
+    assert vm.pushed_router_sha() == vm.installed_router_sha()
+
+
+def test_a_firewall_that_never_installs_refuses_the_run_and_keeps_the_chapter_queued(agents, monkeypatch):
+    """Never-installed is a broken unit, not a bad chapter: refuse before the spend, park nothing."""
+    vm = agents["vm"]
+    vm.router_exception = None
+    vm.router_installed = None
+    vm.router_lag_s = 600.0
+    monkeypatch.setattr(agent_dispatch, "ROUTER_SETTLE_S", 0.2)
+    monkeypatch.setattr(agent_dispatch, "ROUTER_POLL_S", 0.02)
+
+    _run(agents)
+
+    assert vm.translate_jobs == [], "nothing may reach the model from a box that cannot reach the model"
+    row = agents["db"].conn.execute(
+        "select state, last_error, not_before from jobs where type = 'translate'"
+    ).fetchone()
+    assert row["state"] == "ready", f"the chapter was failed or parked instead of waited for: {tuple(row)}"
+    assert "armarium-nft" in str(row["last_error"]), row["last_error"]
+    assert float(row["not_before"] or 0) > repo.now(), "and it waits on a clock, not on the next claim"
+    runs = repo.agent_runs(agents["db"], agents["novel_id"])
+    assert runs and runs[0]["state"] == "refused", runs
+    assert any("armarium-nft" in (e["message"] or "") for e in agents["db"].recent_events(30)), (
+        "and the operations page says which unit to go and look at"
+    )
 
 
 # --- the answer -------------------------------------------------------------

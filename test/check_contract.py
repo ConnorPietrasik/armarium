@@ -340,8 +340,12 @@ def check_no_chat_path(rep: Report) -> None:
     import, one `"chat"` string, one `if provider.runtime == ...`, each of which reads as harmless
     to whoever writes it and re-opens a second way a chapter can be translated.
 
-    So the names are gated, not the intent. `app.llm.LLM.chat()` is allowed to exist — the anomaly
-    continuity probe and the preflight probe use it — but no *role* may be routed through it.
+    So the names are gated, not the intent. `app.llm.LLM.chat()` is allowed to exist — the doctor's
+    router probe uses it — but no *role* may be routed through it, and nothing else may ask a model a
+    question on the cheap. An anomaly check that wanted a model's opinion used to be an approved
+    exception here, and it was deleted for having no caller: the only place a scrape result is turned
+    into state is the submit listener, which by rule 2 may not touch the model at all, and `specs.md`'
+    "suddenly a different novel" is caught deterministically at ingest instead.
     """
     offenders: list[str] = []
     for path in source_files():
@@ -354,7 +358,7 @@ def check_no_chat_path(rep: Report) -> None:
                 continue
             if "runtime" in line and ("chat" in line or "uses_agents" in line):
                 offenders.append(f"{rel}:{line_no}")
-            elif ".chat(" in line and "anomaly" not in rel and "doctor" not in rel:
+            elif ".chat(" in line and "doctor" not in rel:
                 offenders.append(f"{rel}:{line_no} (a role dispatched by completion)")
     if offenders:
         rep.fail("no chat path", "a completion-routed role is back: " + ", ".join(offenders[:6]))
@@ -416,6 +420,36 @@ def committed_files() -> set[str]:
     except OSError, subprocess.TimeoutExpired:
         return set()
     return set(out.stdout.split()) if out.returncode == 0 else set()
+
+
+def check_shell_syntax(rep: Report) -> None:
+    """`bash -n` every shell file in the repo, the way `check_syntax` compiles every Python file.
+
+    A deploy script is the only thing standing between a typo and a server, and these files are run
+    by systemd and by `sudo` — the one gate here that read them only read their *text* (`source`,
+    `constraints.txt`), so a script whose syntax broke at the last edit reached `make check` green.
+    The bug that prompted this was a comment line whose `#` was missing: it parsed as a command, so
+    the unit would have died at that line with `set -e` — on the box, in the firewall unit, at boot.
+    """
+    broken: list[str] = []
+    checked = 0
+    for path in sorted(ROOT.rglob("*.sh")):
+        if any(p in path.parts for p in (".git", ".venv", "__pycache__", "node_modules")):
+            continue
+        checked += 1
+        try:
+            proc = subprocess.run(
+                ["bash", "-n", str(path)], capture_output=True, text=True, timeout=30, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:  # no bash here is a skipped gate, not a failure
+            rep.ok("shell syntax", f"bash unavailable ({e.__class__.__name__}): {checked} script(s) unchecked")
+            return
+        if proc.returncode != 0:
+            broken.append(f"{path.relative_to(ROOT)}: {proc.stderr.strip().splitlines()[-1:]}")
+    if broken:
+        rep.fail("shell syntax", "; ".join(broken))
+    else:
+        rep.ok("shell syntax", f"{checked} shell script(s) parse")
 
 
 def check_internal_namespace(rep: Report) -> None:
@@ -719,6 +753,7 @@ def main() -> int:
     check_guest_contract(rep)
     check_frontend(rep)
     check_ui_api_wiring(rep)
+    check_shell_syntax(rep)
     check_internal_namespace(rep)
     if rep.failures:
         print(f"\n{len(rep.failures)} gate(s) failed")

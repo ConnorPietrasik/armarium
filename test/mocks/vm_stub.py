@@ -57,6 +57,15 @@ class MockVM:
         # what the app pushed as the model-router exception. Same shape as the real guest's
         # /var/lib/armarium/router-exception.json, because the mock is the contract.
         self.router_exception: dict | None = None
+        # What the *ruleset* holds, as opposed to what was pushed. On the real box these are written by
+        # two different processes: the agent writes the file, and `armarium-nft.path` wakes a root-run
+        # unit that installs the rules and records the digest it installed. So for a moment after every
+        # push the file says one thing and `nft` says another — and the mock used to collapse them, which
+        # is how every offline test saw a firewall that catches up instantly and nobody noticed that the
+        # app dispatches a model run into that window. `router_lag_s` is that window; 0 keeps the old
+        # behaviour, and the test that cares about the window sets it.
+        self.router_installed: dict | None = None
+        self.router_lag_s = 0.0
         # what the guest has loaded, by digest: health reports this and the app compares it to what the
         # store says should be there, so a push that never landed cannot look like a push that did
         # what the adapter pipeline asked this box to do, counted: an evidence pass is a walk over
@@ -129,6 +138,17 @@ class MockVM:
     def allowlist_sha256(self) -> str:
         return scrape_contract.allowlist_sha256(self.allowlist)
 
+    def _settle_router(self) -> None:
+        """Install a pushed exception once the reload lag has passed — the path unit, in miniature."""
+        pushed = self.router_exception
+        if not pushed or pushed is self.router_installed:
+            return
+        if time.monotonic() - float(pushed.get("pushed_mono") or 0.0) >= self.router_lag_s:
+            # A copy, not an alias: a test that edits the pushed dict to fake a provider move must not
+            # silently rewrite what the box claims its ruleset holds. Those are the two facts the app
+            # compares, and an alias makes them agree no matter what the box did.
+            self.router_installed = {**pushed, "addrs": list(pushed["addrs"])}
+
     def firewall(self) -> dict:
         """What the real guest reports about its own nftables: the doctor reads this and
         never trusts the guest to claim it without the counters."""
@@ -148,9 +168,13 @@ class MockVM:
                 # mock has no /etc/hosts, so it reports the pin it *would* have installed — same
                 # shape, so a caller that reads it does not work against the mock and blind
                 # against the guest.
+                # A digest, so the app compares a number instead of parsing the sentence above — and
+                # empty when the box has never installed one, which is the answer that lets
+                # `vm_agent_router` and `agent_dispatch` tell "not yet" from "not this one".
+                "router_sha256": self.installed_router_sha(),
                 "hosts_pin": (
-                    f"{self.router_exception['host']} -> {', '.join(self.router_exception['addrs'])}"
-                    if self.router_exception
+                    f"{self.router_installed['host']} -> {', '.join(self.router_installed['addrs'])}"
+                    if self.router_installed
                     else "none"
                 ),
                 "app_exception": "172.17.0.4:8791",
@@ -159,6 +183,7 @@ class MockVM:
         }
 
     def router_state(self) -> dict:
+        """Intent: what this box was *told*, not what `nft` installed. See `installed_router`."""
         if not self.router_exception:
             return {"pushed": False}
         e = self.router_exception
@@ -171,10 +196,26 @@ class MockVM:
         }
 
     def installed_router(self) -> str:
-        if not self.router_exception:
+        self._settle_router()
+        if not self.router_installed:
             return "none"
-        e = self.router_exception
+        e = self.router_installed
         return f"{e['port']} to {','.join(e['addrs'])} ({e['host']})"
+
+    def installed_router_sha(self) -> str:
+        """`router_sha256` of what the ruleset holds — see `scrape_contract.installed_router_sha`."""
+        self._settle_router()
+        e = self.router_installed
+        if not e:
+            return ""
+        return scrape_contract.router_sha256(e["host"], e["addrs"], e["port"])
+
+    def pushed_router_sha(self) -> str:
+        """`router_sha256` of what the app *told* this box, which is the other half of the comparison."""
+        e = self.router_exception
+        if not e:
+            return ""
+        return scrape_contract.router_sha256(e["host"], e["addrs"], e["port"])
 
     def apply_router(self, host: str, addrs: list, port: int = 443, note: str = "") -> dict:
         """Same validation as the real agent: literal addresses only, one port, one named host."""
@@ -190,12 +231,15 @@ class MockVM:
         if not addrs:
             raise ValueError("no addresses: the app resolves the router and pushes numbers")
         literals = [str(ipaddress.ip_address(str(a).strip())) for a in addrs]
+        digest = scrape_contract.router_sha256(host, literals, port)
+        before = self.pushed_router_sha()
         self.router_exception = {
             "host": host,
             "addrs": literals,
             "port": port,
             "note": note,
             "pushed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "pushed_mono": time.monotonic(),
         }
         self.journal.append(
             {
@@ -208,9 +252,11 @@ class MockVM:
             "applied": {"host": host, "addrs": literals, "port": port},
             # The app compares this against its own provider settings; a private formula here is
             # how the allowlist digest drifted for a month. `scrape_contract.router_sha256` owns it.
-            "sha256": scrape_contract.router_sha256(
-                self.router_exception["host"], self.router_exception["addrs"], self.router_exception["port"]
-            ),
+            "sha256": digest,
+            # Same fact the real box reports: without it the app's "the provider moved" line never fires.
+            "changed": digest != before,
+            # What the ruleset says *at this instant* — which on the real box is the reload that has not
+            # happened yet, so a caller that treats this as confirmation is reading intent as fact.
             "in_effect": self.installed_router(),
             "restart": False,
         }
@@ -750,6 +796,15 @@ class _Handler(BaseHTTPRequestHandler):
                     "allowlist_sha256": vm.allowlist_sha256,
                     "domains": len(vm.allowlist),
                     "router": vm.router_state(),
+                    # Intent and fact, both, exactly as the real image reports them: `agents.router_sha256`
+                    # is the digest of the file this box was handed, `firewall.egress.router_sha256` the
+                    # digest its installer recorded. A mock that answers only one of the two leaves the
+                    # app's reader written against a field that exists only on a real box.
+                    "agents": {
+                        "router": vm.router_state(),
+                        "router_sha256": vm.pushed_router_sha(),
+                        "runs": len(vm.dispatches),
+                    },
                     "pacer": str(vm.pacer_path),
                     "firewall": vm.firewall(),
                     "adapters": sorted(vm.adapters),
