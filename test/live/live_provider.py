@@ -40,7 +40,7 @@ def _db_provider() -> dict | None:
         return None
     try:
         value = json.loads(row[0])
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     return value if isinstance(value, dict) else None
 

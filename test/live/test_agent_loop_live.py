@@ -12,25 +12,18 @@ import pytest
 
 pytestmark = [
     pytest.mark.live,
-    pytest.mark.skipif(
-        os.environ.get("ARMARIUM_LIVE") != "1", reason="set ARMARIUM_LIVE=1 to drive the real guest"
-    ),
+    pytest.mark.skipif(os.environ.get("ARMARIUM_LIVE") != "1", reason="set ARMARIUM_LIVE=1 to drive the real guest"),
 ]
 
 CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
-SOURCE = (
-    "第一章 山门\n\n"
-    "青云宗的山门在云上，风很大。\n\n"
-    "明野站了很久，还是没有上去。他袖中那枚青玉佩忽然发烫起来，烫得他几乎要叫出声来。"
-)
+SOURCE = "第一章 山门\n\n青云宗的山门在云上，风很大。\n\n明野站了很久，还是没有上去。他袖中那枚青玉佩忽然发烫起来，烫得他几乎要叫出声来。"
 ORG_NAME = (
     "---\nterm: 青云宗\nkind: org\ntarget: Qingyun Sect\naliases: [青云门]\n"
     'literal: "blue cloud sect"\n---\n\n'
     "## note\n\nThe protagonist's sect; its gate sits above the clouds.\n"
 )
 FILE_NAME = (
-    "---\nterm: 明野\nkind: person\ngender: male\ntarget: Ming Ye\n---\n\n"
-    "## who\n\nA young man standing outside that gate, not going up.\n"
+    "---\nterm: 明野\nkind: person\ngender: male\ntarget: Ming Ye\n---\n\n## who\n\nA young man standing outside that gate, not going up.\n"
 )
 LIBRARIAN_DEADLINE_S = 420
 DEADLINE_S = float(os.environ.get("ARMARIUM_LIVE_LOOP_DEADLINE_S", 2400))
@@ -122,9 +115,7 @@ def live(tmp_path_factory):
             break
         time.sleep(1)
     else:
-        pytest.skip(
-            f"the guest never put {addrs[0]} in its own ruleset: {egress} — no nft unit in this image"
-        )
+        pytest.skip(f"the guest never put {addrs[0]} in its own ruleset: {egress} — no nft unit in this image")
 
     app = create_submit_app(db, store, token)
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=submit_port, log_level="warning"))
@@ -146,9 +137,7 @@ def live(tmp_path_factory):
         log=lambda m: db.event("worker", m),
     )
 
-    novel_id = repo.create_novel(
-        db, url="https://shape-a.example/read/27965/", adapter_id="shape_a", title="Live loop", state="ready"
-    )
+    novel_id = repo.create_novel(db, url="https://shape-a.example/read/27965/", adapter_id="shape_a", title="Live loop", state="ready")
     chapter_id, _ = repo.upsert_chapter(db, novel_id, number=1, title="第一章", url="/read/27965/2.html")
     _, raw = store.put_raw(novel_id, b"<html>live fixture</html>")
     _, extracted = store.put_text("txt", novel_id, SOURCE)
@@ -161,9 +150,7 @@ def live(tmp_path_factory):
         fetch_metadata={"live": True},
         adapter_version="1.0.0",
     )
-    db.write(
-        "update chapters set current_revision = ?, state = 'ready' where id = ?", (revision_id, chapter_id)
-    )
+    db.write("update chapters set current_revision = ?, state = 'ready' where id = ?", (revision_id, chapter_id))
     library = agent_result.library_for(db, store, novel_id)
     library.ensure()
     for card in (ORG_NAME, FILE_NAME):
@@ -233,12 +220,8 @@ def test_one_chapter_is_translated_reviewed_and_made_final(live):
     runs = [dict(r) for r in db.conn.execute("select * from agent_runs order by dispatched_at").fetchall()]
     assert [r["role"] for r in runs][:2] == ["translator", "reviewer"], runs
     assert all(r["state"] == "done" for r in runs), runs
-    assert all(int(r["tokens_out"] or 0) > 0 for r in runs), [
-        (r["role"], r["tokens_in"], r["tokens_out"]) for r in runs
-    ]
-    assert all(int(r["tokens_in"] or 0) > 0 for r in runs), [
-        (r["role"], r["tokens_in"], r["tokens_out"]) for r in runs
-    ]
+    assert all(int(r["tokens_out"] or 0) > 0 for r in runs), [(r["role"], r["tokens_in"], r["tokens_out"]) for r in runs]
+    assert all(int(r["tokens_in"] or 0) > 0 for r in runs), [(r["role"], r["tokens_in"], r["tokens_out"]) for r in runs]
     for r in runs:
         assert r["events_path"], r
         text = store.text_of(r["events_path"])

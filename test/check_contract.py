@@ -63,9 +63,7 @@ def check_env_names(rep: Report) -> None:
     documented = set(ENV_RE.findall((ROOT / ".env.example").read_text(encoding="utf-8")))
     used = set()
     for path in source_files():
-        used |= {
-            m for m in ENV_RE.findall(path.read_text(encoding="utf-8")) if not m.startswith("ARMARIUM_LIVE")
-        }
+        used |= {m for m in ENV_RE.findall(path.read_text(encoding="utf-8")) if not m.startswith("ARMARIUM_LIVE")}
     live_only = {"ARMARIUM_LIVE"}
     if missing := sorted(used - documented - live_only):
         rep.fail("env names", f"read by code, absent from .env.example: {', '.join(missing)}")
@@ -137,9 +135,7 @@ def check_no_hardcoded_wiring(rep: Report) -> None:
                 if literal not in allowed and literal in text:
                     hits.append(f"{rel}:{node.lineno} {text[:40]!r} — {why}")
     if hits:
-        rep.fail(
-            "wiring literals", "; ".join(hits[:8]) + (f" (+{len(hits) - 8} more)" if len(hits) > 8 else "")
-        )
+        rep.fail("wiring literals", "; ".join(hits[:8]) + (f" (+{len(hits) - 8} more)" if len(hits) > 8 else ""))
     else:
         rep.ok("wiring literals", "no ports, addresses or install paths outside their owners")
 
@@ -148,20 +144,12 @@ def check_no_site_knowledge(rep: Report) -> None:
     """No adapter for a real site and no page of a real site is in this repository."""
     tracked = committed_files()
     site_adapters = sorted(
-        f
-        for f in tracked
-        if f.startswith("adapters/")
-        and Path(f).name not in SHIPPED_ADAPTER_FILES
-        and not f.startswith(EXAMPLES_DIR)
+        f for f in tracked if f.startswith("adapters/") and Path(f).name not in SHIPPED_ADAPTER_FILES and not f.startswith(EXAMPLES_DIR)
     )
     site_pages = sorted(
         f
         for f in tracked
-        if f.startswith("fixtures/")
-        or "/raw/" in f
-        or f.startswith("var/")
-        or f.startswith("store/")
-        or f.endswith(".sqlite3")
+        if f.startswith("fixtures/") or "/raw/" in f or f.startswith("var/") or f.startswith("store/") or f.endswith(".sqlite3")
     )
     if site_adapters:
         rep.fail(
@@ -193,8 +181,7 @@ def check_no_site_knowledge(rep: Report) -> None:
     if bad:
         rep.fail(
             "guest ships no site",
-            f"build.sh installs {', '.join(bad)} into the image — the guest"
-            " gets adapters pushed to it at run time, from the app",
+            f"build.sh installs {', '.join(bad)} into the image — the guest gets adapters pushed to it at run time, from the app",
         )
     else:
         rep.ok("guest ships no site", "the image carries the contract and the loader only")
@@ -227,9 +214,7 @@ def check_reference_adapters(rep: Report) -> None:
             if getattr(instance, a, None) in (None, "", ())
         ]
         missing += [
-            m
-            for m in ("matches", "probe", "chapter", "bulk_links", "bulk", "bulk_chapters")
-            if not callable(getattr(instance, m, None))
+            m for m in ("matches", "probe", "chapter", "bulk_links", "bulk", "bulk_chapters") if not callable(getattr(instance, m, None))
         ]
         if missing:
             rep.fail(f"reference {instance.site_id}", f"contract not satisfied: {', '.join(missing)}")
@@ -256,11 +241,7 @@ def check_role_briefs(rep: Report) -> None:
     if missing:
         rep.fail("role briefs", f"dispatched with no brief: {', '.join(missing)}")
         return
-    thin = sorted(
-        f.name
-        for f in briefs.glob("*.md")
-        if len(f.read_text(encoding="utf-8").strip()) < 400 and f.stem in ROLE_OUTPUTS
-    )
+    thin = sorted(f.name for f in briefs.glob("*.md") if len(f.read_text(encoding="utf-8").strip()) < 400 and f.stem in ROLE_OUTPUTS)
     if thin:
         rep.fail("role briefs", f"stub contracts: {', '.join(thin)}")
         return
@@ -350,13 +331,9 @@ def check_shell_syntax(rep: Report) -> None:
             continue
         checked += 1
         try:
-            proc = subprocess.run(
-                ["bash", "-n", str(path)], capture_output=True, text=True, timeout=30, check=False
-            )
+            proc = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, timeout=30, check=False)
         except (OSError, subprocess.TimeoutExpired) as e:
-            rep.ok(
-                "shell syntax", f"bash unavailable ({e.__class__.__name__}): {checked} script(s) unchecked"
-            )
+            rep.ok("shell syntax", f"bash unavailable ({e.__class__.__name__}): {checked} script(s) unchecked")
             return
         if proc.returncode != 0:
             broken.append(f"{path.relative_to(ROOT)}: {proc.stderr.strip().splitlines()[-1:]}")
@@ -411,8 +388,7 @@ def check_internal_namespace(rep: Report) -> None:
     else:
         rep.ok(
             "traefik placeholders",
-            "only panel-owned tokens, only in the middleware block (a sed target); the route file "
-            "substitutes by hand",
+            "only panel-owned tokens, only in the middleware block (a sed target); the route file substitutes by hand",
         )
 
 
@@ -435,8 +411,7 @@ def check_syntax(rep: Report) -> None:
     else:
         rep.ok(
             "syntax",
-            f"{len([*source_files(), *test_files()]) + len(shells)} project files parse"
-            f" (including {len(shells)} deploy shell scripts)",
+            f"{len([*source_files(), *test_files()]) + len(shells)} project files parse (including {len(shells)} deploy shell scripts)",
         )
 
 
@@ -539,8 +514,7 @@ def check_guest_contract(rep: Report) -> None:
     else:
         rep.ok(
             "guest image",
-            f"pi {pins['pi']['version']} pinned, node installed, "
-            f"{len(roles.get('roles') or {})} agent roles with no shell",
+            f"pi {pins['pi']['version']} pinned, node installed, {len(roles.get('roles') or {})} agent roles with no shell",
         )
 
 
@@ -565,17 +539,13 @@ def check_frontend(rep: Report) -> None:
     stray = re.compile(r"\)\s*\+\s*(?:" + empty + ")")
     strays = [n + 1 for n, line in enumerate(js.splitlines()) if stray.search(line)]
     if strays:
-        rep.fail(
-            "static/", f"element concatenated into a string at line(s) {strays}: pass children as arguments"
-        )
+        rep.fail("static/", f"element concatenated into a string at line(s) {strays}: pass children as arguments")
 
     node = shutil.which("node")
     if not node:
         rep.note("node not on PATH: static/app.js was not syntax-checked")
         return
-    out = subprocess.run(
-        [node, "--check", str(static / "app.js")], capture_output=True, text=True, timeout=60
-    )
+    out = subprocess.run([node, "--check", str(static / "app.js")], capture_output=True, text=True, timeout=60)
     if out.returncode != 0:
         rep.fail("static/", f"app.js does not parse: {out.stderr.strip().splitlines()[:3]}")
         return
@@ -587,9 +557,7 @@ def check_ui_api_wiring(rep: Report) -> None:
     SEGMENT = "__segment__"
     routes: set[str] = set()
     for path in sorted((ROOT / "app" / "api").glob("*.py")):
-        for _, template in re.findall(
-            r'@(?:app|router)\.(get|post|put|delete)\("([^"]+)"', path.read_text(encoding="utf-8")
-        ):
+        for _, template in re.findall(r'@(?:app|router)\.(get|post|put|delete)\("([^"]+)"', path.read_text(encoding="utf-8")):
             if ":path" in template:
                 continue
             routes.add(template)
@@ -597,21 +565,17 @@ def check_ui_api_wiring(rep: Report) -> None:
     js = (ROOT / "static" / "app.js").read_text(encoding="utf-8")
     used = {m.split("?")[0] for m in re.findall(r"[`'\"](/api/[^`'\"]*)[`'\"]", js)}
     browser_on_submit_port = sorted(
-        {m.split("?")[0] for m in re.findall(r"[`'\"](/machine/[^`'\"]*)[`'\"]", js)}
-        | set(re.findall(r"/machine/[a-z_]+", js))
+        {m.split("?")[0] for m in re.findall(r"[`'\"](/machine/[^`'\"]*)[`'\"]", js)} | set(re.findall(r"/machine/[a-z_]+", js))
     )
     if browser_on_submit_port:
         rep.fail(
             "ui wiring",
-            "static/ calls the machine submit listener, which is never browser-facing: "
-            + ", ".join(browser_on_submit_port),
+            "static/ calls the machine submit listener, which is never browser-facing: " + ", ".join(browser_on_submit_port),
         )
         return
 
     def route_pattern(template: str) -> re.Pattern[str]:
-        parts = [
-            r"[^/]+" if part.startswith("{") else re.escape(part) for part in template.strip("/").split("/")
-        ]
+        parts = [r"[^/]+" if part.startswith("{") else re.escape(part) for part in template.strip("/").split("/")]
         return re.compile("^/" + "/".join(parts) + "$")
 
     def matches(url: str) -> bool:
@@ -844,7 +808,8 @@ def check_libvirt_xml_quotes(rep: Report) -> None:
             "shell code matches an XML attribute written with double quotes, and libvirt prints them "
             "single-quoted — a non-matching sed exits 0 with no output, so the caller reports the absence "
             "of a value it only failed to parse (libvirt prints <ip address='192.168.122.1' ...>): "
-            + ", ".join(bad) + " — match ['\"] or [^'\"], or read the kernel (ip -4 addr show <bridge>) "
+            + ", ".join(bad)
+            + " — match ['\"] or [^'\"], or read the kernel (ip -4 addr show <bridge>) "
             "instead of the XML",
         )
     elif not list(deploy.rglob("*.sh")) if deploy.exists() else True:
@@ -872,9 +837,7 @@ def check_panel_fragments(rep: Report) -> None:
                 handle.write(block)
                 tmp = handle.name
             try:
-                proc = subprocess.run(
-                    ["bash", "-n", tmp], capture_output=True, text=True, timeout=30, check=False
-                )
+                proc = subprocess.run(["bash", "-n", tmp], capture_output=True, text=True, timeout=30, check=False)
             except (OSError, subprocess.TimeoutExpired) as e:
                 rep.ok("panel fragments", f"bash unavailable ({e.__class__.__name__}): blocks unchecked")
                 return
@@ -886,8 +849,7 @@ def check_panel_fragments(rep: Report) -> None:
         rep.fail(
             "panel fragments",
             "a shell block an operator is told to paste into the panel does not parse (it is pasted into "
-            "scripts that `make update` runs, one of which rolls the fleet back on a red doctor): "
-            + "; ".join(bad),
+            "scripts that `make update` runs, one of which rolls the fleet back on a red doctor): " + "; ".join(bad),
         )
     else:
         rep.ok("panel fragments", f"{blocks} shell block(s) in the panel-bound docs parse")

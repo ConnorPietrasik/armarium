@@ -90,9 +90,7 @@ def gather(
     if not any(p.get("text") for p in pages):
         why = str(out.get("stopped") or out.get("error") or "no page carried any text")
         joined = " ".join(
-            [why]
-            + [str(p.get("error") or "") for p in pages]
-            + [str(f.get("detail") or "") for f in (out.get("failures") or [])]
+            [why] + [str(p.get("error") or "") for p in pages] + [str(f.get("detail") or "") for f in (out.get("failures") or [])]
         )
         if "allowlist" in joined.lower():
             raise _refused(url, why)
@@ -218,9 +216,7 @@ def review_job(
     """The review run's directory: the draft, its own claims, what the machine saw, and the pages."""
     files: dict[str, str] = {
         "brief.md": _review_brief(url=url, site_id=site_id, checks=checks, round_=round_),
-        "job.json": json.dumps(
-            {"task": "adapter_review", "url": url, "site_id": site_id, "round": round_}, indent=1
-        ),
+        "job.json": json.dumps({"task": "adapter_review", "url": url, "site_id": site_id, "round": round_}, indent=1),
         "adapter.py": source,
         "report.md": report,
         "checks.json": json.dumps(checks, indent=1, ensure_ascii=False),
@@ -228,9 +224,7 @@ def review_job(
     }
     for sample in checks.get("samples") or []:
         number = sample.get("number") or "?"
-        files[f"samples/{str(number).zfill(4)}-{_slug(str(sample.get('title') or 'chapter'))}.md"] = str(
-            sample.get("text") or ""
-        )
+        files[f"samples/{str(number).zfill(4)}-{_slug(str(sample.get('title') or 'chapter'))}.md"] = str(sample.get("text") or "")
     return Job(role="adapter_reviewer", novel_id=novel_id, chapter_id=0, revision_id=0, files=files)
 
 
@@ -267,8 +261,7 @@ def _review_brief(*, url: str, site_id: str, checks: dict, round_: int = 1) -> s
             [
                 f"# adapter review for `{site_id}`" + (f" — round {round_}" if round_ > 1 else ""),
                 "",
-                f"The draft in `adapter.py` was written against the pages in `pages/`, which came from "
-                f"{url}.",
+                f"The draft in `adapter.py` was written against the pages in `pages/`, which came from {url}.",
                 "",
                 f"The automated run said: {'ok' if checks.get('ok') else 'not ok'}; "
                 f"{len(blocking)} blocking finding(s); probe found "
@@ -360,8 +353,7 @@ def check(
         "blocking": [f for f in findings if f.get("blocking")],
         "probe": here.get("probe"),
         "samples": [
-            {k: v for k, v in s.items() if k != "text"} | {"chars": len(str(s.get("text") or ""))}
-            for s in here.get("samples") or []
+            {k: v for k, v in s.items() if k != "text"} | {"chars": len(str(s.get("text") or ""))} for s in here.get("samples") or []
         ],
         "bulk": here.get("bulk"),
         "evidence": here.get("evidence"),
@@ -456,9 +448,7 @@ def build_adapter_job(
             checks=checks,
             round_=round_,
         )
-    evidence, path = gather(
-        db, store, vm, url=url, novel_id=novel_id, evidence_path=str(payload.get("evidence") or "")
-    )
+    evidence, path = gather(db, store, vm, url=url, novel_id=novel_id, evidence_path=str(payload.get("evidence") or ""))
     if path != str(payload.get("evidence") or ""):
         from app import jobs
 
@@ -475,12 +465,9 @@ def build_adapter_job(
         }
         if not prior["source"]:
             raise Pipeline(
-                f"round {round_} was queued without the draft it is supposed to correct "
-                f"({payload.get('prior_draft') or 'no path given'})"
+                f"round {round_} was queued without the draft it is supposed to correct ({payload.get('prior_draft') or 'no path given'})"
             )
-    return draft_job(
-        novel_id=novel_id, url=url, site_id=site_id, round_=round_, evidence=evidence, prior=prior
-    )
+    return draft_job(novel_id=novel_id, url=url, site_id=site_id, round_=round_, evidence=evidence, prior=prior)
 
 
 def _read_json(store: Store, path: str) -> dict:
@@ -547,8 +534,7 @@ def activate(
         except VMError as e:
             db.event(
                 "adapter",
-                f"{site_id} installed but not in the guest yet: {e.detail[:160]} "
-                "(the worker will push it again)",
+                f"{site_id} installed but not in the guest yet: {e.detail[:160]} (the worker will push it again)",
                 novel_id=novel_id,
             )
     return probe_and_queue(db, vm, novel_id=novel_id, url=url, site_id=site_id)

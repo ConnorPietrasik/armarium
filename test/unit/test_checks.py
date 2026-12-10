@@ -37,16 +37,12 @@ def test_duplicate_content_hash_is_found():
 def test_out_of_order_and_gaps_are_novel_level_signals():
     found = anomaly.check_order([(1, "第1章"), (4, "第4章"), (2, "第2章")])
     assert {a.kind for a in found} == {"out_of_order", "missing_numbers"}
-    assert {a.severity for a in found} == {anomaly.FLAG}, (
-        "index faults flag the novel, they do not park chapters"
-    )
+    assert {a.severity for a in found} == {anomaly.FLAG}, "index faults flag the novel, they do not park chapters"
     assert anomaly.check_order([(1, "第1章"), (2, "第2章")]) == []
 
 
 def test_a_different_novel_is_detected():
-    found = anomaly.check_identity(
-        {"title": "例书", "author": "示例作者"}, {"title": "别的小说", "author": "示例作者"}
-    )
+    found = anomaly.check_identity({"title": "例书", "author": "示例作者"}, {"title": "别的小说", "author": "示例作者"})
     assert [a.kind for a in found] == ["title_changed"]
 
 
@@ -54,9 +50,7 @@ def test_a_title_that_grew_is_the_same_book():
     """Appending 完结 / (Completed) / a volume marker to the same title is not a swapped novel."""
     assert anomaly.check_identity({"title": "例书"}, {"title": "例书（完结）"}) == []
     assert anomaly.check_identity({"title": "例书 第一卷"}, {"title": "例书"}) == []
-    assert [a.kind for a in anomaly.check_identity({"title": "例书"}, {"title": "别的书"})] == [
-        "title_changed"
-    ]
+    assert [a.kind for a in anomaly.check_identity({"title": "例书"}, {"title": "别的书"})] == ["title_changed"]
 
 
 def test_an_author_change_is_strict():
@@ -94,9 +88,7 @@ def test_clear_forgets_only_what_anomaly_wrote(db):
     assert "blocked us" in repo.get_novel(db, nid)["error"]
 
     anomaly.flag_novel(db, nid, [anomaly.Anomaly("missing_numbers", "numbers absent: [7]", anomaly.FLAG)])
-    assert "blocked us" in repo.get_novel(db, nid)["error"], (
-        "a site quirk must not paper over the reason a novel is waiting for a person"
-    )
+    assert "blocked us" in repo.get_novel(db, nid)["error"], "a site quirk must not paper over the reason a novel is waiting for a person"
     logged = "\n".join(str(r["message"]) for r in db.recent_events(20, nid))
     assert "missing_numbers" in logged, "and it is still in the log the UI reads"
 

@@ -51,9 +51,7 @@ def gather(
         raise ValueError("evidence request names no url")
     pages = int(limit or scrape_contract.EVIDENCE_PAGES)
     try:
-        return scrape_contract.collect_evidence(
-            fetch, target, limit=pages, pacer=pacer, budget_s=budget_s, sleep=sleep, tier=tier
-        )
+        return scrape_contract.collect_evidence(fetch, target, limit=pages, pacer=pacer, budget_s=budget_s, sleep=sleep, tier=tier)
     except Blocked as e:
         raise Refused(str(e), status=e.status) from e
     except FetchError as e:
@@ -96,8 +94,7 @@ def _failed_verdict(site_id: str, evidence: int, detail: str) -> dict:
         evidence,
         {
             "kind": "check",
-            "detail": f"the check itself failed ({detail}) and "
-            "could not reach a verdict — which is a refusal, not a pass",
+            "detail": f"the check itself failed ({detail}) and could not reach a verdict — which is a refusal, not a pass",
             "blocking": True,
         },
     )
@@ -147,9 +144,7 @@ def _run_in_child(src: str, pages: list[dict], *, seed: str, site_id: str, timeo
     except ValueError as e:
         return _failed_verdict(site_id, len(pages), f"the isolated check printed no verdict ({e})")
     if not isinstance(out, dict):
-        return _failed_verdict(
-            site_id, len(pages), "the isolated check printed something that is not a verdict"
-        )
+        return _failed_verdict(site_id, len(pages), "the isolated check printed something that is not a verdict")
     return out
 
 

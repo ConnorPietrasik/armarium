@@ -17,9 +17,7 @@ DEFAULT_ANSWER = "stub answer"
 
 def asked_for(body: dict) -> str:
     """The user text of a request — what the app actually sent, for a test to assert on."""
-    return "\n".join(
-        str(m.get("content", "")) for m in (body.get("messages") or []) if m.get("role") == "user"
-    )
+    return "\n".join(str(m.get("content", "")) for m in (body.get("messages") or []) if m.get("role") == "user")
 
 
 class MockRouter:
@@ -120,9 +118,7 @@ class MockRouter:
             "body": body,
             "chars_in": sum(len(m.get("content", "")) for m in messages),
             "user_text": asked_for(body),
-            "system_head": next(
-                (m.get("content", "")[:60] for m in messages if m.get("role") == "system"), ""
-            ),
+            "system_head": next((m.get("content", "")[:60] for m in messages if m.get("role") == "system"), ""),
         }
         with self._lock:
             self._requests.append(rec)
@@ -146,9 +142,7 @@ class MockRouter:
             return 200, self._openai(payload, body, model=body.get("model") or self.model)
         if isinstance(payload, dict) and "raw" in payload:
             return int(payload.get("status", 200)), payload["raw"]
-        return 200, self._openai(
-            json.dumps(payload, ensure_ascii=False), body, model=body.get("model") or self.model
-        )
+        return 200, self._openai(json.dumps(payload, ensure_ascii=False), body, model=body.get("model") or self.model)
 
     def _eaten_for(self, model: str, body: dict) -> bool:
         ctk = body.get("chat_template_kwargs") or {}

@@ -140,9 +140,7 @@ def test_the_library_that_travels_is_the_chapter_s_not_the_whole_cast(tmp_path):
         "---\nterm: 天材阁\nkind: org\ntarget: Tiancai Pavilion\n---\n\n## who\nA shop.\n",
     )
     sync(db, novel_id, other, digest="", path=f"cast/{other.slug}.md")
-    job = assemble(
-        db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib
-    )
+    job = assemble(db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib)
     assert not any("天材阁" in k for k in job.files)
     assert any(k.endswith("cast/明野.md") for k in job.files)
 
@@ -150,17 +148,11 @@ def test_the_library_that_travels_is_the_chapter_s_not_the_whole_cast(tmp_path):
 def test_the_digest_says_which_library_this_job_was(tmp_path):
     db = _db(tmp_path)
     novel_id, lib = _novel(db, tmp_path)
-    first = assemble(
-        db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib
-    )
-    second = assemble(
-        db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib
-    )
+    first = assemble(db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib)
+    second = assemble(db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib)
     assert first.digest() == second.digest()
     lib.write_text("cast/明野.md", MINGYE.replace("not going up", "about to go up"))
-    changed = assemble(
-        db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib
-    )
+    changed = assemble(db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib)
     assert changed.digest() != first.digest()
     assert changed.library_digest != first.library_digest
     assert changed.file_digests["library/cast/明野.md"] != first.file_digests["library/cast/明野.md"], (
@@ -171,9 +163,7 @@ def test_the_digest_says_which_library_this_job_was(tmp_path):
 def test_the_job_lays_out_on_disk_as_a_directory(tmp_path):
     db = _db(tmp_path)
     novel_id, lib = _novel(db, tmp_path)
-    job = assemble(
-        db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib
-    )
+    job = assemble(db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib)
     root = job.write_to(tmp_path / "run")
     assert (root / "library" / "cast" / "明野.md").read_text(encoding="utf-8") == MINGYE
     assert (root / "index.md").exists()
@@ -183,13 +173,9 @@ def test_an_empty_chapter_is_not_a_job(tmp_path):
     db = _db(tmp_path)
     novel_id, lib = _novel(db, tmp_path)
     with pytest.raises(Contract):
-        assemble(
-            db, role="translator", novel_id=novel_id, chapter_id=7, source="   ", style_text="", library=lib
-        )
+        assemble(db, role="translator", novel_id=novel_id, chapter_id=7, source="   ", style_text="", library=lib)
     with pytest.raises(Contract):
-        assemble(
-            db, role="tourist", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib
-        )
+        assemble(db, role="tourist", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib)
 
 
 def _draft(**edits) -> str:
@@ -233,37 +219,27 @@ def test_a_leaked_fence_is_stripped_and_a_stray_marker_is_refused(tmp_path):
     assert "marker" not in [p["kind"] for p in result.problems], result.problems
     assert "<<<TRANSLATE" not in result.files["draft.md"]
     assert any("stripped a fenced block" in n for n in result.notes)
-    stray = read_back(
-        _job(tmp_path), {"draft.md": _draft(clouds="clouds <<<TRANSLATE-END>>>")}, source=SOURCE
-    )
+    stray = read_back(_job(tmp_path), {"draft.md": _draft(clouds="clouds <<<TRANSLATE-END>>>")}, source=SOURCE)
     assert "marker" in [p["kind"] for p in stray.problems]
 
 
 def test_a_case_only_difference_is_not_a_second_spelling(tmp_path):
     """What the spelling check is for is a *different name*, not a different capital."""
-    result = read_back(
-        _job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "qingyun sect"})}, source=SOURCE
-    )
+    result = read_back(_job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "qingyun sect"})}, source=SOURCE)
     assert "spelling" not in [p["kind"] for p in result.problems], result.problems
 
 
 def test_a_locked_name_spelled_a_second_way_is_a_finding_the_fixer_clears(tmp_path):
     """The failure the library exists to prevent, caught by a string comparison."""
-    result = read_back(
-        _job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "Qing Yun Sect"})}, source=SOURCE
-    )
+    result = read_back(_job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "Qing Yun Sect"})}, source=SOURCE)
     assert "spelling" in [p["kind"] for p in result.problems]
     assert "Qingyun Sect" in result.problems[0]["detail"]
-    other = read_back(
-        _job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "Blue Cloud Sect"})}, source=SOURCE
-    )
+    other = read_back(_job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "Blue Cloud Sect"})}, source=SOURCE)
     assert "spelling" in [p["kind"] for p in other.problems]
 
 
 def test_a_file_nobody_asked_for_is_ignored_not_stored(tmp_path):
-    result = read_back(
-        _job(tmp_path), {"draft.md": _draft(), "out/library/cast/x.md": "owned", "notes.md": "hi"}, source=""
-    )
+    result = read_back(_job(tmp_path), {"draft.md": _draft(), "out/library/cast/x.md": "owned", "notes.md": "hi"}, source="")
     assert set(result.files) == {"draft.md"}
     assert any("not something a translator is asked to write" in n for n in result.notes)
 
@@ -276,9 +252,7 @@ def test_a_missing_or_empty_output_is_a_refusal(tmp_path):
 def test_the_directives_carry_information_and_leave_the_prose(tmp_path):
     draft = _draft() + "\n\n> note: the index's Qingyun Sect reads wrong to me; used it anyway.\n"
     body, directives = split_directives(draft)
-    assert directives == [
-        {"kind": "note", "detail": "the index's Qingyun Sect reads wrong to me; used it anyway."}
-    ]
+    assert directives == [{"kind": "note", "detail": "the index's Qingyun Sect reads wrong to me; used it anyway."}]
     assert ">" not in body
     result = read_back(_job(tmp_path), {"draft.md": draft}, source=SOURCE)
     assert result.ok, result.problems
@@ -511,10 +485,7 @@ def test_a_title_line_keeps_its_place_and_loses_its_markup(tmp_path):
 
 def test_a_title_written_over_a_source_that_has_none_is_removed(tmp_path):
     """A heading over prose with no title paragraph is not a paragraph; refusing it is not a fix."""
-    source = (
-        "青云宗的山门在云上，风很大。\n\n"
-        "明野站了很久，还是没有上去。他袖中那枚青玉佩忽然发烫起来，烫得他几乎要叫出声来。"
-    )
+    source = "青云宗的山门在云上，风很大。\n\n明野站了很久，还是没有上去。他袖中那枚青玉佩忽然发烫起来，烫得他几乎要叫出声来。"
     draft = (
         "# Chapter One\n\n"
         "The gate of Qingyun Sect stood above the clouds, and the wind was strong.\n\n"
@@ -526,6 +497,4 @@ def test_a_title_written_over_a_source_that_has_none_is_removed(tmp_path):
     assert not result.files["draft.md"].lstrip().startswith("#"), result.files["draft.md"]
     assert any("removed a title" in n for n in result.notes), result.notes
     heading_only = read_back(_job(tmp_path), {"draft.md": "# Chapter One"}, source=source)
-    assert not heading_only.ok and any(p["kind"] == "paragraphs" for p in heading_only.problems), (
-        heading_only.problems
-    )
+    assert not heading_only.ok and any(p["kind"] == "paragraphs" for p in heading_only.problems), heading_only.problems

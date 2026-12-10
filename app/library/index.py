@@ -90,12 +90,7 @@ def index_block(rows: list[dict], *, limit: int = 0, cast_dir: str = "cast") -> 
 def rows(db, novel_id: int, *, order: str = "term") -> list[dict]:
     """The novel's entries as the index knows them, as plain dicts."""
     sort = "mentions desc, term" if order == "mentions" else "term"
-    return [
-        dict(r)
-        for r in db.conn.execute(
-            f"select * from library_index where novel_id = ? order by {sort}", (novel_id,)
-        )
-    ]
+    return [dict(r) for r in db.conn.execute(f"select * from library_index where novel_id = ? order by {sort}", (novel_id,))]
 
 
 def claims(db, novel_id: int, names, *, except_slug: str = "") -> dict[str, str]:
@@ -138,9 +133,7 @@ def annotations(db, novel_id: int, text: str) -> list[dict]:
 
 
 def get(db, novel_id: int, slug: str):
-    return db.conn.execute(
-        "select * from library_index where novel_id = ? and slug = ?", (novel_id, slug)
-    ).fetchone()
+    return db.conn.execute("select * from library_index where novel_id = ? and slug = ?", (novel_id, slug)).fetchone()
 
 
 def sync(db, novel_id: int, entry: Entry, *, digest: str = "", path: str | Path = "") -> None:

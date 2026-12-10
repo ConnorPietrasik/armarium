@@ -115,9 +115,7 @@ class ShapeAAdapter:
 
         numbered = [c for c in chapters if c.number is not None]
         if [c.number for c in numbered] != sorted(c.number for c in numbered):
-            warnings.append(
-                "index list is not in chapter-number order; reading order was rebuilt from titles"
-            )
+            warnings.append("index list is not in chapter-number order; reading order was rebuilt from titles")
         if numbered and numbered[0].number != 1:
             warnings.append(f"first parsed chapter number is {numbered[0].number}, not 1")
         if any(self._url_num(c.url) == c.number for c in numbered[:5]):

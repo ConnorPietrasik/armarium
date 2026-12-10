@@ -80,8 +80,7 @@ def check_worker(db: DB) -> Check:
         return Check(
             "worker_loop",
             WARN,
-            "no heartbeat: no queue loop has run against this database "
-            "(is `--role all` or `--role worker` actually up?)",
+            "no heartbeat: no queue loop has run against this database (is `--role all` or `--role worker` actually up?)",
         )
     age = repo.now() - float(beat["at"])
     who = str(beat.get("worker") or "unknown")
@@ -124,8 +123,7 @@ def check_store(store: Store, *, server: bool, prefix: str = "/models") -> Check
         return Check(
             "blob_store",
             FAIL if server else WARN,
-            f"{store.root} resolves to {store.root.resolve()} — not on /models "
-            f"({free} GB free); the root filesystem must not hold this",
+            f"{store.root} resolves to {store.root.resolve()} — not on /models ({free} GB free); the root filesystem must not hold this",
         )
     return Check("blob_store", OK, f"{store.root.resolve()}, {free} GB free")
 
@@ -152,9 +150,7 @@ def check_disk(cfg: Config, store: Store, *, server: bool = True) -> Check:
             "floor if this box really is meant to run this close",
         )
     if free < floor * 2:
-        return Check(
-            "disk_space", WARN, f"{free} GB free on {store.root}: above the {floor} GB floor, under twice it"
-        )
+        return Check("disk_space", WARN, f"{free} GB free on {store.root}: above the {floor} GB floor, under twice it")
     return Check("disk_space", OK, f"{free} GB free on {store.root} (floor {floor} GB)")
 
 
@@ -174,8 +170,7 @@ def check_provider(llm: LLM | None, provider: Provider) -> Check:
     return Check(
         "model_router",
         OK,
-        f"{provider.base_url} serves {provider.model}{_role_split(res, provider)}, "
-        f"probe {res.latency_ms} ms, {len(res.models)} model(s)",
+        f"{provider.base_url} serves {provider.model}{_role_split(res, provider)}, probe {res.latency_ms} ms, {len(res.models)} model(s)",
     )
 
 
@@ -184,9 +179,7 @@ def check_edge_key(cfg: Config) -> Check:
         return Check("edge_key", WARN, "unset: dev mode, loopback bind only")
     a, b = _read_env(cfg.panel_env), _read_env(cfg.repo_env)
     if not a or not b:
-        missing = [
-            p for p, got in ((cfg.panel_env, a), (cfg.repo_env, b)) if not got and not os.path.isfile(p)
-        ]
+        missing = [p for p, got in ((cfg.panel_env, a), (cfg.repo_env, b)) if not got and not os.path.isfile(p)]
         private = [p for p, got in ((cfg.panel_env, a), (cfg.repo_env, b)) if not got and os.path.isfile(p)]
         why = []
         if missing:
@@ -241,8 +234,7 @@ def check_traefik(cfg: Config) -> Check:
         return Check(
             "traefik_routes",
             FAIL,
-            f"submit port {cfg.submit_port} appears in a router/service: the internal "
-            "namespace must stay unrouted",
+            f"submit port {cfg.submit_port} appears in a router/service: the internal namespace must stay unrouted",
         )
     if f":{cfg.port}" not in text and "url:" not in text:
         return Check("traefik_routes", FAIL, f"service does not point at :{cfg.port}")
@@ -360,9 +352,7 @@ def check_submit_token(cfg: Config, *, vm: VMClient | None = None) -> Check:
             "built with the same empty token exits at startup. deploy/setup.sh generates it",
         )
     if len(cfg.submit_token) < 32:
-        return Check(
-            "submit_token", WARN, f"only {len(cfg.submit_token)} characters: use 32+ random hex bytes"
-        )
+        return Check("submit_token", WARN, f"only {len(cfg.submit_token)} characters: use 32+ random hex bytes")
     if vm is None or not cfg.vm_ip:
         return Check("submit_token", OK, f"set ({len(cfg.submit_token)} chars); no VM to ask")
     try:
@@ -406,8 +396,7 @@ def check_agent_version(vm: VMClient | None) -> Check:
         return Check(
             "vm_agent_version",
             WARN,
-            f"the guest reports no agent_version: an image too old to say which agent it runs, and the "
-            f"checkout is {want}. Rebuild",
+            f"the guest reports no agent_version: an image too old to say which agent it runs, and the checkout is {want}. Rebuild",
         )
     if got != want:
         return Check(
@@ -454,8 +443,7 @@ def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
         return Check(
             "vm_agent_router",
             WARN,
-            f"pushed {host}:{port} but the firewall reports {installed!r}: armarium-nft.path is"
-            " not reinstalling the rules",
+            f"pushed {host}:{port} but the firewall reports {installed!r}: armarium-nft.path is not reinstalling the rules",
         )
     want = str((info.get("agents") or {}).get("router_sha256") or "").strip().lower()
     got = scrape_contract.installed_router_sha(info)
@@ -519,8 +507,7 @@ def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
     return Check(
         "vm_agent_model_key",
         OK,
-        f"{provider.models_url} accepted the key baked into the guest (digest {theirs[:12]}), "
-        f"{res.get('models')} model(s) answered",
+        f"{provider.models_url} accepted the key baked into the guest (digest {theirs[:12]}), {res.get('models')} model(s) answered",
     )
 
 
@@ -530,9 +517,7 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
         return Check("adapter_registry", WARN, "no object store: no adapter can be installed")
     try:
         rows = adapters_runtime.active_rows(db)
-        out = adapters_runtime.materialize(
-            db, store, cfg.adapter_dir, adapters_runtime.Registry(), write=False
-        )
+        out = adapters_runtime.materialize(db, store, cfg.adapter_dir, adapters_runtime.Registry(), write=False)
     except Exception as e:
         return Check("adapter_registry", FAIL, f"{type(e).__name__}: {e}")
     active = {str(r["site_id"]) for r in rows if str(r["state"]) == "active"}
@@ -545,8 +530,7 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
         return Check(
             "adapter_registry",
             FAIL,
-            f"{len(twins)} site(s) with more than one active adapter row: {', '.join(twins)} — "
-            "one site can only be one source at a time",
+            f"{len(twins)} site(s) with more than one active adapter row: {', '.join(twins)} — one site can only be one source at a time",
         )
     if not active:
         return Check(
@@ -632,9 +616,7 @@ def run(
     if want_host:
         from app.doctor_host import host_checks, shell_runner
 
-        for c in host_checks(
-            cfg, run=host_runner or shell_runner, unit=unit, domain=domain, service_user=service_user
-        ):
+        for c in host_checks(cfg, run=host_runner or shell_runner, unit=unit, domain=domain, service_user=service_user):
             rep.add_check(c)
     return rep
 

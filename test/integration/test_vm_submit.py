@@ -60,9 +60,7 @@ def test_unreachable_vm_is_a_clear_error_not_a_hang(site):
 
 def test_scrape_submission_lands_as_chapters_and_queued_work(db, store, vm, vm_client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"), title="例书")
-    out = vm_client.dispatch_scrape(
-        novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url
-    )
+    out = vm_client.dispatch_scrape(novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url)
     assert out["submitted"] is True and out["chapters"] == 61, "bulk: 61 chapters in one dispatch"
 
     chapters = repo.chapters_in_order(db, novel_id)
@@ -85,9 +83,7 @@ def test_scrape_submission_lands_as_chapters_and_queued_work(db, store, vm, vm_c
 
 def test_bulk_blob_is_kept_for_re_splitting(db, store, vm, vm_client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
-    vm_client.dispatch_scrape(
-        novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url
-    )
+    vm_client.dispatch_scrape(novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url)
     row = db.conn.execute("select * from novels where id = ?", (novel_id,)).fetchone()
     assert row["bulk_path"], "the TXT itself stays on disk so a bad split can be redone"
     assert len(store.read_bytes(row["bulk_path"], gzipped=True)) > 100_000
@@ -212,9 +208,7 @@ def test_a_scrape_job_that_names_its_pages_gets_those_pages(db, store, vm, vm_cl
 def test_site_change_parks_the_chapter_instead_of_guessing(db, store, vm, vm_client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     site.faults["truncated_bulk"] = True
-    vm_client.dispatch_scrape(
-        novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url
-    )
+    vm_client.dispatch_scrape(novel_id=novel_id, url=site.url(BOOK_URL_TPL), mode="bulk", submit_to=submit_server.base_url)
     states = {c["state"] for c in repo.chapters_in_order(db, novel_id)}
     assert "rejected" in states, "a paywall-cut TXT is parked, not translated"
     assert "anomaly" in (repo.get_novel(db, novel_id)["error"] or "")
@@ -338,9 +332,7 @@ def test_vm_side_crash_surfaces_as_a_500_the_worker_parks(db, vm, vm_client, sub
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     vm.faults["fail_scrape"] = "crash"
     with pytest.raises(VMError) as exc:
-        vm_client.dispatch_scrape(
-            novel_id=novel_id, url=site.url(BOOK_URL_TPL), submit_to=submit_server.base_url
-        )
+        vm_client.dispatch_scrape(novel_id=novel_id, url=site.url(BOOK_URL_TPL), submit_to=submit_server.base_url)
     assert exc.value.status == 500
     assert any("crash" in str(j) for j in vm.journal)
 
@@ -349,9 +341,7 @@ def test_blocked_scrape_is_reported_as_blocked_not_retried_forever(db, vm, vm_cl
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     vm.faults["fail_scrape"] = "blocked"
     with pytest.raises(VMError) as exc:
-        vm_client.dispatch_scrape(
-            novel_id=novel_id, url=site.url(BOOK_URL_TPL), submit_to=submit_server.base_url
-        )
+        vm_client.dispatch_scrape(novel_id=novel_id, url=site.url(BOOK_URL_TPL), submit_to=submit_server.base_url)
     assert exc.value.status == 409, "the guest says the site refused, the app records it as blocked"
     assert repo.get_novel(db, novel_id)
 
@@ -432,9 +422,7 @@ def test_the_worker_pushes_the_allowlist_the_guest_is_missing(db, store, vm, vm_
     assert worker.sync_allowlist() is not None, "the digests differ, so it pushes"
     assert sorted(vm.allowlist) == ["dl-one.example", "www.shape-a.example"]
     assert worker.sync_allowlist() is None, "the second pass agrees and says nothing"
-    pushed = db.conn.execute(
-        "select message from events where type = 'allowlist' and message like 'pushed%'"
-    ).fetchall()
+    pushed = db.conn.execute("select message from events where type = 'allowlist' and message like 'pushed%'").fetchall()
     assert len(pushed) == 1, "the push is an event an operator can see; the no-op is not"
     assert "2 domain(s)" in (pushed[0]["message"] or "")
 
@@ -446,9 +434,7 @@ def test_an_unreachable_guest_does_not_stop_the_worker(db, store, tmp_path):
     dead = VMClient("127.0.0.1", 1, "vm-token", timeout=1.0)
     worker = Worker(db, store, vm=dead)
     assert worker.sync_allowlist() is None
-    row = db.conn.execute(
-        "select message from events where type = 'allowlist' order by id desc limit 1"
-    ).fetchone()
+    row = db.conn.execute("select message from events where type = 'allowlist' order by id desc limit 1").fetchone()
     assert row and "sync skipped" in row["message"]
 
 
@@ -465,9 +451,7 @@ def test_every_dispatch_names_the_adapter_the_novel_was_recorded_with(db, store,
     assert sent["adapter"] == "shape_a", sent
 
 
-def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(
-    db, store, vm, vm_client, tmp_path
-):
+def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(db, store, vm, vm_client, tmp_path):
     """A rebuilt guest has no adapters at all, and a scrape must not spend the site's bound finding that out."""
     import pathlib as _pathlib
 

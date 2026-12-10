@@ -55,6 +55,7 @@ DEFAULT_PI_FLAGS = (
     "json",
 )
 
+
 def _atomic_write(path: Path, payload: str, mode: int = 0o600) -> None:
     """Write a config file so any other process reading it sees a whole file or nothing."""
     tmp = path.with_name(path.name + ".tmp")
@@ -69,10 +70,12 @@ def _atomic_write(path: Path, payload: str, mode: int = 0o600) -> None:
         with contextlib.suppress(OSError):
             tmp.unlink()
 
+
 class GuestError(RuntimeError):
     def __init__(self, reason: str, *, status: int = 500) -> None:
         super().__init__(reason)
         self.reason, self.status = reason, status
+
 
 @dataclass
 class Guest:
@@ -203,8 +206,7 @@ class Guest:
             self._request_firewall_reload(digest)
         self._log(
             "armarium-nft",
-            f"router exception pushed: {host} ({','.join(literals)}) port {port}; "
-            "armarium-nft.path reinstalls the rules",
+            f"router exception pushed: {host} ({','.join(literals)}) port {port}; armarium-nft.path reinstalls the rules",
         )
         return {
             "applied": {"host": host, "addrs": literals, "port": port},
@@ -257,9 +259,7 @@ class Guest:
         with self._lock:
             applied = self._write_proxy_conf(wanted, note)
         reloaded = _reload_proxy()
-        message = f"allowlist rewritten: {len(before)} -> {len(applied)} domains" + (
-            f" ({note})" if note else ""
-        )
+        message = f"allowlist rewritten: {len(before)} -> {len(applied)} domains" + (f" ({note})" if note else "")
         self._log("armarium-proxy", message)
         return {"applied": applied, "sha256": self.sha(applied), "reloaded": reloaded, "restart": False}
 
@@ -326,8 +326,7 @@ class Guest:
                 list(payload.get("pages") or []),
                 url=str(payload.get("url") or ""),
                 site_id=str(payload.get("site_id") or ""),
-                timeout_s=float(timeout_s or payload.get("timeout_s") or 0)
-                or guest_evidence.DEFAULT_CHECK_TIMEOUT_S,
+                timeout_s=float(timeout_s or payload.get("timeout_s") or 0) or guest_evidence.DEFAULT_CHECK_TIMEOUT_S,
             )
         except ValueError as e:
             raise GuestError(str(e), status=422) from e
@@ -415,8 +414,7 @@ class Guest:
         except OSError, ValueError:
             return {
                 "active": False,
-                "reason": f"nothing recorded at {self.firewall_state_path}: "
-                f"{FIREWALL_UNIT} has not reported this boot",
+                "reason": f"nothing recorded at {self.firewall_state_path}: {FIREWALL_UNIT} has not reported this boot",
             }
         return raw if isinstance(raw, dict) else {"active": False, "reason": "unreadable state file"}
 
@@ -478,11 +476,7 @@ class Guest:
 
         for d in buckets:
             try:
-                entries = [
-                    p
-                    for p in d.iterdir()
-                    if p.is_dir() and (d != self.state_dir or p.name.startswith("events."))
-                ]
+                entries = [p for p in d.iterdir() if p.is_dir() and (d != self.state_dir or p.name.startswith("events."))]
             except OSError:
                 continue
             entries.sort(key=mtime, reverse=True)
@@ -527,9 +521,7 @@ class Guest:
             raise GuestError(f"this image has no brief for {role} at {brief}", status=422)
         provider = payload.get("provider") or {}
         base = str(provider.get("base_url") or "").strip()
-        model = str(
-            provider.get("roles", {}).get(role, {}).get("model") or provider.get("model") or ""
-        ).strip()
+        model = str(provider.get("roles", {}).get(role, {}).get("model") or provider.get("model") or "").strip()
         if not base.startswith("http") or not model:
             raise GuestError(
                 f"job names base {base!r} and model {model!r}: the agents would be pointed at nothing",
@@ -735,8 +727,7 @@ class Guest:
             raise GuestError(f"submit failed: {type(e).__name__}: {e}", status=502) from e
         self._log(
             "armarium-agent",
-            f"submitted novel {payload.get('novel_id')}: {len(body['chapters'])} "
-            f"chapter(s) -> {r.status_code}",
+            f"submitted novel {payload.get('novel_id')}: {len(body['chapters'])} chapter(s) -> {r.status_code}",
         )
         return {
             "submitted": r.status_code < 400,
@@ -744,6 +735,7 @@ class Guest:
             "chapters": len(body["chapters"]),
             "response": r.json() if r.content else {},
         }
+
 
 def _inside(root: Path, rel: str) -> Path:
     """A job file's path, resolved *inside* the run directory or refused."""
@@ -755,6 +747,7 @@ def _inside(root: Path, rel: str) -> Path:
         raise GuestError(f"job file {rel!r} resolves outside the run directory", status=422)
     return target
 
+
 def _tree_out(root: Path, prefix: str) -> dict[str, str]:
     """Every file under `prefix` in the run directory, keyed by its relative path."""
     out: dict[str, str] = {}
@@ -765,6 +758,7 @@ def _tree_out(root: Path, prefix: str) -> dict[str, str]:
         if path.is_file():
             out[path.relative_to(root).as_posix()] = path.read_text(encoding="utf-8", errors="replace")
     return out
+
 
 def _read_events(path: Path) -> list[dict]:
     out: list[dict] = []
@@ -781,8 +775,10 @@ def _read_events(path: Path) -> list[dict]:
             out.append(e)
     return out
 
+
 def _usage(events: list[dict]) -> dict:
     return translate_contract.usage(events)
+
 
 def _adapter_for(url: str, adapter_id: str | None = None):
     named = REGISTRY.get(str(adapter_id or ""))
@@ -792,12 +788,13 @@ def _adapter_for(url: str, adapter_id: str | None = None):
         if adapter.matches(url):
             return adapter
     raise GuestError(
-        f'no adapter matches {url!r} (name one with "adapter": '
-        f"{', '.join(sorted(REGISTRY)) or 'none installed'})",
+        f'no adapter matches {url!r} (name one with "adapter": {", ".join(sorted(REGISTRY)) or "none installed"})',
         status=422,
     )
 
+
 GUEST_MARKER = Path("/etc/armarium/guest.env")
+
 
 def _reload_proxy() -> bool:
     """Ask the image's systemd to reload the proxy after an allowlist rewrite."""
@@ -813,6 +810,7 @@ def _reload_proxy() -> bool:
     except subprocess.TimeoutExpired:
         return False
     return r.returncode == 0
+
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = f"armarium-guest/{AGENT_VERSION}"
@@ -912,6 +910,7 @@ class _Handler(BaseHTTPRequestHandler):
         except (Blocked, FetchError) as e:
             self._send(409, {"error": str(e)})
 
+
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -926,6 +925,7 @@ class _Server(ThreadingHTTPServer):
     def __init__(self, addr: tuple[str, int], guest: Guest) -> None:
         super().__init__(addr, _Handler)
         self.guest = guest
+
 
 def from_env() -> Guest:
     state = os.environ.get("ARMARIUM_GUEST_STATE") or "/var/lib/armarium"
@@ -953,15 +953,14 @@ def from_env() -> Guest:
         agent_concurrency=max(1, concurrency),
     )
 
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Armarium scraper VM agent")
     ap.add_argument("--bind", default=os.environ.get("ARMARIUM_GUEST_BIND", "0.0.0.0"))
     ap.add_argument(
         "--port",
         type=int,
-        default=int(
-            os.environ.get("ARMARIUM_GUEST_PORT") or os.environ.get("ARMARIUM_PORT") or DEFAULT_UI_PORT
-        ),
+        default=int(os.environ.get("ARMARIUM_GUEST_PORT") or os.environ.get("ARMARIUM_PORT") or DEFAULT_UI_PORT),
     )
     ap.add_argument("--token", default=None)
     ap.add_argument("--submit-url", default=None)
@@ -1010,6 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         server.server_close()
     return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

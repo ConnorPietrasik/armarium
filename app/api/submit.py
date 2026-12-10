@@ -20,9 +20,7 @@ def create_submit_app(db: DB, store: Store, submit_token: str, vm=None) -> FastA
 
     def guarded(request: Request) -> JSONResponse | None:
         if not submit_token:
-            return JSONResponse(
-                {"error": "submit listener disabled (no ARMARIUM_SUBMIT_TOKEN)"}, status_code=403
-            )
+            return JSONResponse({"error": "submit listener disabled (no ARMARIUM_SUBMIT_TOKEN)"}, status_code=403)
         if not token_ok(bearer(request.headers.get("authorization")), submit_token):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
         return None

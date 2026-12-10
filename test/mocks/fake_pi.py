@@ -73,9 +73,7 @@ def main() -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(str(text), encoding="utf-8")
     if scripted.get("side_effect"):
-        pathlib.Path(scripted["side_effect"]).write_text(
-            "the agent wrote outside its directory", encoding="utf-8"
-        )
+        pathlib.Path(scripted["side_effect"]).write_text("the agent wrote outside its directory", encoding="utf-8")
 
     for event in scripted.get("events") or DEFAULT_EVENTS:
         print(json.dumps(event))

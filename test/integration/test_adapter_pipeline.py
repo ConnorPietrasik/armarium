@@ -161,9 +161,7 @@ def _queue(db: DB) -> list[dict]:
 def _runs(db: DB) -> list[dict]:
     return [
         dict(r)
-        for r in db.conn.execute(
-            "select role, state, reason, tokens_in, tokens_out from agent_runs order by dispatched_at"
-        ).fetchall()
+        for r in db.conn.execute("select role, state, reason, tokens_in, tokens_out from agent_runs order by dispatched_at").fetchall()
     ]
 
 
@@ -187,12 +185,7 @@ def test_a_good_draft_is_checked_and_then_reviewed(pipe):
     assert pipe["store"].text_of(draft["draft"]).find("ShapeAAdapter") > 0
     assert pipe["store"].text_of(draft["check"]), "the reviewer is sent the machine's findings"
     assert repo.active_adapter(pipe["db"], "shape_a") is None
-    assert (
-        pipe["db"]
-        .conn.execute("select count(*) n from agent_runs where role = 'adapter_reviewer'")
-        .fetchone()["n"]
-        == 0
-    )
+    assert pipe["db"].conn.execute("select count(*) n from agent_runs where role = 'adapter_reviewer'").fetchone()["n"] == 0
 
 
 def test_the_draft_is_executed_by_the_guest_as_well_as_the_app(pipe):
@@ -210,9 +203,7 @@ def test_the_draft_is_executed_by_the_guest_as_well_as_the_app(pipe):
         pipe["store"].text_of(
             json.loads(
                 pipe["db"]
-                .conn.execute(
-                    "select payload_json from jobs where type = 'adapter_review' order by id desc limit 1"
-                )
+                .conn.execute("select payload_json from jobs where type = 'adapter_review' order by id desc limit 1")
                 .fetchone()["payload_json"]
             )["check"]
         )
@@ -301,15 +292,9 @@ def test_a_second_adapter_for_one_site_supersedes_the_first(pipe, tmp_path):
     db, store = pipe["db"], pipe["store"]
     source = pathlib.Path(examples.shape_a.__file__).with_suffix(".py").read_text()
     site = "dup_site_test"
-    first = adapters_runtime.install(
-        db, store, site_id=site, source=source, version="1.0.0", hosts=("a.example",)
-    )
-    second = adapters_runtime.install(
-        db, store, site_id=site, source=source, version="1.0.1", hosts=("a.example",)
-    )
-    assert first["digest"] == second["digest"], (
-        "the same source is the same object, and both rows point at a fact"
-    )
+    first = adapters_runtime.install(db, store, site_id=site, source=source, version="1.0.0", hosts=("a.example",))
+    second = adapters_runtime.install(db, store, site_id=site, source=source, version="1.0.1", hosts=("a.example",))
+    assert first["digest"] == second["digest"], "the same source is the same object, and both rows point at a fact"
 
     rows = [r for r in adapters_runtime.active_rows(db) if str(r["site_id"]) == site]
     live = [r for r in rows if str(r["state"]) == "active"]
@@ -319,8 +304,7 @@ def test_a_second_adapter_for_one_site_supersedes_the_first(pipe, tmp_path):
     assert store.text_of(first["path"]) == source, "superseded is a pointer move, not a deletion"
 
     twin = db.conn.execute(
-        "insert into adapters(site_id, adapter_version, hosts_json, state, source, created_at, diff_path) "
-        "values(?,?,?,?,?,?,?)",
+        "insert into adapters(site_id, adapter_version, hosts_json, state, source, created_at, diff_path) values(?,?,?,?,?,?,?)",
         (site, "9.9.9", "[]", "active", "manual", 1.0, second["path"]),
     )
     assert twin.rowcount == 1
@@ -396,9 +380,7 @@ def test_the_pipeline_runs_both_roles_in_the_box_and_obeys_the_page_bound(pipe):
 def test_a_one_page_sample_is_not_a_verdict(pipe):
     """A draft is not graded on evidence the pipeline never got, and the operator is told why."""
     vm = pipe["vm"]
-    pipe["db"].set_setting(
-        "provider", {**(pipe["db"].setting("provider") or {}), "adapter_evidence_pages": 1}
-    )
+    pipe["db"].set_setting("provider", {**(pipe["db"].setting("provider") or {}), "adapter_evidence_pages": 1})
     vm.pi_script = {"adapter_drafter": _draft(pipe["host"]), "adapter_reviewer": _clean_review()}
     _start(pipe)
     pipe["worker"].tick(max_jobs=1)
@@ -414,9 +396,9 @@ def test_a_one_page_sample_is_not_a_verdict(pipe):
     assert len([p for p in graded["pages"] if p.get("raw_b64")]) <= 1, graded["pages"]
     novel = repo.get_novel(pipe["db"], pipe["novel_id"])
     assert novel["state"] == "failed" and "page" in (novel["error"] or ""), novel["error"]
-    assert "tier" in (novel["error"] or "") or "tier" in str(
-        [dict(e) for e in pipe["db"].recent_events(6, novel_id=pipe["novel_id"])]
-    ), novel["error"]
+    assert "tier" in (novel["error"] or "") or "tier" in str([dict(e) for e in pipe["db"].recent_events(6, novel_id=pipe["novel_id"])]), (
+        novel["error"]
+    )
     assert repo.active_adapter(pipe["db"], "shape_a") is None, "an ungraded draft was installed anyway"
     assert vm.healthz().get("adapter_digests") == {}, "the guest was handed an adapter nobody graded"
 
@@ -455,9 +437,7 @@ def test_a_draft_that_writes_nothing_parks_the_novel_instead_of_leaving_it_draft
     assert run["state"] == "refused" and "out/adapter.py" in run["reason"], dict(run)
 
 
-def test_an_adapter_recorded_by_another_process_is_pushed_without_a_restart(
-    pipe_db, pipe_store, vm, submit_token
-):
+def test_an_adapter_recorded_by_another_process_is_pushed_without_a_restart(pipe_db, pipe_store, vm, submit_token):
     from adapters.registry import Registry
     from app import adapters_runtime
 
@@ -479,20 +459,14 @@ def test_an_adapter_recorded_by_another_process_is_pushed_without_a_restart(
     assert after["wanted"] == [], "an active row is what travels; a quarantined one never is"
 
 
-def test_an_active_row_with_no_object_behind_it_is_named_and_not_pushed(
-    pipe_db, pipe_store, vm, submit_token
-):
+def test_an_active_row_with_no_object_behind_it_is_named_and_not_pushed(pipe_db, pipe_store, vm, submit_token):
     """A row is a pointer, and a pointer to nothing must not become a crash or a silent skip."""
     from adapters.registry import Registry
     from app import adapters_runtime
 
-    adapters_runtime.install(
-        pipe_db, pipe_store, site_id="ghost_site_test", source=SHAPE_A_SOURCE, version="1.0.0"
-    )
+    adapters_runtime.install(pipe_db, pipe_store, site_id="ghost_site_test", source=SHAPE_A_SOURCE, version="1.0.0")
     guest = VMClient("127.0.0.1", vm.port, submit_token)
-    row = pipe_db.conn.execute(
-        "update adapters set diff_path = ? where site_id = 'ghost_site_test'", ("adapters/9/missing.py",)
-    )
+    row = pipe_db.conn.execute("update adapters set diff_path = ? where site_id = 'ghost_site_test'", ("adapters/9/missing.py",))
     assert row.rowcount == 1
 
     out = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store, registry=Registry())

@@ -150,14 +150,10 @@ def check_source(source: str) -> list[str]:
             if isinstance(fn, ast.Attribute) and fn.attr in FORBIDDEN_ATTRS:
                 problems.append(f"reads {fn.attr}, which reaches around the allowed interface")
             if isinstance(fn, ast.Subscript):
-                problems.append(
-                    "calls something it computed (`x[y](...)`) instead of something it named; "
-                    "dispatch with if/elif"
-                )
+                problems.append("calls something it computed (`x[y](...)`) instead of something it named; dispatch with if/elif")
         elif isinstance(node, ast.Name) and id(node) not in called and node.id in FORBIDDEN_NAMES:
             problems.append(
-                f"names {node.id} outside a call: an adapter may not bind a handle to it "
-                "(if this is a variable name, rename the variable)"
+                f"names {node.id} outside a call: an adapter may not bind a handle to it (if this is a variable name, rename the variable)"
             )
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRS:
             problems.append(f"names {node.attr}, which reaches around the allowed interface")
@@ -238,9 +234,7 @@ class Registry:
             raise AdapterRejected(site_id or getattr(cls, "site_id", "?"), problems)
         adapter: Adapter = cls()
         if site_id and adapter.site_id != site_id:
-            raise AdapterRejected(
-                site_id, [f"class says it is {adapter.site_id!r}, the caller said {site_id!r}"]
-            )
+            raise AdapterRejected(site_id, [f"class says it is {adapter.site_id!r}, the caller said {site_id!r}"])
         with self._lock:
             self._adapters[adapter.site_id] = adapter
             self._digests[adapter.site_id] = digest
@@ -253,9 +247,7 @@ class Registry:
             raise AdapterRejected(site_id or getattr(module, "site_id", "?"), problems)
         adapter: Adapter = cls()
         if site_id and adapter.site_id != site_id:
-            raise AdapterRejected(
-                site_id, [f"module says it is {adapter.site_id!r}, the caller said {site_id!r}"]
-            )
+            raise AdapterRejected(site_id, [f"module says it is {adapter.site_id!r}, the caller said {site_id!r}"])
         with self._lock:
             self._adapters[adapter.site_id] = adapter
             self._digests[adapter.site_id] = digest or sha256(_source_of(module))
@@ -267,9 +259,7 @@ class Registry:
             raise AdapterRejected(site_id, problems)
         if not _NAME_RE.match(site_id or ""):
             raise AdapterRejected(site_id, [f"site_id {site_id!r} is not a lowercase identifier"])
-        module = importlib.util.module_from_spec(
-            importlib.util.spec_from_loader(f"armarium_adapter_{site_id}", loader=None)
-        )
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(f"armarium_adapter_{site_id}", loader=None))
         module.__dict__["__name__"] = f"armarium_adapter_{site_id}"
         try:
             exec(compile(source, f"<adapter:{site_id}>", "exec"), module.__dict__)

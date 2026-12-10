@@ -195,7 +195,5 @@ def test_the_generator_and_the_adapter_agree_without_a_server():
     html = site.text(site.sample)
     assert 'id="Content"' in html and "作者有话要说" in html
     body = html.split('id="Content"', 1)[1]
-    assert body.count("<p>") == 61, (
-        "sixty paragraphs plus the author's note; the repeated title is chrome, outside the container"
-    )
+    assert body.count("<p>") == 61, "sixty paragraphs plus the author's note; the repeated title is chrome, outside the container"
     assert "第1章" in html and "第1章" not in body, "the repeated title line is outside the body container"

@@ -65,9 +65,7 @@ def main(argv: list[str] | None = None) -> int:
     if not seen:
         print("no novels in this database", file=sys.stderr)
         return 1
-    print(
-        f"--- {'files disagree with the cache: see above' if bad else 'library cache agrees with the files'}"
-    )
+    print(f"--- {'files disagree with the cache: see above' if bad else 'library cache agrees with the files'}")
     return 1 if bad else 0
 
 

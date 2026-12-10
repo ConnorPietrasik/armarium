@@ -16,9 +16,7 @@ RETRY_STATUSES = (429, 500, 502, 503)
 
 
 class BrowserDriver(Protocol):
-    def render(
-        self, url: str, *, profile: str, wait_for: str | None = None
-    ) -> tuple[int, str, dict[str, str]]: ...
+    def render(self, url: str, *, profile: str, wait_for: str | None = None) -> tuple[int, str, dict[str, str]]: ...
 
 
 def host_of(url: str) -> str:

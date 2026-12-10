@@ -79,11 +79,7 @@ def space(db: DB, store: Store, novel_id: int, *, library_base: Path | str = "")
         "by_kind": space["by_kind"],
         "library_files": lib_files,
         "library_bytes": lib_bytes,
-        "chapters": int(
-            db.conn.execute(
-                "select count(*) from chapters where novel_id = ?", (novel_id,)
-            ).fetchone()[0]
-        ),
+        "chapters": int(db.conn.execute("select count(*) from chapters where novel_id = ?", (novel_id,)).fetchone()[0]),
     }
 
 
@@ -103,9 +99,7 @@ def _library_dir(novel, novel_id: int, library_base: Path | str) -> Path | None:
     return root if root != base else None
 
 
-def purge_novel(
-    db: DB, store: Store, novel_id: int, *, library_base: Path | str = ""
-) -> PurgeResult:
+def purge_novel(db: DB, store: Store, novel_id: int, *, library_base: Path | str = "") -> PurgeResult:
     novel = repo.get_novel(db, novel_id)
     if novel is None:
         raise PurgeError("no such novel", status=404)
@@ -115,15 +109,9 @@ def purge_novel(
             "book; purging is the separate act that deletes what it left on disk."
         )
 
-    claimed = int(
-        db.conn.execute(
-            "select count(*) from jobs where novel_id = ? and state = 'claimed'", (novel_id,)
-        ).fetchone()[0]
-    )
+    claimed = int(db.conn.execute("select count(*) from jobs where novel_id = ? and state = 'claimed'", (novel_id,)).fetchone()[0])
     dispatched = int(
-        db.conn.execute(
-            "select count(*) from agent_runs where novel_id = ? and state = 'dispatched'", (novel_id,)
-        ).fetchone()[0]
+        db.conn.execute("select count(*) from agent_runs where novel_id = ? and state = 'dispatched'", (novel_id,)).fetchone()[0]
     )
     if claimed or dispatched:
         raise PurgeError(
@@ -133,15 +121,9 @@ def purge_novel(
         )
 
     title = novel["title"] or ""
-    chapters = int(
-        db.conn.execute("select count(*) from chapters where novel_id = ?", (novel_id,)).fetchone()[0]
-    )
-    runs = int(
-        db.conn.execute("select count(*) from agent_runs where novel_id = ?", (novel_id,)).fetchone()[0]
-    )
-    events = int(
-        db.conn.execute("select count(*) from events where novel_id = ?", (novel_id,)).fetchone()[0]
-    )
+    chapters = int(db.conn.execute("select count(*) from chapters where novel_id = ?", (novel_id,)).fetchone()[0])
+    runs = int(db.conn.execute("select count(*) from agent_runs where novel_id = ?", (novel_id,)).fetchone()[0])
+    events = int(db.conn.execute("select count(*) from events where novel_id = ?", (novel_id,)).fetchone()[0])
 
     space = store.novel_space(novel_id)
     lib = _library_dir(novel, novel_id, library_base)

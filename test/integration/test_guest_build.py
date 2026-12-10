@@ -92,9 +92,7 @@ def run_build(env: Path) -> subprocess.CompletedProcess:
     )
 
 
-@pytest.mark.skipif(
-    not all(shutil.which(t) for t in BUILD_TOOLS), reason="the build script's tools are absent"
-)
+@pytest.mark.skipif(not all(shutil.which(t) for t in BUILD_TOOLS), reason="the build script's tools are absent")
 def test_the_build_refuses_to_bake_an_empty_machine_token(tmp_path):
     """A blank secret in a fresh .env is the default state, and an image baked with it is a brick."""
     out = run_build(build_env(tmp_path, ARMARIUM_SUBMIT_TOKEN=""))
@@ -102,9 +100,7 @@ def test_the_build_refuses_to_bake_an_empty_machine_token(tmp_path):
     assert "ARMARIUM_SUBMIT_TOKEN" in out.stderr and "FATAL" in out.stderr, out.stderr
 
 
-@pytest.mark.skipif(
-    not all(shutil.which(t) for t in BUILD_TOOLS), reason="the build script's tools are absent"
-)
+@pytest.mark.skipif(not all(shutil.which(t) for t in BUILD_TOOLS), reason="the build script's tools are absent")
 def test_the_build_refuses_to_bake_an_empty_model_key(tmp_path):
     """Same shape for the model key, which is the panel's `LLM_API_KEY` copied by deploy/setup.sh."""
     out = run_build(build_env(tmp_path, ARMARIUM_LLM_API_KEY=""))
@@ -112,9 +108,7 @@ def test_the_build_refuses_to_bake_an_empty_model_key(tmp_path):
     assert "ARMARIUM_LLM_API_KEY" in out.stderr and "LLM_API_KEY" in out.stderr, out.stderr
 
 
-@pytest.mark.skipif(
-    not all(shutil.which(t) for t in BUILD_TOOLS), reason="the build script's tools are absent"
-)
+@pytest.mark.skipif(not all(shutil.which(t) for t in BUILD_TOOLS), reason="the build script's tools are absent")
 def test_a_complete_env_reaches_the_privilege_check_not_the_secret_check(tmp_path):
     """The ordering is the point: configuration faults are found before root is demanded."""
     out = run_build(build_env(tmp_path))

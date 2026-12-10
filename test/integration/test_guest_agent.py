@@ -48,9 +48,7 @@ def test_healthz_names_the_agent_and_the_adapters(client):
     assert out["ok"] is True and out["agent_version"] == guest_agent.AGENT_VERSION
     from adapters import REGISTRY
 
-    assert out["adapters"] == {s: a.adapter_version for s, a in REGISTRY.items()}, (
-        "the guest carries the adapter code"
-    )
+    assert out["adapters"] == {s: a.adapter_version for s, a in REGISTRY.items()}, "the guest carries the adapter code"
     assert out["domains"] == 1 and out["allowlist_sha256"]
 
 
@@ -80,9 +78,7 @@ def test_probe_runs_the_real_adapter_in_the_guest(client, site):
     assert len(out["chapters"]) == 62 and out["bulk_links"], "download links discovered, not built"
 
 
-def test_bulk_scrape_from_the_guest_lands_as_chapters_and_queued_work(
-    db, store, agent, client, submit_server, site
-):
+def test_bulk_scrape_from_the_guest_lands_as_chapters_and_queued_work(db, store, agent, client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     out = client.dispatch_scrape(
         novel_id=novel_id,
@@ -104,9 +100,7 @@ def test_bulk_scrape_from_the_guest_lands_as_chapters_and_queued_work(
     assert novel_id, "and the app never contacted the site itself"
 
 
-def test_a_chapter_by_chapter_scrape_waits_the_politeness_interval(
-    db, store, agent, client, submit_server, site
-):
+def test_a_chapter_by_chapter_scrape_waits_the_politeness_interval(db, store, agent, client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     client.dispatch_scrape(
         novel_id=novel_id,
@@ -164,9 +158,7 @@ def test_a_visit_is_capped_and_a_bulk_file_never_is(db, store, agent, client, su
     assert len(repo.chapters_in_order(db, whole)) == 61, "a file that already arrived is stored whole"
 
 
-def test_a_visit_that_would_outrun_its_time_budget_stops_and_says_so(
-    db, store, agent, client, submit_server, site
-):
+def test_a_visit_that_would_outrun_its_time_budget_stops_and_says_so(db, store, agent, client, submit_server, site):
     slow = repo.create_novel(db, site.url("/read/27965/2.html"))
     out = client.dispatch_scrape(
         novel_id=slow,
@@ -237,9 +229,7 @@ def test_a_blocked_site_is_a_409_the_app_parks_on(db, store, agent, client, subm
 
     monkeypatch.setattr(guest_agent.scrape_contract, "run_scrape", blocked)
     with pytest.raises(VMError) as got:
-        client.dispatch_scrape(
-            novel_id=novel_id, url=site.url(BOOK_URL), adapter="shape_a", submit_to=submit_server.base_url
-        )
+        client.dispatch_scrape(novel_id=novel_id, url=site.url(BOOK_URL), adapter="shape_a", submit_to=submit_server.base_url)
     assert got.value.status == 409, got.value.reason
     assert "refused" in got.value.reason and "captcha" in got.value.reason, got.value.reason
 
@@ -271,9 +261,7 @@ def test_a_proxy_config_that_cannot_be_written_fails_the_request(tmp_path):
     base = f"http://127.0.0.1:{server.server_address[1]}"
     head = {"authorization": "Bearer vm-token"}
     try:
-        r = httpx.post(
-            f"{base}/guest/allowlist", json={"domains": ["www.shape-a.example"]}, headers=head, timeout=10.0
-        )
+        r = httpx.post(f"{base}/guest/allowlist", json={"domains": ["www.shape-a.example"]}, headers=head, timeout=10.0)
         assert r.status_code >= 500, r.text
         assert "cannot write" in r.json()["error"], r.text
         from app import scrape_contract
@@ -294,9 +282,7 @@ def test_the_digest_of_the_applied_list_is_the_digest_the_app_computes(tmp_path)
     guest = Guest(token="t", state_dir=tmp_path / "g")
     guest.apply_allowlist(["WWW.shape-a.example", " dl-one.example ", "www.shape-a.example"])
     assert guest.allowlist == ["dl-one.example", "www.shape-a.example"]
-    assert guest.sha(guest.allowlist) == scrape_contract.allowlist_sha256(
-        ["dl-one.example", "www.shape-a.example"]
-    )
+    assert guest.sha(guest.allowlist) == scrape_contract.allowlist_sha256(["dl-one.example", "www.shape-a.example"])
 
 
 def _standalone_guest(tmp_path, **over):
@@ -442,9 +428,7 @@ def test_a_router_exception_is_addresses_and_not_names(agent, client):
 
 
 def test_the_router_exception_file_fails_the_request_when_it_cannot_be_written(agent, client, monkeypatch):
-    monkeypatch.setattr(
-        guest_agent.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only"))
-    )
+    monkeypatch.setattr(guest_agent.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
     with pytest.raises(Exception) as exc:
         client.push_router("router.example", ["203.0.113.7"])
     assert "cannot write" in str(exc.value)
@@ -492,9 +476,7 @@ def test_a_push_leaves_a_reload_request_the_firewall_unit_can_see(agent, client)
 
     moved = client.push_router("router.example", ["198.51.100.4"], note="provider moved")
     assert moved["sha256"] != first["sha256"]
-    assert reqs() == sorted(
-        [f"router-exception.{first['sha256'][:12]}.req", f"router-exception.{moved['sha256'][:12]}.req"]
-    ), reqs()
+    assert reqs() == sorted([f"router-exception.{first['sha256'][:12]}.req", f"router-exception.{moved['sha256'][:12]}.req"]), reqs()
     assert json.loads((agent.state_dir / reqs()[-1]).read_text(encoding="utf-8"))["sha256"] == moved["sha256"]
 
 

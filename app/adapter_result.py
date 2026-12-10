@@ -56,9 +56,7 @@ def apply_draft(
             usage,
         )
 
-    checks = adapter_loop.check(
-        db, store, vm, site_id=site_id, source=source, evidence=evidence, novel_id=novel_id
-    )
+    checks = adapter_loop.check(db, store, vm, site_id=site_id, source=source, evidence=evidence, novel_id=novel_id)
     blocking = list(checks.get("blocking") or [])
     _, draft_path = store.put_text(
         DRAFT_KIND,
@@ -102,9 +100,7 @@ def apply_draft(
         )
         nxt = "review"
     elif round_ >= rounds:
-        adapter_loop.park(
-            db, novel_id, rounds=round_, findings=blocking, site_id=site_id, reason="rounds exhausted"
-        )
+        adapter_loop.park(db, novel_id, rounds=round_, findings=blocking, site_id=site_id, reason="rounds exhausted")
         nxt = "parked"
     else:
         adapter_loop.enqueue_draft(
@@ -119,11 +115,7 @@ def apply_draft(
         )
         nxt = "redraft"
 
-    said = (
-        f"round {round_}: "
-        + ("checks passed" if checks.get("ok") else f"{len(blocking)} blocking finding(s)")
-        + f" -> {nxt}"
-    )
+    said = f"round {round_}: " + ("checks passed" if checks.get("ok") else f"{len(blocking)} blocking finding(s)") + f" -> {nxt}"
     _close(db, stored, queue_id, ok=True)
     repo.finish_agent_run(
         db,
@@ -136,8 +128,7 @@ def apply_draft(
     )
     db.event(
         "adapter",
-        f"{site_id} round {round_}: {said}"
-        + (f" — {blocking[0]['kind']}: {blocking[0]['detail']}" if blocking else ""),
+        f"{site_id} round {round_}: {said}" + (f" — {blocking[0]['kind']}: {blocking[0]['detail']}" if blocking else ""),
         novel_id=novel_id,
     )
     return {
@@ -190,8 +181,7 @@ def apply_review(
     added = [
         {
             "kind": str(f.get("unknown_kind") or f.get("kind") or "other"),
-            "detail": f"[reviewer] {f.get('detail')}"
-            + (f" ({f.get('paragraph')})" if f.get("paragraph") else ""),
+            "detail": f"[reviewer] {f.get('detail')}" + (f" ({f.get('paragraph')})" if f.get("paragraph") else ""),
             "blocking": True,
         }
         for f in blocking

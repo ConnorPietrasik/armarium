@@ -32,6 +32,7 @@ CHUNK = 4096
 LIBRARY_TEXT_FILES = ("style.md", "open-questions.md")
 ARTIFACT_MAX_CHARS = 400_000
 
+
 def _inside_store(root: Path, path: str) -> bool:
     """Is `path` a file inside the store? Symlinks resolved, so `..` and a link out both fail."""
     try:
@@ -39,6 +40,7 @@ def _inside_store(root: Path, path: str) -> bool:
     except OSError:
         return False
     return resolved.is_file() and root in resolved.parents
+
 
 def _run_artifacts(run: dict, store_root: Path) -> list[dict]:
     """What one run left in the store, as `{name, path, bytes, present}`."""
@@ -68,6 +70,7 @@ def _run_artifacts(run: dict, store_root: Path) -> list[dict]:
             add(str(entry), "")
     return out
 
+
 def _no_cache(inner):
     """Wrap an ASGI app so every response says `cache-control: no-cache`."""
 
@@ -80,6 +83,7 @@ def _no_cache(inner):
         await inner(scope, receive, send_with_header)
 
     return wrapped
+
 
 def create_ui_app(
     db: DB,
@@ -95,9 +99,7 @@ def create_ui_app(
         row = repo.get_novel(db, novel_id)
         if row is None:
             return None
-        lib = library_at(
-            library_base, novel_id, title=row["title"] or "", recorded=repo.novel_library(db, novel_id)
-        )
+        lib = library_at(library_base, novel_id, title=row["title"] or "", recorded=repo.novel_library(db, novel_id))
         lib.ensure()
         if repo.novel_library(db, novel_id) != str(lib.root):
             repo.set_novel_library(db, novel_id, str(lib.root))
@@ -128,9 +130,7 @@ def create_ui_app(
     @app.get("/api/novels")
     async def novels(archived: str = "no"):
         want = str(archived or "").strip().lower() in ("1", "true", "yes", "only")
-        rows = db.conn.execute(
-            "select * from novels where archived = ? order by id desc", (1 if want else 0,)
-        ).fetchall()
+        rows = db.conn.execute("select * from novels where archived = ? order by id desc", (1 if want else 0,)).fetchall()
         return [
             {
                 **dict(r),
@@ -189,8 +189,7 @@ def create_ui_app(
                 + (
                     ""
                     if host_allowed
-                    else f" — and {host} is not on the site allowlist, so add it in "
-                    "Operations or the evidence pass will be refused"
+                    else f" — and {host} is not on the site allowlist, so add it in Operations or the evidence pass will be refused"
                 ),
                 novel_id=novel_id,
             )
@@ -353,9 +352,7 @@ def create_ui_app(
             return JSONResponse({"error": "no such translation"}, status_code=404)
         chapter = repo.get_chapter(db, int(t["chapter_id"]))
         previous = chapter["current_translation"] if chapter else None
-        db.write(
-            "update chapters set current_translation = ? where id = ?", (translation_id, int(t["chapter_id"]))
-        )
+        db.write("update chapters set current_translation = ? where id = ?", (translation_id, int(t["chapter_id"])))
         db.event(
             "translation",
             f"#{translation_id} is now current (was #{previous})",
@@ -496,9 +493,7 @@ def create_ui_app(
             "entries": entries,
             "broken": rebuilt["broken"],
             "style": lib.style_path.read_text(encoding="utf-8") if lib.style_path.exists() else "",
-            "open_questions": (
-                lib.questions_path.read_text(encoding="utf-8") if lib.questions_path.exists() else ""
-            ),
+            "open_questions": (lib.questions_path.read_text(encoding="utf-8") if lib.questions_path.exists() else ""),
         }
 
     @app.post("/api/novels/{novel_id}/library/rebuild")
@@ -512,16 +507,14 @@ def create_ui_app(
 
     @app.post("/api/novels/{novel_id}/library/rename")
     def library_name_rename(novel_id: int, body: dict):
-        """"I hate this name": change the spelling and carry it through the book."""
+        """ "I hate this name": change the spelling and carry it through the book."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
         slug, target = str(body.get("slug") or ""), str(body.get("target") or "")
         if not slug or not target:
             return JSONResponse({"error": "slug and target required"}, status_code=422)
-        out = library_rename.rename_target(
-            db, store, lib, slug, target, requeue=bool(body.get("requeue", True))
-        )
+        out = library_rename.rename_target(db, store, lib, slug, target, requeue=bool(body.get("requeue", True)))
         if not out.get("ok"):
             return JSONResponse({"error": out.get("reason") or "rename failed"}, status_code=409)
         return out
@@ -574,9 +567,7 @@ def create_ui_app(
             return JSONResponse({"error": str(e)}, status_code=422)
         path = lib.entry_path(entry.slug)
         if path.exists():
-            return JSONResponse(
-                {"error": f"{entry.slug} already exists: edit it instead of creating it"}, status_code=409
-            )
+            return JSONResponse({"error": f"{entry.slug} already exists: edit it instead of creating it"}, status_code=409)
         lib_index.rebuild(db, novel_id, lib)
         taken = lib_index.claims(db, novel_id, entry.names, except_slug=entry.slug)
         if taken:
@@ -646,8 +637,7 @@ def create_ui_app(
             new_aliases = tuple(str(a).strip() for a in (body.get("aliases") or ()) if str(a).strip())
             changes["aliases"] = new_aliases
         stored = db.conn.execute(
-            "select count(*) n from translations t join chapters c on c.id = t.chapter_id "
-            "where c.novel_id = ?",
+            "select count(*) n from translations t join chapters c on c.id = t.chapter_id where c.novel_id = ?",
             (novel_id,),
         ).fetchone()["n"]
         if stored and "target" in changes and changes["target"] and changes["target"] != current.target:
@@ -697,8 +687,7 @@ def create_ui_app(
         lib_index.sync(db, novel_id, merged, digest=new_digest, path=path)
         db.event(
             "library",
-            f"entry edited: {merged.term} → {merged.target or '?'}"
-            + (f" (decided: {', '.join(merged.locked)})" if merged.locked else ""),
+            f"entry edited: {merged.term} → {merged.target or '?'}" + (f" (decided: {', '.join(merged.locked)})" if merged.locked else ""),
             novel_id,
         )
         return {"ok": True, "slug": merged.slug, "sha256": new_digest, "locked": list(merged.locked)}
@@ -761,9 +750,7 @@ def create_ui_app(
         pushed = None
         if vm is not None:
             try:
-                pushed = vm.push_allowlist(
-                    [str(r["domain"]) for r in repo.allowlist_rows(db)], note=f"ui add {domain}"
-                )
+                pushed = vm.push_allowlist([str(r["domain"]) for r in repo.allowlist_rows(db)], note=f"ui add {domain}")
             except VMError as e:
                 return JSONResponse({"added": added, "push_error": e.reason}, status_code=502)
         return {"added": added, "pushed": pushed}
@@ -774,9 +761,7 @@ def create_ui_app(
         pushed = None
         if vm is not None:
             try:
-                pushed = vm.push_allowlist(
-                    [str(r["domain"]) for r in repo.allowlist_rows(db)], note=f"ui remove {domain}"
-                )
+                pushed = vm.push_allowlist([str(r["domain"]) for r in repo.allowlist_rows(db)], note=f"ui remove {domain}")
             except VMError as e:
                 return JSONResponse({"removed": removed, "push_error": e.reason}, status_code=502)
         return {"removed": removed, "pushed": pushed}
@@ -805,9 +790,7 @@ def create_ui_app(
             while time.monotonic() < deadline:
                 if await request.is_disconnected():
                     return
-                rows = db.conn.execute(
-                    "select * from events where id > ? order by id limit 50", (last,)
-                ).fetchall()
+                rows = db.conn.execute("select * from events where id > ? order by id limit 50", (last,)).fetchall()
                 for r in rows:
                     last = int(r["id"])
                     yield f"data: {json.dumps(dict(r), ensure_ascii=False)}\n\n"

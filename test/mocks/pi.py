@@ -239,9 +239,7 @@ def _echo_translation(source: str, index: str) -> str:
         line = para
         for term, target in targets:
             line = line.replace(term, target.strip())
-        line = re.sub(
-            r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff]+", "something in Chinese", line
-        )
+        line = re.sub(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff]+", "something in Chinese", line)
         out.append(line.strip())
     return "\n\n".join(out) + "\n"
 

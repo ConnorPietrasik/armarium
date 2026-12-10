@@ -21,9 +21,7 @@ def seeded(db, store, novel, chapter, router, monkeypatch):
     from app.library.layout import for_novel
 
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
-    db.set_setting(
-        "provider", {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"}
-    )
+    db.set_setting("provider", {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"})
     novel_id, chapter_id = chapter
     revision_id = int(repo.get_chapter(db, chapter_id)["current_revision"])
     _digest, target = store.put_text("translations", novel_id, "Xizhi looked up.\n")
@@ -173,9 +171,7 @@ def test_chapter_detail_carries_translation_annotations_findings_and_history(ui_
     assert body["state"] == "final"
     assert body["translation"]["id"] == seeded["translation_id"]
     assert body["translation"]["model"] == "radiance"
-    assert "prompt_version" in body["translation"] and body["translation"]["prompt_version"].startswith(
-        "agent:"
-    )
+    assert "prompt_version" in body["translation"] and body["translation"]["prompt_version"].startswith("agent:")
     assert all(a["span_end"] > a["span_start"] for a in body["annotations"]), "offsets resolved"
     assert body["findings"] == [], "a clean review leaves nothing open"
     assert [h["id"] for h in body["history"]] == [seeded["translation_id"]]
@@ -229,9 +225,7 @@ def test_queue_and_reading_position_drive_priority(ui_client, db, seeded):
     db.set_setting("worker_heartbeat", {"at": repo.now(), "worker": "host:1:2"})
     assert float(ui_client.get("/api/queue").json()["worker_age_s"]) < 5
 
-    other = ui_client.post(
-        "/api/novels", json={"url": "https://shape-a.example/read/42424/", "dispatch": False}
-    )
+    other = ui_client.post("/api/novels", json={"url": "https://shape-a.example/read/42424/", "dispatch": False})
     nid = other.json()["novel_id"]
     r = ui_client.post(f"/api/novels/{nid}/read/7")
     assert r.json()["ok"] is True
@@ -340,10 +334,7 @@ def test_doctor_reports_locally_without_lying_about_the_server(ui_client, seeded
 
 
 def test_allowlist_crud_is_db_owned_and_logged(ui_client, db):
-    assert (
-        ui_client.post("/api/allowlist", json={"domain": "shape-a.example", "note": "pilot"}).json()["added"]
-        is True
-    )
+    assert ui_client.post("/api/allowlist", json={"domain": "shape-a.example", "note": "pilot"}).json()["added"] is True
     assert [d["domain"] for d in ui_client.get("/api/allowlist").json()] == ["shape-a.example"]
     assert ui_client.post("/api/allowlist", json={}).status_code == 422
     assert ui_client.delete("/api/allowlist", params={"domain": "shape-a.example"}).json()["removed"] is True
@@ -364,9 +355,7 @@ def test_allowlist_pushes_to_the_vm_and_reports_a_guest_failure(ui_client_with_v
 
 
 def test_adding_a_novel_probes_through_the_vm_and_queues_bulk(ui_client_with_vm, db, site):
-    r = ui_client_with_vm.post(
-        "/api/novels", json={"url": site.url("/read/27965/2.html"), "adapter_id": "shape_a"}
-    )
+    r = ui_client_with_vm.post("/api/novels", json={"url": site.url("/read/27965/2.html"), "adapter_id": "shape_a"})
     assert r.status_code == 200
     body = r.json()
     assert body["probe"]["title"] == "例书" and body["probe"]["chapters"]
@@ -417,8 +406,7 @@ def test_moving_the_current_pointer_never_touches_history(ui_client, seeded, db,
     cur = db.conn.execute("select * from translations where id = ?", (tid,)).fetchone()
     _, path = store.put_text("translations", seeded["novel_id"], "a corrected reading\n\nsecond paragraph")
     tid2 = db.conn.execute(
-        "insert into translations(chapter_id, revision_id, created_at, model, status, target_path, "
-        "fix_rounds_used) values(?,?,?,?,?,?,?)",
+        "insert into translations(chapter_id, revision_id, created_at, model, status, target_path, fix_rounds_used) values(?,?,?,?,?,?,?)",
         (cur["chapter_id"], cur["revision_id"], repo.now(), "other-model", "final", path, 0),
     ).lastrowid
 
@@ -434,20 +422,12 @@ def test_the_spa_only_calls_endpoints_that_exist(ui_client):
     from pathlib import Path
 
     js = (Path(__file__).resolve().parents[2] / "static" / "app.js").read_text(encoding="utf-8")
-    used = {
-        re.sub(r"\$\{[^}]*\}", "1", p) for p in re.findall(r"""[`"'](/(?:api|healthz|static)/[^`"'?]*)""", js)
-    }
+    used = {re.sub(r"\$\{[^}]*\}", "1", p) for p in re.findall(r"""[`"'](/(?:api|healthz|static)/[^`"'?]*)""", js)}
     assert len(used) >= 10, f"the extraction found almost nothing: {sorted(used)}"
 
     templates = [r.path for r in ui_client.app.routes if hasattr(r, "path")]
     patterns = {
-        t: re.compile(
-            "^"
-            + "".join(
-                "/[^/]+" if seg.startswith("{") else "/" + re.escape(seg) for seg in t.strip("/").split("/")
-            )
-            + "$"
-        )
+        t: re.compile("^" + "".join("/[^/]+" if seg.startswith("{") else "/" + re.escape(seg) for seg in t.strip("/").split("/")) + "$")
         for t in templates
     }
     dead = [u for u in sorted(used) if not any(rx.fullmatch(u) for rx in patterns.values())]
@@ -560,8 +540,9 @@ def test_an_object_that_is_gone_says_so(seeded, ui_client):
     from pathlib import Path
 
     Path(run["events_path"]).unlink()
-    names = {a["name"]: a for a in ui_client.get(
-        f"/api/chapters/{seeded['chapter_id']}/runs", headers=HEADERS).json()["runs"][0]["artifacts"]}
+    names = {
+        a["name"]: a for a in ui_client.get(f"/api/chapters/{seeded['chapter_id']}/runs", headers=HEADERS).json()["runs"][0]["artifacts"]
+    }
     assert names["events.jsonl"]["present"] is False and names["job.json"]["present"] is True
     r = ui_client.get(f"/api/agent-runs/{job_id}/artifact?name=events.jsonl", headers=HEADERS)
     assert r.status_code == 410 and "not in the store" in r.text

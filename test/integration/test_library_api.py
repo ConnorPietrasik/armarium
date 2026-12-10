@@ -24,9 +24,7 @@ def seeded(ui_client: TestClient, db, novel: int) -> str:
     return r.json()["path"]
 
 
-def test_rebuild_is_idempotent_and_the_files_are_where_it_said(
-    ui_client: TestClient, novel: int, seeded: str
-):
+def test_rebuild_is_idempotent_and_the_files_are_where_it_said(ui_client: TestClient, novel: int, seeded: str):
     out = ui_client.post(f"/api/novels/{novel}/library/rebuild").json()
     assert (out["entries"], out["broken"], out["stale_removed"]) == (2, [], []), "rebuild is idempotent"
     assert Path(seeded, "cast", "西稚.md").exists() and Path(seeded, "cast", "明野.md").exists()
@@ -43,14 +41,10 @@ def test_the_library_lists_entries_with_their_digests(ui_client: TestClient, nov
     assert out["broken"] == []
 
 
-def test_a_spelling_the_book_already_uses_cannot_be_edited_away(
-    ui_client: TestClient, db, novel, chapter, store, seeded
-):
+def test_a_spelling_the_book_already_uses_cannot_be_edited_away(ui_client: TestClient, db, novel, chapter, store, seeded):
     chapter_id, revision_id = chapter
     _digest, path = store.put_text("translations", novel, "Xi Zhi waited at the gate.\n")
-    tid = repo.add_translation(
-        db, chapter_id, revision_id, model="m", prompt_version="agent:000000000000", target_path=path
-    )
+    tid = repo.add_translation(db, chapter_id, revision_id, model="m", prompt_version="agent:000000000000", target_path=path)
     repo.set_current_translation(db, chapter_id, tid)
     repo.set_chapter_state(db, chapter_id, "final")
 
@@ -84,9 +78,7 @@ def test_an_edit_settles_the_fields_it_touches(ui_client: TestClient, novel: int
         },
     )
     assert r.status_code == 200, r.text
-    assert r.json()["locked"] == ["gender", "target"], (
-        "an edit locks what it touches and keeps what was locked"
-    )
+    assert r.json()["locked"] == ["gender", "target"], "an edit locks what it touches and keeps what was locked"
     text = Path(seeded, "cast", "西稚.md").read_text(encoding="utf-8")
     assert "Xi Zhi (she)" in text and "Decided: she" in text and "locked: [gender, target]" in text
     events = [e["message"] for e in ui_client.get(f"/api/novels/{novel}").json()["events"]]
@@ -100,9 +92,7 @@ def test_an_edit_settles_the_fields_it_touches(ui_client: TestClient, novel: int
 
 def test_prose_sections_come_back_split_and_can_be_replaced(ui_client: TestClient, novel: int, seeded: str):
     """The API shows a human the same sections an agent is handed, and `slots` means replace."""
-    ui_client.put(
-        f"/api/novels/{novel}/library/明野", json={"body": "## who\nThe protagonist.\n\n## note\nHe/him."}
-    )
+    ui_client.put(f"/api/novels/{novel}/library/明野", json={"body": "## who\nThe protagonist.\n\n## note\nHe/him."})
     got = ui_client.get(f"/api/novels/{novel}/library/明野").json()
     assert got["sections"] == {"who": "The protagonist.", "note": "He/him."}
     assert got["lockable"] == ["target", "literal", "aliases", "gender", "role", "kind"]
@@ -177,9 +167,7 @@ def test_an_unreadable_entry_is_reported_loudly(ui_client: TestClient, novel: in
 
 def test_the_index_and_the_files_stay_agreed(ui_client: TestClient, db, novel: int, seeded: str):
     ui_client.put(f"/api/novels/{novel}/library/西稚", json={"target": "Sister Zhi", "gender": "female"})
-    row = db.conn.execute(
-        "select * from library_index where novel_id = ? and term = '西稚'", (novel,)
-    ).fetchone()
+    row = db.conn.execute("select * from library_index where novel_id = ? and term = '西稚'", (novel,)).fetchone()
     assert row["target"] == "Sister Zhi" and row["locked"] == 1 and row["slug"] == "西稚"
 
 
@@ -191,17 +179,13 @@ def test_a_renamed_book_keeps_its_library(ui_client: TestClient, db, novel: int,
     assert out["path"] == seeded and len(out["entries"]) == 2
 
 
-def test_a_second_surface_form_of_a_name_is_an_alias_not_an_entry(
-    ui_client: TestClient, novel: int, seeded: str
-):
+def test_a_second_surface_form_of_a_name_is_an_alias_not_an_entry(ui_client: TestClient, novel: int, seeded: str):
     ok = ui_client.post(
         f"/api/novels/{novel}/library",
         json={"term": "青云宗", "kind": "org", "target": "Qingyun Sect", "aliases": ["青云门"]},
     )
     assert ok.status_code == 200, ok.text
-    dup = ui_client.post(
-        f"/api/novels/{novel}/library", json={"term": "青云门", "target": "Azure Cloud Sect"}
-    )
+    dup = ui_client.post(f"/api/novels/{novel}/library", json={"term": "青云门", "target": "Azure Cloud Sect"})
     assert dup.status_code == 409 and "青云宗.md" in dup.json()["error"]
     steal = ui_client.put(f"/api/novels/{novel}/library/明野", json={"aliases": ["青云门"]})
     assert steal.status_code == 409 and "青云宗" in steal.json()["error"]
@@ -227,9 +211,7 @@ def test_a_name_carries_its_kind_and_what_it_means(ui_client: TestClient, novel:
     assert "Heavenly Stuff" in Path(seeded, "cast", "天材阁.md").read_text(encoding="utf-8")
 
     person = ui_client.put(f"/api/novels/{novel}/library/明野", json={"kind": "person", "gender": "male"})
-    assert person.json()["locked"] == ["gender", "target", "kind"], (
-        "the edit adds what it touched to what was already decided"
-    )
+    assert person.json()["locked"] == ["gender", "target", "kind"], "the edit adds what it touched to what was already decided"
     assert ui_client.get(f"/api/novels/{novel}/library/明野").json()["kind"] == "person"
 
 
@@ -241,12 +223,8 @@ def test_renaming_a_name_re_renders_the_final_chapters_and_keeps_the_old_one(
 ):
     """ "I hate this name" is the operator's own decision, and the store stays immutable."""
     chapter_id, rev_id = chapter
-    _digest, path = store.put_text(
-        "translations", novel, "Xi Zhi looked at Ming Ye.\n\nXi Zhi said nothing.\n"
-    )
-    old_id = repo.add_translation(
-        db, chapter_id, rev_id, model="radiance", prompt_version="agent:000000000000", target_path=path
-    )
+    _digest, path = store.put_text("translations", novel, "Xi Zhi looked at Ming Ye.\n\nXi Zhi said nothing.\n")
+    old_id = repo.add_translation(db, chapter_id, rev_id, model="radiance", prompt_version="agent:000000000000", target_path=path)
     repo.set_translation_status(db, old_id, "final", {"verdict": "clean"})
     repo.set_current_translation(db, chapter_id, old_id)
     repo.set_chapter_state(db, chapter_id, "final")
@@ -258,45 +236,28 @@ def test_renaming_a_name_re_renders_the_final_chapters_and_keeps_the_old_one(
 
     now = repo.get_chapter(db, chapter_id)
     assert int(now["current_translation"]) != old_id, "a rename is a new candidate, not an edit"
-    assert "Sai looked at Ming Ye" in store.text_of(
-        repo.get_translation(db, int(now["current_translation"]))["target_path"]
-    )
+    assert "Sai looked at Ming Ye" in store.text_of(repo.get_translation(db, int(now["current_translation"]))["target_path"])
     assert store.text_of(repo.get_translation(db, old_id)["target_path"]).count("Xi Zhi") == 2, (
         "the object the rename replaced is still readable"
     )
     card = ui_client.get(f"/api/novels/{novel}/library/西稚").json()
     assert card["target"] == "Sai" and "target" in card["locked"], "the rename is a decision, and it says so"
-    assert [
-        e["target"]
-        for e in ui_client.get(f"/api/novels/{novel}/library").json()["entries"]
-        if e["term"] == "西稚"
-    ] == ["Sai"]
+    assert [e["target"] for e in ui_client.get(f"/api/novels/{novel}/library").json()["entries"] if e["term"] == "西稚"] == ["Sai"]
 
 
-def test_a_rename_that_changes_nothing_is_answered_not_applied(
-    ui_client: TestClient, novel: int, seeded: str
-):
+def test_a_rename_that_changes_nothing_is_answered_not_applied(ui_client: TestClient, novel: int, seeded: str):
     same = ui_client.post(f"/api/novels/{novel}/library/rename", json={"slug": "西稚", "target": "Xi Zhi"})
     assert same.status_code == 409 and "already spelled" in same.json()["error"]
-    assert (
-        ui_client.post(
-            f"/api/novels/{novel}/library/rename", json={"slug": "无此名", "target": "Nobody"}
-        ).status_code
-        == 409
-    )
+    assert ui_client.post(f"/api/novels/{novel}/library/rename", json={"slug": "无此名", "target": "Nobody"}).status_code == 409
     assert ui_client.post(f"/api/novels/{novel}/library/rename", json={"slug": "西稚"}).status_code == 422
 
 
-def test_a_chapter_still_in_flight_is_re_queued_not_re_written(
-    ui_client: TestClient, db, store, novel: int, chapter, seeded: str
-):
+def test_a_chapter_still_in_flight_is_re_queued_not_re_written(ui_client: TestClient, db, store, novel: int, chapter, seeded: str):
     from app import jobs
 
     chapter_id, rev_id = chapter
     _digest, path = store.put_text("translations", novel, "Xi Zhi waited.\n")
-    tid = repo.add_translation(
-        db, chapter_id, rev_id, model="radiance", prompt_version="agent:000000000000", target_path=path
-    )
+    tid = repo.add_translation(db, chapter_id, rev_id, model="radiance", prompt_version="agent:000000000000", target_path=path)
     repo.set_current_translation(db, chapter_id, tid)
     repo.set_chapter_state(db, chapter_id, "candidate")
 
@@ -307,9 +268,7 @@ def test_a_chapter_still_in_flight_is_re_queued_not_re_written(
     assert queued is not None and int(queued.chapter_id) == chapter_id
 
 
-def test_rebuild_is_the_route_that_admits_it_cannot_read_a_file(
-    ui_client: TestClient, novel: int, seeded: str
-):
+def test_rebuild_is_the_route_that_admits_it_cannot_read_a_file(ui_client: TestClient, novel: int, seeded: str):
     """The button an operator presses when the cast looks wrong has to say what is wrong with it."""
     import json as _json
 
@@ -324,22 +283,16 @@ def test_rebuild_is_the_route_that_admits_it_cannot_read_a_file(
     assert entry["sha256"] != card.read_text(encoding="utf-8")
 
 
-def test_the_reader_can_ask_what_a_pinned_name_means(
-    ui_client: TestClient, db, store, novel: int, chapter, seeded: str
-):
+def test_the_reader_can_ask_what_a_pinned_name_means(ui_client: TestClient, db, store, novel: int, chapter, seeded: str):
     chapter_id, rev_id = chapter
     ui_client.post(
         f"/api/novels/{novel}/library",
         json={"term": "天材阁", "kind": "org", "target": "Tiancai Pavilion", "literal": "Heavenly Material"},
     )
-    ui_client.post(
-        f"/api/novels/{novel}/library", json={"term": "青云宗", "kind": "org", "target": "Qingyun Sect"}
-    )
+    ui_client.post(f"/api/novels/{novel}/library", json={"term": "青云宗", "kind": "org", "target": "Qingyun Sect"})
     text = "He bought a pill at the Tiancai Pavilion, outside the gates of the Qingyun Sect."
     _digest, path = store.put_text("txt", novel, text)
-    tid = repo.add_translation(
-        db, chapter_id, rev_id, model="m", prompt_version="agent:000000000000", target_path=path
-    )
+    tid = repo.add_translation(db, chapter_id, rev_id, model="m", prompt_version="agent:000000000000", target_path=path)
     names = ui_client.get(f"/api/translations/{tid}/names").json()["names"]
     assert [n["target"] for n in names] == ["Tiancai Pavilion", "Qingyun Sect"]
     assert names[0]["term"] == "天材阁" and names[0]["literal"] == "Heavenly Material"

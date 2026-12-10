@@ -18,9 +18,7 @@ def test_every_hole_in_the_template_is_one_the_runner_fills():
     assert holes == set(guest_agent.PLACEHOLDERS), (
         f"the template asks for {sorted(holes)} and the runner fills {sorted(guest_agent.PLACEHOLDERS)}"
     )
-    assert guest_agent.KEY_PLACEHOLDER not in holes, (
-        "the key is expanded by pi, never by us — it must not appear as a hole anything fills"
-    )
+    assert guest_agent.KEY_PLACEHOLDER not in holes, "the key is expanded by pi, never by us — it must not appear as a hole anything fills"
 
 
 def test_the_smoke_script_renders_through_the_runner_and_checks_what_it_wrote():
@@ -35,9 +33,7 @@ def test_the_smoke_script_renders_through_the_runner_and_checks_what_it_wrote():
         "pi's own error for an unparseable config is 'No models available' — the script has to name the "
         "real problem before pi gets the chance to misdescribe it"
     )
-    assert 'sed -e "s|@ARMARIUM' not in script, (
-        "a second renderer of models.json.in is how this file's reason for existing disappeared"
-    )
+    assert 'sed -e "s|@ARMARIUM' not in script, "a second renderer of models.json.in is how this file's reason for existing disappeared"
     assert guest_agent.KEY_PLACEHOLDER in script, (
         "the key stays a literal pi expands: substituting it would put the secret in a file the agent reads"
     )

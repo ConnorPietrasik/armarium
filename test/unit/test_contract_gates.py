@@ -71,7 +71,7 @@ def test_a_backtick_in_a_double_quoted_message_is_a_command_too(tmp_path, monkey
         "echo 'use `ls` to see it'\n",
         'echo "  checkout: $(git_at) as it stands"\n',
         'echo "run \\`make lock\\` first"\n',
-        'echo ok  # would have run `rm -rf` if this were a heredoc\n',
+        "echo ok  # would have run `rm -rf` if this were a heredoc\n",
     ],
 )
 def test_a_backtick_outside_shell_code_is_typography(tmp_path, monkeypatch, script):
@@ -85,17 +85,13 @@ def test_the_real_deploy_scripts_pass_the_real_gate(tmp_path, monkeypatch):
     check_contract.check_heredoc_expansion(rep)
     assert rep.failures == [], rep.failures
 
+
 def test_a_pipeline_that_stops_reading_is_not_a_test_under_pipefail(tmp_path, monkeypatch):
     rep = run(
         "check_pipefail_pipelines",
         tmp_path,
         monkeypatch,
-        {
-            "setup.sh": (
-                "set -euo pipefail\n"
-                "if virsh net-info default | grep -qi 'Active:.*yes'; then echo up; fi\n"
-            )
-        },
+        {"setup.sh": ("set -euo pipefail\nif virsh net-info default | grep -qi 'Active:.*yes'; then echo up; fi\n")},
     )
     assert len(rep.failures) == 1, rep.failures
     assert "setup.sh:2" in rep.failures[0]
@@ -122,7 +118,7 @@ def test_a_head_at_the_end_of_a_pipe_is_the_same_trap(tmp_path, monkeypatch):
         "check_pipefail_pipelines",
         tmp_path,
         monkeypatch,
-        {"guest/guest/armarium-nftables.sh": "set -euo pipefail\nP=\"$(nft list table x | head -1)\"\n"},
+        {"guest/guest/armarium-nftables.sh": 'set -euo pipefail\nP="$(nft list table x | head -1)"\n'},
     )
     assert len(rep.failures) == 1, rep.failures
     assert "armarium-nftables.sh:2" in rep.failures[0]
@@ -138,10 +134,10 @@ def test_a_panel_fragment_copied_into_a_pipefail_script_is_scanned_too(tmp_path,
             "portcullis/fragments.md": (
                 "# fragments\n\n```sh\n"
                 "if sudo -u panel sudo -n /usr/local/libexec/panel-do --list 2>/dev/null \\\\"
-                "    | grep -q '\"name\":\"armarium-status\"'; then ok yes; fi\n"
+                '    | grep -q \'"name":"armarium-status"\'; then ok yes; fi\n'
                 "```\n"
             ),
-            "doctor.sh": "set -euo pipefail\nout=\"$(deploy/doctor.sh --host)\"\n",
+            "doctor.sh": 'set -euo pipefail\nout="$(deploy/doctor.sh --host)"\n',
         },
     )
     assert len(rep.failures) == 1, rep.failures
@@ -161,13 +157,10 @@ def test_matching_a_libvirt_attribute_by_double_quote_reads_a_live_box_as_an_emp
         tmp_path,
         monkeypatch,
         {
-            "setup.sh": (
-                'HOST_IP="$(printf \'%s\\n\' "$NET_XML"\n'
-                '  | sed -n \'s:.*<ip address="\\([^"]*\\)".*:\\1:p\' | sed -n 1p)"\n'
-            ),
+            "setup.sh": ('HOST_IP="$(printf \'%s\\n\' "$NET_XML"\n  | sed -n \'s:.*<ip address="\\([^"]*\\)".*:\\1:p\' | sed -n 1p)"\n'),
             "survey.sh": (
                 '  kv "  network of $d" "$(virsh dumpxml "$d" | awk \'/<interface/,/<\\/interface>/\'\n'
-                '    | grep -oE \'type="[^"]*"\' | tr \'\\n\' \' \')" \n'
+                "    | grep -oE 'type=\"[^\"]*\"' | tr '\\n' ' ')\" \n"
             ),
         },
     )
@@ -182,8 +175,8 @@ def test_matching_a_libvirt_attribute_by_double_quote_reads_a_live_box_as_an_emp
     [
         """BRIDGE="$(printf '%s\\n' "$NET_XML" | sed -n "s:.*<bridge name=[\\"']\\([^\\"']*\\)[\\"'].*:\\1:p")"\n""",
         'GUEST_NET="$(ip -o -4 route show dev "$BRIDGE" | awk \'$1 ~ /\\// {print $1; exit}\')"\n',
-        "# the sed that used to read them matched `<ip address=\"...\">` — double quotes, and it matched nothing\n",
-        'NET_WHY="libvirt defines \'default\' on $BRIDGE, but $BRIDGE carries no IPv4 address"\n',
+        '# the sed that used to read them matched `<ip address="...">` — double quotes, and it matched nothing\n',
+        "NET_WHY=\"libvirt defines 'default' on $BRIDGE, but $BRIDGE carries no IPv4 address\"\n",
     ],
 )
 def test_a_quote_agnostic_matcher_is_not_the_bug(tmp_path, monkeypatch, script):
@@ -202,12 +195,7 @@ def test_a_fragment_that_does_not_parse_is_a_failed_update(tmp_path, monkeypatch
         "check_panel_fragments",
         tmp_path,
         monkeypatch,
-        {
-            "portcullis/fragments.md": (
-                "## the section\n\n"
-                "```sh\nif [ -x /opt/armarium-repo ]; then\n  ok \"there it is\"\n```\n"
-            )
-        },
+        {"portcullis/fragments.md": ('## the section\n\n```sh\nif [ -x /opt/armarium-repo ]; then\n  ok "there it is"\n```\n')},
     )
     assert len(rep.failures) == 1, rep.failures
     assert "fragments.md block 1" in rep.failures[0], rep.failures[0]

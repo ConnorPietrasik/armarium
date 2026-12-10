@@ -107,9 +107,7 @@ def test_an_installed_adapter_survives_a_restart_by_being_written_again(tmp_path
     store = Store.open(tmp_path / "store")
     cfg = Config(adapter_dir=str(tmp_path / "adapters"))
 
-    out = adapters_runtime.install(
-        db, store, site_id="goodsite", source=GOOD, version="1.0.0", hosts=("good.example",)
-    )
+    out = adapters_runtime.install(db, store, site_id="goodsite", source=GOOD, version="1.0.0", hosts=("good.example",))
     assert out["digest"] and (tmp_path / "store").exists()
     assert repo.active_adapter(db, "goodsite") is not None
 
@@ -151,9 +149,7 @@ def test_materialize_reports_a_refused_adapter_instead_of_dying(tmp_path):
     store = Store.open(tmp_path / "store")
     adapters_runtime.install(db, store, site_id="goodsite", source=GOOD, version="1.0.0")
     broken = GOOD.replace("    def bulk(self, fetch, meta):", "    def bulk(self, fetch, meta): broken(")
-    row_id = repo.record_adapter(
-        db, "brokensite", "1.0.0", diff_path=store.put_text("adapters", 0, broken, ext="py")[1]
-    )
+    row_id = repo.record_adapter(db, "brokensite", "1.0.0", diff_path=store.put_text("adapters", 0, broken, ext="py")[1])
     out = adapters_runtime.materialize(db, store, tmp_path / "adapters", Registry())
     assert out["loaded"] == ["goodsite"]
     assert "brokensite" in out["refused"], f"row {row_id}: refused silently"

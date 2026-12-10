@@ -206,8 +206,7 @@ def set_slot(body: str, name: str, text: str, *, agent: bool = False) -> str:
     key = str(name or "").strip().lower()
     if agent and key not in AGENT_SLOTS:
         raise EntryError(
-            f"## {name} is not yours to write ({' / '.join(AGENT_SLOTS)} are; ## note and anything "
-            "else a human added are not)"
+            f"## {name} is not yours to write ({' / '.join(AGENT_SLOTS)} are; ## note and anything else a human added are not)"
         )
     if not key:
         raise EntryError("the preamble is a human's: name a section to write")
@@ -225,9 +224,7 @@ def set_slot(body: str, name: str, text: str, *, agent: bool = False) -> str:
                 (m.start() for m in marks if m.start() > pos),
                 len(str(body or "")),
             )
-            return (str(body)[:pos].rstrip() + f"\n\n## {key}\n{text}\n\n" + str(body)[end:].strip()).strip(
-                "\n"
-            )
+            return (str(body)[:pos].rstrip() + f"\n\n## {key}\n{text}\n\n" + str(body)[end:].strip()).strip("\n")
     parts[key] = text
     return render_body(parts)
 
@@ -360,13 +357,10 @@ def patch(
     current, digest = read(path)
     if expect is not None and expect != digest:
         raise EntryError(
-            f"{current.slug}: the file changed since it was read "
-            f"({expect[:8]}… expected, {digest[:8]}… on disk); nothing was written"
+            f"{current.slug}: the file changed since it was read ({expect[:8]}… expected, {digest[:8]}… on disk); nothing was written"
         )
     if "unlock" in changes:
-        raise EntryError(
-            f"{current.slug}: there is no unlock: pass the fields to keep decided in `locked`, or none"
-        )
+        raise EntryError(f"{current.slug}: there is no unlock: pass the fields to keep decided in `locked`, or none")
     wanted = dict(changes)
     if entry is not None:
         wanted = {k: v for k, v in wanted.items() if k != "slug"}
@@ -384,9 +378,7 @@ def patch(
     for name, text in (slots or {}).items():
         body = set_slot(body, name, text, agent=not force)
     merged = (
-        replace(entry, slug=current.slug)
-        if entry is not None
-        else replace(current, **{k: v for k, v in wanted.items() if v is not None})
+        replace(entry, slug=current.slug) if entry is not None else replace(current, **{k: v for k, v in wanted.items() if v is not None})
     )
     if slots is not None:
         merged = replace(merged, body=body)

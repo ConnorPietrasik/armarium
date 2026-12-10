@@ -67,9 +67,7 @@ def release_site_wait(db: DB, url_or_host: str) -> bool:
     return row is not None and float(row["next_at"]) <= now() + 1.0
 
 
-def note_site_contact(
-    db: DB, host: str, *, job_id: int | None = None, gap_s: int = 0, ts: float | None = None
-) -> None:
+def note_site_contact(db: DB, host: str, *, job_id: int | None = None, gap_s: int = 0, ts: float | None = None) -> None:
     """Record that we are about to ask this site for something."""
     host = site_host(host)
     if not host:
@@ -210,9 +208,7 @@ def add_tokens(db: DB, novel_id: int, tokens_in: int, tokens_out: int) -> None:
 
 
 def novel_progress(db: DB, novel_id: int) -> dict:
-    rows = db.conn.execute(
-        "select state, count(*) n from chapters where novel_id = ? group by state", (novel_id,)
-    ).fetchall()
+    rows = db.conn.execute("select state, count(*) n from chapters where novel_id = ? group by state", (novel_id,)).fetchall()
     out = {r["state"]: r["n"] for r in rows}
     out["total"] = sum(out.values())
     return out
@@ -232,15 +228,12 @@ def upsert_chapter(
     adapter_id: str | None = None,
 ) -> tuple[int, bool]:
     """Idempotent on (novel_id, number, kind): re-probing a novel never duplicates or re-opens a finished chapter."""
-    row = db.conn.execute(
-        "select * from chapters where novel_id = ? and number is ? and kind = ?", (novel_id, number, kind)
-    ).fetchone()
+    row = db.conn.execute("select * from chapters where novel_id = ? and number is ? and kind = ?", (novel_id, number, kind)).fetchone()
     if row:
         db.write("update chapters set title = ?, url = ? where id = ?", (title, url, row["id"]))
         return int(row["id"]), False
     return db.insert(
-        "insert into chapters(novel_id, number, kind, title, url, state, adapter_id) "
-        "values(?,?,?,?,?,'discovered',?)",
+        "insert into chapters(novel_id, number, kind, title, url, state, adapter_id) values(?,?,?,?,?,'discovered',?)",
         (novel_id, number, kind, title, url, adapter_id),
     ), True
 
@@ -258,23 +251,17 @@ def chapters_in_order(db: DB, novel_id: int, states: tuple[str, ...] | None = No
         marks = ",".join("?" for _ in states)
         return list(
             db.conn.execute(
-                f"select * from chapters where novel_id = ? and state in ({marks}) "
-                "order by (number is null), number, id",
+                f"select * from chapters where novel_id = ? and state in ({marks}) order by (number is null), number, id",
                 (novel_id, *states),
             )
         )
-    return list(
-        db.conn.execute(
-            "select * from chapters where novel_id = ? order by (number is null), number, id", (novel_id,)
-        )
-    )
+    return list(db.conn.execute("select * from chapters where novel_id = ? order by (number is null), number, id", (novel_id,)))
 
 
 def next_unfinished(db: DB, novel_id: int) -> sqlite3.Row | None:
     """Reading order, always lowest unfinished chapter number first."""
     return db.conn.execute(
-        "select * from chapters where novel_id = ? and state not in ('final','rejected') "
-        "and number is not null order by number limit 1",
+        "select * from chapters where novel_id = ? and state not in ('final','rejected') and number is not null order by number limit 1",
         (novel_id,),
     ).fetchone()
 
@@ -310,9 +297,7 @@ def add_revision(
     )
 
 
-def set_current_revision(
-    db: DB, chapter_id: int, revision_id: int, *, content_hash: str, word_count: int
-) -> None:
+def set_current_revision(db: DB, chapter_id: int, revision_id: int, *, content_hash: str, word_count: int) -> None:
     db.write(
         "update chapters set current_revision = ?, content_hash = ?, word_count = ? where id = ?",
         (revision_id, content_hash, word_count, chapter_id),
@@ -374,9 +359,7 @@ def copy_tokens(db: DB, from_translation_id: int, to_translation_id: int) -> Non
     )
 
 
-def set_current_translation(
-    db: DB, chapter_id: int, translation_id: int, verdict: dict | None = None
-) -> None:
+def set_current_translation(db: DB, chapter_id: int, translation_id: int, verdict: dict | None = None) -> None:
     db.write("update chapters set current_translation = ? where id = ?", (translation_id, chapter_id))
     if verdict is not None:
         db.write(
@@ -409,18 +392,12 @@ def set_translation_tokens(db: DB, translation_id: int, tokens_in: int, tokens_o
 
 def add_annotations(db: DB, translation_id: int, anns: list[dict]) -> int:
     rows = [(translation_id, a["span_start"], a["span_end"], a["kind"], a.get("note", "")) for a in anns]
-    db.write_many(
-        "insert into annotations(translation_id, span_start, span_end, kind, note) values(?,?,?,?,?)", rows
-    )
+    db.write_many("insert into annotations(translation_id, span_start, span_end, kind, note) values(?,?,?,?,?)", rows)
     return len(rows)
 
 
 def annotations_for(db: DB, translation_id: int) -> list[sqlite3.Row]:
-    return list(
-        db.conn.execute(
-            "select * from annotations where translation_id = ? order by span_start", (translation_id,)
-        )
-    )
+    return list(db.conn.execute("select * from annotations where translation_id = ? order by span_start", (translation_id,)))
 
 
 # --- agent runs ------------------------------------------------------------------------
@@ -527,8 +504,7 @@ def chapter_agent_runs(db: DB, chapter_id: int, *, limit: int = 40) -> list[dict
 def runs_in_flight(db: DB, within_s: float) -> list[dict]:
     """Agent runs the box may still be working on, newest first."""
     rows = db.conn.execute(
-        "select * from agent_runs where state = 'dispatched' and dispatched_at >= ? "
-        "order by dispatched_at desc",
+        "select * from agent_runs where state = 'dispatched' and dispatched_at >= ? order by dispatched_at desc",
         (now() - within_s,),
     ).fetchall()
     return [dict(r) for r in rows]
@@ -576,16 +552,13 @@ def add_findings(db: DB, translation_id: int, iteration: int, findings: list[dic
         for f in findings
     ]
     db.write_many(
-        "insert into review_findings(translation_id, iteration, severity, kind, span_start, span_end, detail) "
-        "values(?,?,?,?,?,?,?)",
+        "insert into review_findings(translation_id, iteration, severity, kind, span_start, span_end, detail) values(?,?,?,?,?,?,?)",
         rows,
     )
     return len(rows)
 
 
-def findings_for(
-    db: DB, translation_id: int, iteration: int | None = None, unresolved_only: bool = False
-) -> list[sqlite3.Row]:
+def findings_for(db: DB, translation_id: int, iteration: int | None = None, unresolved_only: bool = False) -> list[sqlite3.Row]:
     q = "select * from review_findings where translation_id = ?"
     args: list = [translation_id]
     if iteration is not None:
@@ -619,17 +592,11 @@ def novel_library(db: DB, novel_id: int) -> str:
 
 
 def add_synopsis(db: DB, novel_id: int, chapter_id: int | None, summary: str) -> None:
-    db.write(
-        "insert into synopses(novel_id, chapter_id, summary) values(?,?,?)", (novel_id, chapter_id, summary)
-    )
+    db.write("insert into synopses(novel_id, chapter_id, summary) values(?,?,?)", (novel_id, chapter_id, summary))
 
 
 def recent_synopses(db: DB, novel_id: int, limit: int = 3) -> list[sqlite3.Row]:
-    return list(
-        db.conn.execute(
-            "select * from synopses where novel_id = ? order by id desc limit ?", (novel_id, limit)
-        )
-    )[::-1]
+    return list(db.conn.execute("select * from synopses where novel_id = ? order by id desc limit ?", (novel_id, limit)))[::-1]
 
 
 # --- allowlist ------------------------------------------------------------
@@ -668,9 +635,7 @@ def active_adapter(db: DB, site_id: str) -> sqlite3.Row | None:
 
 
 def set_adapter_state(db: DB, site_id: str, state: str) -> int:
-    return db.changed(
-        "update adapters set state = ? where site_id = ? and state = 'active'", (state, site_id)
-    )
+    return db.changed("update adapters set state = ? where site_id = ? and state = 'active'", (state, site_id))
 
 
 def record_adapter(
@@ -704,9 +669,7 @@ def record_adapter(
             diff_path,
         ),
     )
-    row = db.conn.execute(
-        "select id from adapters where site_id = ? and adapter_version = ?", (site_id, adapter_version)
-    ).fetchone()
+    row = db.conn.execute("select id from adapters where site_id = ? and adapter_version = ?", (site_id, adapter_version)).fetchone()
     return int(row["id"])
 
 

@@ -60,9 +60,7 @@ def test_a_multi_name_import_names_every_module_it_imports():
     for name in sorted(names):
         target = _resolve(name)
         if target and name.startswith(INTERNAL):
-            assert target in listed, (
-                f"app/guest/agent.py imports {name} -> {target}, missing from GUEST_MODULES"
-            )
+            assert target in listed, f"app/guest/agent.py imports {name} -> {target}, missing from GUEST_MODULES"
 
 
 def test_the_guest_tree_is_closed_under_import():

@@ -11,8 +11,7 @@ from app.store import Store
 
 def _run(db, novel_id, chapter_id, job_id, state="done"):
     db.write(
-        "insert or replace into agent_runs(job_id, role, novel_id, chapter_id, state, dispatched_at)"
-        " values(?,?,?,?,?,?)",
+        "insert or replace into agent_runs(job_id, role, novel_id, chapter_id, state, dispatched_at) values(?,?,?,?,?,?)",
         (job_id, "translator", novel_id, chapter_id, state, 1.0),
     )
 
@@ -110,8 +109,7 @@ def test_purging_leaves_alone_what_the_novel_does_not_own(ui_client, db, store, 
 
     _ad, adapter_path = store.put_text("adapters", novel_id, "class Site:\n    site_id = 'shape-a'\n")
     db.write(
-        "insert into adapters(site_id, adapter_version, hosts_json, state, source, created_at, diff_path)"
-        " values(?,?,?,?,?,?,?)",
+        "insert into adapters(site_id, adapter_version, hosts_json, state, source, created_at, diff_path) values(?,?,?,?,?,?,?)",
         ("shape-a", "1.0.0", "[]", "active", "agent", 1.0, adapter_path),
     )
     repo.note_site_contact(db, "shape-a.example")

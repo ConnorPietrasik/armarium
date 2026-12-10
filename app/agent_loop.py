@@ -102,8 +102,7 @@ def _previous(db: DB, store: Store, novel_id: int, chapter_id: int) -> list[str]
 
 def _open_findings(db: DB, translation_id: int) -> str:
     rows = db.conn.execute(
-        "select iteration, severity, kind, detail from review_findings "
-        "where translation_id = ? and resolved = 0 order by iteration, id",
+        "select iteration, severity, kind, detail from review_findings where translation_id = ? and resolved = 0 order by iteration, id",
         (translation_id,),
     )
     lines = [f"- [{r['severity']}] {r['kind']}: {r['detail']}" for r in rows]

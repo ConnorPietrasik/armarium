@@ -204,9 +204,7 @@ class LLM:
         try:
             r = self._client.get(self.provider.models_url, headers=self._headers())
         except httpx.HTTPError as e:
-            raise LLModelError(
-                f"cannot reach {self.provider.models_url}: {type(e).__name__}", retryable=True
-            ) from e
+            raise LLModelError(f"cannot reach {self.provider.models_url}: {type(e).__name__}", retryable=True) from e
         if r.status_code == 401:
             raise LLModelError("model router rejected the key (401)", status=401)
         if r.status_code >= 400:
@@ -273,9 +271,7 @@ class LLM:
             return PreflightResult(False, f"probe call failed: {e.reason}", models, checked_at=ts)
         return PreflightResult(True, "ok", models, c.latency_ms, ts, roles=wanted)
 
-    def _post_once(
-        self, payload: dict[str, Any], prov: Provider | None = None
-    ) -> tuple[str, dict, str, int, str]:
+    def _post_once(self, payload: dict[str, Any], prov: Provider | None = None) -> tuple[str, dict, str, int, str]:
         """One POST, translated into (content, usage, finish_reason, reasoning_tokens, model)."""
         prov = prov or self.provider
         r = self._client.post(prov.completions_url, json=payload, headers=self._headers(prov))
@@ -299,9 +295,7 @@ class LLM:
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise LLModelError(f"unparseable router response: {e}") from e
 
-    def _post(
-        self, payload: dict[str, Any], prov: Provider | None = None
-    ) -> tuple[str, dict, str, int, str, int]:
+    def _post(self, payload: dict[str, Any], prov: Provider | None = None) -> tuple[str, dict, str, int, str, int]:
         prov = prov or self.provider
         last: LLModelError | None = None
         for attempt in range(prov.retries + 1):
@@ -359,10 +353,7 @@ class LLM:
             if finish == "length" and prov.thinking == "auto" and not thinking_off:
                 thinking_off, rescued = (
                     True,
-                    (
-                        f"translated without reasoning: the model spent all {budget} output "
-                        "tokens thinking and returned no text"
-                    ),
+                    (f"translated without reasoning: the model spent all {budget} output tokens thinking and returned no text"),
                 )
                 continue
             raise LLModelError(

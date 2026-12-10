@@ -481,9 +481,7 @@ def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
         Entry(term="灵石", target="spirit stones", mentions=9),
         Entry(term="明野", kind="person", target="Ming Ye", gender="male", mentions=80),
     )
-    block = lib_index.index_block(
-        lib_index.occurring(db, novel, "青云宗 and 天材阁 and 控鹤功 and 灵石 and 明野")
-    )
+    block = lib_index.index_block(lib_index.occurring(db, novel, "青云宗 and 天材阁 and 控鹤功 and 灵石 and 明野"))
     assert "gender" not in block.split("明野")[0], block
     assert "- 青云宗 → Qingyun Sect · organisation · the protagonist's sect" in block
     assert '- 天材阁 → Tiancai Pavilion (lit. "Heavenly Material") · organisation' in block
@@ -497,9 +495,7 @@ def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
 
 
 def test_the_other_form_of_a_name_is_recorded_and_indexed(db, novel, lib):
-    entry = cast(
-        lib, term="天材阁", kind="org", target="Tiancai Pavilion", literal="Heavenly Material", role="shop"
-    )
+    entry = cast(lib, term="天材阁", kind="org", target="Tiancai Pavilion", literal="Heavenly Material", role="shop")
     path = lib.entry_path(entry.slug)
     assert 'literal: "Heavenly Material"' in path.read_text(encoding="utf-8")
     assert read(path)[0].literal == "Heavenly Material"

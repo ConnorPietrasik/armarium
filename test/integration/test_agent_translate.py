@@ -74,9 +74,7 @@ def store(agent_store: Store) -> Store:
 @pytest.fixture
 def novel(agent_db: DB, agent_store: Store) -> int:
     """One chapter, already scraped, with a library that has decided two names."""
-    novel_id = repo.create_novel(
-        agent_db, "http://pilot.test/read/27965/", title="例书", adapter_id="shape_a"
-    )
+    novel_id = repo.create_novel(agent_db, "http://pilot.test/read/27965/", title="例书", adapter_id="shape_a")
     chapter_id, _ = repo.upsert_chapter(agent_db, novel_id, number=1, title="第1章", url="/read/27965/2.html")
     digest, extracted = agent_store.put_text("txt", novel_id, SOURCE)
     raw_digest, raw_path = agent_store.put_raw(novel_id, SOURCE.encode("gb18030"))
@@ -219,7 +217,6 @@ def _run(agents, *, passes: int = 1) -> list:
 
 
 class _Answered(list):
-
     def __init__(self, outcomes, vm, db) -> None:
         super().__init__(outcomes or [])
         self.statuses = list(vm.agent_submit_statuses)
@@ -254,12 +251,7 @@ class _Answered(list):
         return (
             list(self),
             self.replies[-1] if self.replies else None,
-            [
-                dict(r)
-                for r in self.db.conn.execute(
-                    "select type, state, attempts, last_error from jobs order by id"
-                )
-            ],
+            [dict(r) for r in self.db.conn.execute("select type, state, attempts, last_error from jobs order by id")],
             [e["message"] for e in self.db.recent_events(limit=5)],
         )
 
@@ -421,9 +413,7 @@ def test_a_firewall_that_never_installs_refuses_the_run_and_keeps_the_chapter_qu
     _run(agents)
 
     assert vm.translate_jobs == [], "nothing may reach the model from a box that cannot reach the model"
-    row = agents["db"].conn.execute(
-        "select state, last_error, not_before from jobs where type = 'translate'"
-    ).fetchone()
+    row = agents["db"].conn.execute("select state, last_error, not_before from jobs where type = 'translate'").fetchone()
     assert row["state"] == "ready", f"the chapter was failed or parked instead of waited for: {tuple(row)}"
     assert "armarium-nft" in str(row["last_error"]), row["last_error"]
     assert float(row["not_before"] or 0) > repo.now(), "and it waits on a clock, not on the next claim"
@@ -508,10 +498,7 @@ def test_a_guest_without_pi_says_so(agents):
     out = _run(agents)
     assert agents["vm"].translate_jobs == []
     assert "503" in str(out)
-    assert (
-        agents["db"].conn.execute("select state from jobs where type = 'translate'").fetchone()["state"]
-        == "failed"
-    )
+    assert agents["db"].conn.execute("select state from jobs where type = 'translate'").fetchone()["state"] == "failed"
 
 
 def test_a_run_that_never_answers_is_waited_for_and_then_retried(agents):
@@ -612,15 +599,10 @@ def test_the_library_the_job_was_built_from_is_the_version_the_draft_is_checked_
     run = repo.agent_runs(agents["db"], agents["novel_id"])[0]
     assert run["state"] == "done", "a library that moved during a run is not the run's fault"
     assert "library moved" in str(run["reason"])
-    answers = [
-        dict(r)["message"]
-        for r in agents["db"].conn.execute("select message from events where type = 'agent' order by id")
-    ]
+    answers = [dict(r)["message"] for r in agents["db"].conn.execute("select message from events where type = 'agent' order by id")]
     assert any("library moved" in m for m in answers), answers
     assert "Qingyun Sect" in agents["store"].text_of(
-        repo.get_translation(
-            agents["db"], int(_chapter(agents["db"], agents["chapter_id"])["current_translation"])
-        )["target_path"]
+        repo.get_translation(agents["db"], int(_chapter(agents["db"], agents["chapter_id"])["current_translation"]))["target_path"]
     )
 
 
@@ -692,9 +674,7 @@ def test_a_cast_file_the_index_never_heard_of_still_reaches_the_chapter(agents):
     assert f"{translate_contract.CAST_DIR}山门.md" in job.files, sorted(job.files)
     assert any(
         str(r["term"]) == "山门"
-        for r in agents["db"].conn.execute(
-            "select term from library_index where novel_id = ?", (agents["novel_id"],)
-        )
+        for r in agents["db"].conn.execute("select term from library_index where novel_id = ?", (agents["novel_id"],))
     ), "the rebuild the dispatch made put the card in the cache"
 
 
@@ -749,8 +729,7 @@ def _candidates(agents) -> list[dict]:
     return [
         dict(r)
         for r in agents["db"].conn.execute(
-            "select id, model, status, fix_rounds_used, target_path from translations "
-            "where chapter_id = ? order by id",
+            "select id, model, status, fix_rounds_used, target_path from translations where chapter_id = ? order by id",
             (agents["chapter_id"],),
         )
     ]
@@ -759,9 +738,7 @@ def _candidates(agents) -> list[dict]:
 def test_a_clean_review_is_what_makes_a_chapter_final(agents):
     """Nothing else on the agent path can say `final`, and a chapter nobody calls final is missing."""
     _good(agents, "translator")
-    agents["vm"].pi_script.update(
-        _script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer")
-    )
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer"))
 
     out = _run(agents, passes=2)
 
@@ -834,13 +811,8 @@ def test_a_clean_review_does_not_carry_a_chapter_over_a_name_left_in_chinese(age
     assert again["state"] != "final", "a clean review does not outrank the checker"
     active = [j["type"] for j in jobs.queue(agents["db"], 10) if j["state"] in ("ready", "claimed")]
     assert active == ["fix"], active
-    assert repo.findings_for(agents["db"], tid, unresolved_only=True), (
-        "the finding stays open until it is edited out"
-    )
-    assert any(
-        e["type"] == "checker" and "still stand" in e["message"]
-        for e in agents["db"].recent_events(20, agents["novel_id"])
-    )
+    assert repo.findings_for(agents["db"], tid, unresolved_only=True), "the finding stays open until it is edited out"
+    assert any(e["type"] == "checker" and "still stand" in e["message"] for e in agents["db"].recent_events(20, agents["novel_id"]))
 
 
 def test_a_fix_that_clears_the_characters_closes_the_finding_and_asks_for_a_review(agents):
@@ -859,11 +831,9 @@ def test_a_fix_that_clears_the_characters_closes_the_finding_and_asks_for_a_revi
     assert not repo.findings_for(agents["db"], made[0]["id"], unresolved_only=True), (
         "the checker's finding closed on the candidate that fixed it"
     )
-    assert not [
-        f
-        for f in repo.findings_for(agents["db"], made[1]["id"], unresolved_only=True)
-        if f["kind"] == "untranslated"
-    ], "the edited candidate carries no residue, so the checker has nothing left to hold it open"
+    assert not [f for f in repo.findings_for(agents["db"], made[1]["id"], unresolved_only=True) if f["kind"] == "untranslated"], (
+        "the edited candidate carries no residue, so the checker has nothing left to hold it open"
+    )
 
 
 def test_a_fixers_edit_becomes_the_next_candidate_and_goes_back_to_be_read_again(agents):
@@ -895,9 +865,7 @@ def test_a_fixer_that_changes_nothing_stalls_the_chapter_instead_of_looping(agen
     assert chapter["state"] == "stalled", chapter
     assert "no change" in str(chapter["failure_reason"]), chapter
     assert len(_candidates(agents)) == 1, "a no-op edit stores no candidate"
-    assert [
-        r["id"] for r in jobs.queue(agents["db"], 20) if r["type"] == "fix" and r["state"] == "ready"
-    ] == []
+    assert [r["id"] for r in jobs.queue(agents["db"], 20) if r["type"] == "fix" and r["state"] == "ready"] == []
 
 
 def test_the_fix_loop_stops_when_the_novels_round_budget_runs_out(agents):
@@ -917,11 +885,7 @@ def test_the_fix_loop_stops_when_the_novels_round_budget_runs_out(agents):
 
 def test_a_name_the_translator_invents_becomes_an_entry_and_never_a_second_file(agents):
     files = _draft()
-    files["draft.md"] += (
-        "\n\n> new: 玄天剑 → Xuantian Sword\n"
-        "> new: 青云门 → Qingyun Gate\n"
-        "> new: a wandering cultivator at the market\n"
-    )
+    files["draft.md"] += "\n\n> new: 玄天剑 → Xuantian Sword\n> new: 青云门 → Qingyun Gate\n> new: a wandering cultivator at the market\n"
     agents["vm"].pi_script.update(_script(files, role="translator"))
     lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
     hero_before = (lib.cast_dir / "明野.md").read_text(encoding="utf-8")
@@ -932,35 +896,26 @@ def test_a_name_the_translator_invents_becomes_an_entry_and_never_a_second_file(
     assert "Xuantian Sword" in fresh, fresh
     assert "locked: []" in fresh, "an auto-created entry is a proposal, not a decision"
     assert "chapter 1" in fresh and "unreviewed" in fresh, fresh
-    assert (lib.cast_dir / "明野.md").read_text(encoding="utf-8") == hero_before, (
-        "a name another entry owns was written into that entry"
-    )
+    assert (lib.cast_dir / "明野.md").read_text(encoding="utf-8") == hero_before, "a name another entry owns was written into that entry"
     assert sorted(p.stem for p in lib.cast_dir.glob("*.md")) == sorted(["青云宗", "明野", "玄天剑"]), (
         "two files for one name is two English names for it in the book"
     )
-    assert "a wandering cultivator at the market" in (lib.root / "open-questions.md").read_text(
-        encoding="utf-8"
-    ), "a proposal nobody can parse is still a proposal somebody should see"
-    events = [
-        str(r["message"])
-        for r in agents["db"].conn.execute("select message from events where type = 'agent' order by id")
-    ]
+    assert "a wandering cultivator at the market" in (lib.root / "open-questions.md").read_text(encoding="utf-8"), (
+        "a proposal nobody can parse is still a proposal somebody should see"
+    )
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'agent' order by id")]
     assert any("玄天剑 → Xuantian Sword added to the cast" in m for m in events), events
     assert any("1 name(s) already owned by another entry, skipped" in m for m in events), events
     assert any("1 note(s) written to open-questions.md" in m for m in events), events
 
-    again = library_ledger.note_new_names(
-        agents["db"], agents["novel_id"], lib, [{"term": "玄天剑", "target": "Xuantian Sword"}]
-    )
+    again = library_ledger.note_new_names(agents["db"], agents["novel_id"], lib, [{"term": "玄天剑", "target": "Xuantian Sword"}])
     assert again["created"] == [] and again["owned"], again
 
 
 def test_a_final_chapter_sends_its_names_to_the_librarian_and_the_edit_lands(agents):
     """A chapter that is `final` is the moment its names are worth filing, and the filing is a run."""
     _good(agents, "translator")
-    agents["vm"].pi_script.update(
-        _script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer")
-    )
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer"))
     proposal = (
         MINGYE.replace("locked: [gender]", "locked: [gender]\naliases: 老明")
         + "\n## ties\nA disciple of Qingyun Sect who has not gone up the mountain.\n"
@@ -975,17 +930,9 @@ def test_a_final_chapter_sends_its_names_to_the_librarian_and_the_edit_lands(age
     assert "老明" in hero, "an unlocked field a role learned was not taken"
     assert "has not gone up the mountain" in hero, "a section a role owns was not replaced"
     assert "gender: male" in hero, "the locked field survived the patch"
-    indexed = (
-        agents["db"]
-        .conn.execute("select aliases_json from library_index where term = '明野'")
-        .fetchone()["aliases_json"]
-        .split(",")
-    )
+    indexed = agents["db"].conn.execute("select aliases_json from library_index where term = '明野'").fetchone()["aliases_json"].split(",")
     assert "老明" in indexed, "the file changed and the index that points at it did not"
-    events = [
-        str(r["message"])
-        for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")
-    ]
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
     assert any("librarian: 1 file(s) applied, 0 refused" in m for m in events), events
 
 
@@ -994,9 +941,7 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
 ):
     """Every refusal is a file the role was told it could write, and the app is the one that says no."""
     _good(agents, "translator")
-    agents["vm"].pi_script.update(
-        _script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer")
-    )
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer"))
     lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
     with (lib.root / "open-questions.md").open("a", encoding="utf-8") as handle:
         handle.write("\n- Is 老周 the same man as 老周伯?\n")
@@ -1006,12 +951,9 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
                 "out/library/cast/明野.md": MINGYE.replace("gender: male", "gender: female"),
                 "out/library/cast/青云门.md": "---\nterm: 明野\nkind: person\ntarget: Ming Ye\n---\n",
                 "out/library/style.md": (
-                    (lib.root / "style.md").read_text(encoding="utf-8")
-                    + "\n- Sect names are translated, not transliterated.\n"
+                    (lib.root / "style.md").read_text(encoding="utf-8") + "\n- Sect names are translated, not transliterated.\n"
                 ),
-                "out/library/open-questions.md": (
-                    "# Open questions\n\n- Is the sword a technique or an item?\n"
-                ),
+                "out/library/open-questions.md": ("# Open questions\n\n- Is the sword a technique or an item?\n"),
             },
             role="librarian",
         )
@@ -1033,8 +975,5 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
     said = " | ".join(str(p["detail"]) for p in refused)
     assert len(refused) == 2, refused
     assert "gender" in said and "belongs to" in said, said
-    events = [
-        str(r["message"])
-        for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")
-    ]
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
     assert any("librarian: 2 file(s) applied, 2 refused" in m for m in events), events

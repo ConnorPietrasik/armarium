@@ -108,9 +108,7 @@ def materialize(
     return out
 
 
-def sync_to_vm(
-    vm, db: DB, store: Store, adapter_dir: str | Path | None = None, registry: Registry = REGISTRY
-) -> dict[str, Any] | None:
+def sync_to_vm(vm, db: DB, store: Store, adapter_dir: str | Path | None = None, registry: Registry = REGISTRY) -> dict[str, Any] | None:
     """Push whatever the guest is missing or holding stale. Returns None when the VM is not configured."""
     if vm is None:
         return None

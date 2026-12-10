@@ -36,10 +36,7 @@ def paragraph(seed: str, min_len: int = 25, max_len: int = 95) -> str:
 
 def chapter_titles(count: int, seed: str = "titles") -> list[str]:
     """Titles for chapters 1..count."""
-    return [
-        f"第{n}章 {words(f'{seed}|{n}', random.Random(_seed_of(f'{seed}|len|{n}')).randint(3, 6))}"
-        for n in range(1, count + 1)
-    ]
+    return [f"第{n}章 {words(f'{seed}|{n}', random.Random(_seed_of(f'{seed}|len|{n}')).randint(3, 6))}" for n in range(1, count + 1)]
 
 
 def chapter_paragraphs(chapter: int, count: int, seed: str) -> list[str]:
@@ -101,8 +98,7 @@ def pilot_like(
     token = hashlib.sha256(f"{seed}|token".encode()).hexdigest()[:16]
 
     listing = "".join(
-        f'<li><a href="/read/{book_id}/{n}.html">{"内容简介" if n == 1 else titles[n - 2]}</a></li>'
-        for n in range(1, chapters + 2)
+        f'<li><a href="/read/{book_id}/{n}.html">{"内容简介" if n == 1 else titles[n - 2]}</a></li>' for n in range(1, chapters + 2)
     )
     index = (
         INDEX_HEADERS.format(title=title, author=author, blurb=blurb, host=host, book=book_id)
@@ -207,9 +203,7 @@ def paginated_like(
     promo = f"<p>提示：如果觉得本站不错，请收藏 {host}。</p><p>传送门：更多同类作品见 {host}/tuijian/。</p>"
 
     tags_html = " ".join(f'<a href="/tuijian/{t}">{t}</a>' for t in tags)
-    listing = "".join(
-        f'<li><a href="/gl/{book_id}_{n + 1}.html">第{n}页</a></li>' for n in range(1, pages + 1)
-    )
+    listing = "".join(f'<li><a href="/gl/{book_id}_{n + 1}.html">第{n}页</a></li>' for n in range(1, pages + 1))
     index = (
         '<!DOCTYPE html><html><head><meta charset="utf-8">'
         f'<meta property="og:description" content="{identity}">'
@@ -226,9 +220,7 @@ def paginated_like(
 
     paths: dict[str, bytes] = {f"/gl/{book_id}.html": index.encode("utf-8")}
     for n in range(1, pages + 1):
-        body = [f"<p>\u3000\u3000{marks[n - 1]}</p>"] + [
-            f"<p>\u3000\u3000{p}</p>" for p in chapter_paragraphs(n, paras_per_page, seed)
-        ]
+        body = [f"<p>\u3000\u3000{marks[n - 1]}</p>"] + [f"<p>\u3000\u3000{p}</p>" for p in chapter_paragraphs(n, paras_per_page, seed)]
         head = f"<p>\u3000\u3000{identity}</p>" if n == 1 else ""
         paths[f"/gl/{book_id}_{n + 1}.html"] = (
             '<!DOCTYPE html><html><head><meta charset="utf-8">'

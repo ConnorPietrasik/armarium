@@ -14,9 +14,7 @@ from app.vm_client import VMClient
 
 pytestmark = [
     pytest.mark.live,
-    pytest.mark.skipif(
-        os.environ.get("ARMARIUM_LIVE") != "1", reason="set ARMARIUM_LIVE=1 to drive the real guest"
-    ),
+    pytest.mark.skipif(os.environ.get("ARMARIUM_LIVE") != "1", reason="set ARMARIUM_LIVE=1 to drive the real guest"),
 ]
 
 PROBE_HOST = "router.invalid.test"

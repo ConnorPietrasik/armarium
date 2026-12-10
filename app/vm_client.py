@@ -33,9 +33,7 @@ class VMClient:
     def base(self) -> str:
         return f"http://{self.host}:{self.port}"
 
-    def _post(
-        self, path: str, payload: dict, *, timeout: float | None = None, scrape_refused: bool = True
-    ) -> dict:
+    def _post(self, path: str, payload: dict, *, timeout: float | None = None, scrape_refused: bool = True) -> dict:
         if not self.host or not self.port:
             raise VMError("ARMARIUM_VM_IP/ARMARIUM_PORT not configured")
         try:
@@ -53,8 +51,7 @@ class VMClient:
             raise VMError(f"the site ended the visit: {r.text[:200]}", status=409)
         if r.status_code >= 400:
             raise VMError(
-                f"{'the box refused the job' if not scrape_refused else 'VM ' + path} "
-                f"({r.status_code}): {r.text[:200]}",
+                f"{'the box refused the job' if not scrape_refused else 'VM ' + path} ({r.status_code}): {r.text[:200]}",
                 status=r.status_code,
             )
         try:
@@ -95,9 +92,7 @@ class VMClient:
             timeout=max(self.timeout, 60.0),
         )
 
-    def fetch_pages(
-        self, url: str, *, limit: int | None = None, budget_s: float | None = None, tier: str = "normal"
-    ) -> dict:
+    def fetch_pages(self, url: str, *, limit: int | None = None, budget_s: float | None = None, tier: str = "normal") -> dict:
         """Fetch the pages an adapter has to be written from."""
         body: dict = {"url": url, "tier": tier}
         if limit:
@@ -107,9 +102,7 @@ class VMClient:
             body["budget_s"] = budget
         return self._post("/dispatch/evidence", body, timeout=max(self.timeout, budget + 120.0, 600.0))
 
-    def check_adapter(
-        self, site_id: str, source: str, pages: list[dict], url: str = "", *, timeout_s: float = 180.0
-    ) -> dict:
+    def check_adapter(self, site_id: str, source: str, pages: list[dict], url: str = "", *, timeout_s: float = 180.0) -> dict:
         """Ask the guest to run a drafted adapter over the pages it was drafted from."""
         return self._post(
             "/guest/adapter/check",

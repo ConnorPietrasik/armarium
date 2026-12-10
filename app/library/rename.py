@@ -22,9 +22,7 @@ def _whole_word(find: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![\w-]){re.escape(find)}(?![\w-])")
 
 
-def re_render(
-    db: DB, store: Store, novel_id: int, forms: list[str], new_target: str, *, requeue: bool = True
-) -> dict:
+def re_render(db: DB, store: Store, novel_id: int, forms: list[str], new_target: str, *, requeue: bool = True) -> dict:
     """Replace every spelling with `new_target` in the stored text of final chapters."""
     re_rendered: list = []
     requeued: list = []
@@ -76,9 +74,7 @@ def re_render(
             translation_id,
             verdict={"re_render": {"target": new_target, "occurrences": hits}},
         )
-        _copied, lost = _reanchor(
-            db, translation_id, text, new_text, repo.annotations_for(db, int(row["id"])), forms, new_target
-        )
+        _copied, lost = _reanchor(db, translation_id, text, new_text, repo.annotations_for(db, int(row["id"])), forms, new_target)
         dropped += lost
         re_rendered.append(ch["number"])
     return {
@@ -124,15 +120,12 @@ def _reanchor(
     if copied or dropped:
         db.event(
             "library",
-            f"re-render on translation {translation_id}: {copied} annotation(s) re-anchored, "
-            f"{dropped} dropped",
+            f"re-render on translation {translation_id}: {copied} annotation(s) re-anchored, {dropped} dropped",
         )
     return copied, dropped
 
 
-def rename_target(
-    db: DB, store: Store, lib: Library, slug: str, new_target: str, *, requeue: bool = True
-) -> dict:
+def rename_target(db: DB, store: Store, lib: Library, slug: str, new_target: str, *, requeue: bool = True) -> dict:
     """Set a new English spelling on one cast entry and carry it through the book."""
     new_target = str(new_target or "").strip()
     if not new_target:
@@ -155,11 +148,7 @@ def rename_target(
         f"rename {entry.term} → {new_target!r} (was {entry.target or entry.term!r}): "
         f"re-rendered {len(out['re_rendered'])}, re-queued {len(out['requeued'])}, "
         f"{len(out['unchanged'])} without an occurrence"
-        + (
-            f", {out['annotations_dropped']} annotation(s) could not follow"
-            if out["annotations_dropped"]
-            else ""
-        ),
+        + (f", {out['annotations_dropped']} annotation(s) could not follow" if out["annotations_dropped"] else ""),
         lib.novel_id,
     )
     return {

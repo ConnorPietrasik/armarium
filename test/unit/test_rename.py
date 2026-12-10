@@ -83,14 +83,10 @@ def test_a_rename_stores_a_new_object_and_moves_the_pointer(db, store, tmp_path,
 
 def test_a_two_word_name_is_not_left_half_renamed(db, store, tmp_path, novel, chapter):
     cfg = Config(db_path=str(db.path), store_root=str(store.root))
-    chapter_id, _tid = chapter_with_text(
-        db, store, cfg, novel, chapter, "Feng Lord greeted Feng at the gate. Feng Lord again.\n"
-    )
+    chapter_id, _tid = chapter_with_text(db, store, cfg, novel, chapter, "Feng Lord greeted Feng at the gate. Feng Lord again.\n")
     cast(db, cfg, novel, Entry(term="风", target="Feng", aliases=("Feng Lord",)))
 
-    rename.re_render(
-        db, store, novel, rename.spellings(Entry(term="风", target="Feng", aliases=("Feng Lord",))), "Vane"
-    )
+    rename.re_render(db, store, novel, rename.spellings(Entry(term="风", target="Feng", aliases=("Feng Lord",))), "Vane")
     new_id = int(repo.get_chapter(db, chapter_id)["current_translation"])
     text = store.text_of(repo.get_translation(db, new_id)["target_path"])
     assert text == "Vane greeted Vane at the gate. Vane again.\n", text

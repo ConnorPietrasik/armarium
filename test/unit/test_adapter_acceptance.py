@@ -70,9 +70,9 @@ def test_evidence_reads_the_seed_then_the_same_directory(evidence_a):
     urls = [p["url"] for p in evidence_a["pages"]]
     assert urls[0].endswith(SEED_A_PATH), "the page the operator pasted is the first thing shown"
     assert any(u.endswith(f"/read/{BOOK}/") for u in urls), "and the chapter list one directory up"
-    assert all(
-        f"/read/{BOOK}/" in u or p["outside"] for p, u in zip(evidence_a["pages"], urls, strict=True)
-    ), f"pages from another book, unlabelled: {urls}"
+    assert all(f"/read/{BOOK}/" in u or p["outside"] for p, u in zip(evidence_a["pages"], urls, strict=True)), (
+        f"pages from another book, unlabelled: {urls}"
+    )
     assert any(p["outside"] for p in evidence_a["pages"]), "the download landing page is part of the story"
     assert all(p["text"] and p["status"] == 200 for p in evidence_a["pages"])
     assert evidence_a["failures"] == []
@@ -102,9 +102,7 @@ def test_a_big_page_is_truncated_and_says_so(site):
 
 def test_the_shape_a_reference_adapter_passes(evidence_a):
     """The battery must be satisfiable by the good case, or it is not a gate, it is a wall."""
-    out = accept_adapter(
-        SHAPE_A_SOURCE, evidence_a["pages"], seed_url=evidence_a["pages"][0]["url"], site_id="shape_a"
-    )
+    out = accept_adapter(SHAPE_A_SOURCE, evidence_a["pages"], seed_url=evidence_a["pages"][0]["url"], site_id="shape_a")
     blocking = [f for f in out["findings"] if f["blocking"]]
     assert out["ok"], blocking
     assert out["loaded"] and out["site_id"] == "shape_a"
@@ -178,9 +176,7 @@ def test_an_adapter_that_invents_urls_cannot_hide_behind_a_short_evidence_set():
             "raw_b64": base64.b64encode(b"<html><body>nothing here</body></html>").decode(),
         }
     ]
-    out = accept_adapter(
-        source, pages, seed_url="https://shape-a.example/read/27965/2.html", site_id="shape_a"
-    )
+    out = accept_adapter(source, pages, seed_url="https://shape-a.example/read/27965/2.html", site_id="shape_a")
     assert not out["ok"]
     assert any(f["kind"] == "invented_urls" and f["blocking"] for f in out["findings"]), out["findings"]
 
@@ -194,9 +190,7 @@ def test_a_missing_page_alone_is_not_a_verdict(evidence_a):
         "            fetch.fetch('https://shape-a.example/read/27965/999.html')\n"
         "        page = self._get(fetch, ref.url)",
     )
-    out = accept_adapter(
-        source, evidence_a["pages"], seed_url=evidence_a["pages"][0]["url"], site_id="shape_a"
-    )
+    out = accept_adapter(source, evidence_a["pages"], seed_url=evidence_a["pages"][0]["url"], site_id="shape_a")
     assert out["ok"], [f for f in out["findings"] if f["blocking"]]
     assert any(f["kind"] == "invented_urls" and not f["blocking"] for f in out["findings"])
 
@@ -244,9 +238,9 @@ def test_the_isolated_check_says_exactly_what_the_in_process_one_says(evidence_a
     seed = evidence_a["pages"][0]["url"]
     good = guest_evidence.run_check(SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a")
     assert good["ok"], good["findings"]
-    assert good == guest_evidence.run_check(
-        SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False
-    ), "the two modes disagree about a passing draft"
+    assert good == guest_evidence.run_check(SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False), (
+        "the two modes disagree about a passing draft"
+    )
 
     gutted = _broken(
         SHAPE_A_SOURCE,
@@ -255,17 +249,16 @@ def test_the_isolated_check_says_exactly_what_the_in_process_one_says(evidence_a
     )
     bad = guest_evidence.run_check(gutted, evidence_a["pages"], url=seed, site_id="shape_a")
     assert not bad["ok"] and any(f["blocking"] for f in bad["findings"]), bad
-    assert bad == guest_evidence.run_check(
-        gutted, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False
-    ), f"the two modes disagree about a failing draft: {bad['findings']}"
+    assert bad == guest_evidence.run_check(gutted, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False), (
+        f"the two modes disagree about a failing draft: {bad['findings']}"
+    )
 
 
 def test_a_draft_that_loops_is_answered_in_both_modes(evidence_a):
     """The bound is the other half of why this is safe to run at all, so it has to survive isolation."""
     looping = SHAPE_A_SOURCE.replace(
         "    def matches(self, url: str) -> bool:",
-        "    def matches(self, url: str) -> bool:\n        _spin = [i * 3 for i in range(120_000_000)]\n"
-        "        del _spin\n",
+        "    def matches(self, url: str) -> bool:\n        _spin = [i * 3 for i in range(120_000_000)]\n        del _spin\n",
         1,
     )
     for isolated in (True, False):
@@ -293,6 +286,4 @@ def test_the_check_child_is_handed_none_of_the_app_secrets(monkeypatch):
     assert not [k for k in env if k.startswith("ARMARIUM_")], sorted(env)
     for secret in ("edge-credential", "machine-credential", "model-credential", "armarium.sqlite3"):
         assert secret not in json.dumps(env), f"{secret} rode into the child's environment"
-    assert env.get("PYTHONPATH"), (
-        "the child cannot import the contract without it, and then every check hangs"
-    )
+    assert env.get("PYTHONPATH"), "the child cannot import the contract without it, and then every check hangs"

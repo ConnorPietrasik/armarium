@@ -290,10 +290,7 @@ class Worker:
             return {
                 "ok": True,
                 "requeue": True,
-                "waiting": (
-                    f"{role} run {str(in_flight['job_id'])[:12]} is still in the box "
-                    f"({age:.0f}s of {limit:.0f}s) for {subject}"
-                ),
+                "waiting": (f"{role} run {str(in_flight['job_id'])[:12]} is still in the box ({age:.0f}s of {limit:.0f}s) for {subject}"),
             }
         again = int(settings.get("agent_redispatch") or translate_contract.DEFAULT_REDISPATCH)
         if job.attempts > again:
@@ -306,8 +303,7 @@ class Worker:
             return {"ok": False, "park": True, "reason": said}
         self.db.event(
             "agent",
-            f"{role} run {str(in_flight['job_id'])[:12]} silent for {age:.0f}s; "
-            f"dispatching again ({job.attempts} of {again})",
+            f"{role} run {str(in_flight['job_id'])[:12]} silent for {age:.0f}s; dispatching again ({job.attempts} of {again})",
             job.novel_id,
             job.chapter_id,
         )
@@ -475,9 +471,7 @@ class Worker:
         novel = repo.get_novel(self.db, int(job.novel_id)) if job.novel_id else None
         return str(job.payload.get("url") or (novel["url"] if novel else "") or "")
 
-    def dispatch(
-        self, job: Job, *, mode: str = "bulk", note: str = "", chapters: list[int] | None = None
-    ) -> dict:
+    def dispatch(self, job: Job, *, mode: str = "bulk", note: str = "", chapters: list[int] | None = None) -> dict:
         novel = repo.get_novel(self.db, int(job.novel_id)) if job.novel_id else None
         url = job.payload.get("url") or (novel["url"] if novel else "")
         if not url:
@@ -550,9 +544,7 @@ class Worker:
             return {"ok": False, "requeue": True, "reason": "no scraper VM configured"}
         if job.novel_id is None:
             return {"ok": False, "reason": "scrape job has no novel"}
-        not_ready = self.guest_is_ready_for(
-            self.adapter_for(job, repo.get_novel(self.db, int(job.novel_id))), self.scrape_url(job)
-        )
+        not_ready = self.guest_is_ready_for(self.adapter_for(job, repo.get_novel(self.db, int(job.novel_id))), self.scrape_url(job))
         if not_ready:
             self.db.event("adapter", f"scrape waits: {not_ready}", job.novel_id)
             return {"ok": False, "requeue": True, "reason": not_ready}
@@ -574,7 +566,5 @@ def role_for(job: Job) -> str:
 
 
 def db_max_number(db: DB, novel_id: int) -> int:
-    row = db.conn.execute(
-        "select coalesce(max(number), 0) n from chapters where novel_id = ?", (novel_id,)
-    ).fetchone()
+    row = db.conn.execute("select coalesce(max(number), 0) n from chapters where novel_id = ?", (novel_id,)).fetchone()
     return int(row["n"]) if row else 0

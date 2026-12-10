@@ -178,9 +178,7 @@ def test_a_running_domain_is_ok_and_a_stopped_one_only_warns():
 
 
 def test_a_session_uri_that_cannot_see_the_system_guest_is_a_skip():
-    c = check_guest_domain(
-        stub(**{"dominfo": (1, "error: failed to connect to the hypervisor: authentication failed")})
-    )
+    c = check_guest_domain(stub(**{"dominfo": (1, "error: failed to connect to the hypervisor: authentication failed")}))
     assert c.state == "skip" and "sudo" in c.detail
 
 
@@ -213,14 +211,10 @@ def test_the_network_must_be_active_and_autostarted():
         }
     )
     c = check_guest_network(net)
-    assert c.state == "ok" and "192.168.122.1" in c.detail, (
-        "the host address is read from libvirt, not from code"
-    )
+    assert c.state == "ok" and "192.168.122.1" in c.detail, "the host address is read from libvirt, not from code"
     off = stub(**{"net-info": (0, "Name: default\nActive: no\nAutostart: no"), "net-dumpxml": (0, NET_XML)})
     assert check_guest_network(off).state == "fail"
-    noself = stub(
-        **{"net-info": (0, "Name: default\nActive: yes\nAutostart: no"), "net-dumpxml": (0, NET_XML)}
-    )
+    noself = stub(**{"net-info": (0, "Name: default\nActive: yes\nAutostart: no"), "net-dumpxml": (0, NET_XML)})
     assert check_guest_network(noself).state == "warn", "a reboot without autostart strands the guest"
 
 
@@ -272,21 +266,16 @@ def test_an_inactive_firewall_and_an_unreadable_one_are_not_failures():
 
 def test_a_rule_is_matched_by_port_and_interface_not_by_line_shape():
     assert _rule_present(["53/udp on virbr0   ALLOW IN   any"], 53, "virbr0", "udp")
-    assert _rule_present(["53 on virbr0   ALLOW IN   any"], 53, "virbr0", "udp"), (
-        "a bare port is both protocols"
-    )
+    assert _rule_present(["53 on virbr0   ALLOW IN   any"], 53, "virbr0", "udp"), "a bare port is both protocols"
     assert _rule_present(["53/tcp on virbr0   ALLOW IN   any"], 53, "virbr0", "udp") is False, (
         "tcp is not udp: matching the number alone passes a box that has one of the two, which is the"
         " shape of the bug where guest DNS-over-tcp works and every lookup still fails"
     )
-    assert _rule_present(["1053/tcp on virbr0   ALLOW IN   any"], 53, "virbr0", "tcp") is False, (
-        "not a substring"
-    )
+    assert _rule_present(["1053/tcp on virbr0   ALLOW IN   any"], 53, "virbr0", "tcp") is False, "not a substring"
     assert _rule_present(["8791/tcp   ALLOW IN   any"], 8791, "virbr0", "tcp") is False, "no virbr0, no rule"
     assert _rule_present(["53/tcp on virbr0  DENY IN  any"], 53, "virbr0", "tcp") is False
     assert _rule_present(["53/tcp on virbr0   ALLOW IN   any"], 53, "br0", "tcp") is False, (
-        "`br0` is a substring of `virbr0`: the interface is matched as a word or the doctor certifies"
-        " an interface this box does not have"
+        "`br0` is a substring of `virbr0`: the interface is matched as a word or the doctor certifies an interface this box does not have"
     )
     assert (
         _rule_present(
@@ -592,9 +581,7 @@ def test_every_check_the_runbook_table_promises_exists():
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[2]
-    sources = "\n".join(
-        (root / p).read_text(encoding="utf-8") for p in ("app/doctor.py", "app/doctor_host.py")
-    )
+    sources = "\n".join((root / p).read_text(encoding="utf-8") for p in ("app/doctor.py", "app/doctor_host.py"))
     emitted = set(re.findall(r'Check\(\s*"([a-z_]+)"', sources))
     assert emitted, "the doctor's checks stopped looking like checks; this test needs updating too"
 
@@ -687,9 +674,7 @@ def test_the_doctor_does_not_create_the_store_directories_either(tmp_path):
 
 # --- the submit rule has to name the address the app bound ---------------------
 
-UFW_SUBMIT_VIRBR0_GATEWAY = UFW_WITH_RULES + (
-    "8791/tcp on 192.168.122.1 on virbr0  ALLOW IN    192.168.122.0/24\n"
-)
+UFW_SUBMIT_VIRBR0_GATEWAY = UFW_WITH_RULES + ("8791/tcp on 192.168.122.1 on virbr0  ALLOW IN    192.168.122.0/24\n")
 UFW_SUBMIT_HOSTGWAY = UFW_WITH_RULES + "8791/tcp on 172.17.0.1 on virbr0  ALLOW IN    192.168.122.0/24\n"
 
 
@@ -725,16 +710,12 @@ def test_ufw_submit_port_is_asked_about_the_address_the_app_will_use():
 def test_the_manifest_is_found_in_the_checkout_and_not_beside_the_env_file(tmp_path):
     images = tmp_path / "checkout" / "deploy" / "guest" / "images"
     images.mkdir(parents=True)
-    (images / "manifest.json").write_text(
-        json.dumps({"image_version": "0.2.13", "guest": {"addr": "192.168.122.91"}})
-    )
+    (images / "manifest.json").write_text(json.dumps({"image_version": "0.2.13", "guest": {"addr": "192.168.122.91"}}))
     secrets = tmp_path / "etc" / "armarium"
     secrets.mkdir(parents=True)
     (secrets / "armarium.env").write_text("ARMARIUM_VM_IP=192.168.122.91\n")
 
-    cfg = Config(
-        vm_ip="192.168.122.91", repo_env=str(secrets / "armarium.env"), repo_dir=str(tmp_path / "checkout")
-    )
+    cfg = Config(vm_ip="192.168.122.91", repo_env=str(secrets / "armarium.env"), repo_dir=str(tmp_path / "checkout"))
     found = check_guest_image_address(cfg)
     assert found.state == "ok", found.detail
     assert str(images / "manifest.json") in found.detail, "and it names the manifest it read (rule 56)"

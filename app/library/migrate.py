@@ -19,10 +19,7 @@ RETIRED_COLUMNS = (("translations", "glossary_version"),)
 
 
 def _table_exists(db: DB, name: str) -> bool:
-    return (
-        db.conn.execute("select 1 from sqlite_master where type = 'table' and name = ?", (name,)).fetchone()
-        is not None
-    )
+    return db.conn.execute("select 1 from sqlite_master where type = 'table' and name = ?", (name,)).fetchone() is not None
 
 
 def pending(db: DB) -> dict[int, int]:
@@ -45,9 +42,7 @@ def outstanding(db: DB, cfg: Config) -> dict[int, list[str]]:
         lib = for_novel(cfg, novel_id, title=title, recorded=root)
         lib.ensure()
         lib_index.rebuild(db, novel_id, lib)
-        mine = sorted(
-            term for term in (str(r["term"]) for r in rows) if not lib.entry_path(slug_of(term)).exists()
-        )
+        mine = sorted(term for term in (str(r["term"]) for r in rows) if not lib.entry_path(slug_of(term)).exists())
         if mine:
             out[novel_id] = mine
     return out
@@ -133,11 +128,7 @@ def report(cfg: Config, *, do_import: bool = False) -> int:
         print("the glossary table is empty; `--retire` can drop it and the columns with it")
         return 0
     for _novel, lib in libraries_for(db, cfg):
-        got = (
-            import_novel(db, lib)
-            if do_import
-            else {"novel_id": lib.novel_id, "pending": rows.get(lib.novel_id, 0)}
-        )
+        got = import_novel(db, lib) if do_import else {"novel_id": lib.novel_id, "pending": rows.get(lib.novel_id, 0)}
         print(f"  novel {lib.novel_id} → {lib.root}: {got}")
     left = pending(db)
     print(f"--- {'imported' if do_import else 'would import'}: {left or 'nothing left in the table'}")

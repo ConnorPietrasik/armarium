@@ -61,9 +61,7 @@ def check_systemd_unit(run: Runner, unit: str = UNIT) -> Check:
         return Check(
             "systemd_unit",
             OK,
-            f"{unit}.service active ({since.replace(chr(10), ' ')})"
-            if code == 0
-            else f"{unit}.service active",
+            f"{unit}.service active ({since.replace(chr(10), ' ')})" if code == 0 else f"{unit}.service active",
         )
     if word in ("inactive", "failed"):
         hint = f" — it exited; read `journalctl -u {unit} -n 50`" if word == "failed" else ""
@@ -146,9 +144,7 @@ def check_guest_image_address(cfg: Config, *, domain: str = GUEST_DOMAIN) -> Che
             f"the image bakes {baked} ({manifest}), {cfg.repo_env} says {env}: {domain} answers to "
             "neither or the wrong one. Rebuild (ARMARIUM_VM_IP must be right at build time) or fix .env",
         )
-    return Check(
-        "guest_image_address", OK, f"the image bakes {baked} ({manifest}), which is what the app dials"
-    )
+    return Check("guest_image_address", OK, f"the image bakes {baked} ({manifest}), which is what the app dials")
 
 
 def check_guest_network(run: Runner, network: str = GUEST_NETWORK) -> Check:
@@ -157,23 +153,15 @@ def check_guest_network(run: Runner, network: str = GUEST_NETWORK) -> Check:
         return Check("guest_network", SKIP, out)
     if code != 0:
         return Check("guest_network", FAIL, f"libvirt network {network!r} is not defined")
-    fields = {
-        line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip()
-        for line in out.splitlines()
-        if ":" in line
-    }
+    fields = {line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip() for line in out.splitlines() if ":" in line}
     active = fields.get("active", "").lower() == "yes"
     autostart = fields.get("autostart", "").lower() == "yes"
     addr, mask = _virsh_ip(run, network)
     detail = f"{network} active={active} autostart={autostart} host={addr or '?'}"
     if not active:
-        return Check(
-            "guest_network", FAIL, f"{detail}: virbr0 has no address, so the guest has no route home"
-        )
+        return Check("guest_network", FAIL, f"{detail}: virbr0 has no address, so the guest has no route home")
     if not autostart:
-        return Check(
-            "guest_network", WARN, f"{detail}: `virsh net-autostart {network}` or a reboot undoes this"
-        )
+        return Check("guest_network", WARN, f"{detail}: `virsh net-autostart {network}` or a reboot undoes this")
     return Check("guest_network", OK, detail)
 
 
@@ -187,14 +175,10 @@ def _to_column(line: str) -> str:
     return "" if action is None else text[: action.start()].strip()
 
 
-def _rule_sources(
-    lines: list[str], port: int | str, iface: str = "", proto: str = "", dest: str = ""
-) -> list[str]:
+def _rule_sources(lines: list[str], port: int | str, iface: str = "", proto: str = "", dest: str = "") -> list[str]:
     """The `From` column of every ingress allow line for this port, as ufw printed it."""
     token = re.compile(rf"(?:^|[\s,]){re.escape(str(port))}(?:/(?:{re.escape(proto)}|any))?(?:$|[\s,])")
-    iface_re = (
-        re.compile(rf"(?:^|[^a-z0-9]){re.escape(iface.lower())}(?:$|[^a-z0-9])") if iface else None
-    )
+    iface_re = re.compile(rf"(?:^|[^a-z0-9]){re.escape(iface.lower())}(?:$|[^a-z0-9])") if iface else None
     found: list[str] = []
     for line in lines:
         low = line.split("#", 1)[0].lower()
@@ -212,9 +196,7 @@ def _rule_sources(
     return found
 
 
-def _rule_present(
-    lines: list[str], port: int | str, iface: str = "", proto: str = "", dest: str = "", src: str = ""
-) -> bool:
+def _rule_present(lines: list[str], port: int | str, iface: str = "", proto: str = "", dest: str = "", src: str = "") -> bool:
     """A line that allows *something to this port* — on this interface, from this network, when named."""
     sources = _rule_sources(lines, port, iface, proto, dest)
     if not src:
@@ -238,9 +220,7 @@ def check_vm_egress_rule(run: Runner, *, vm_ip: str = "", iface: str = GUEST_IFA
         return Check(
             "vm_egress_rule",
             SKIP,
-            "cannot read `ufw status` here (it needs root, and a skipped check is not a pass)"
-            if code != -1
-            else out,
+            "cannot read `ufw status` here (it needs root, and a skipped check is not a pass)" if code != -1 else out,
         )
     if not vm_ip:
         return Check("vm_egress_rule", SKIP, "ARMARIUM_VM_IP is not configured: no guest address to look for")
@@ -322,18 +302,14 @@ EDGE_NETWORK = "edge"
 
 def _edge_subnet(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK) -> tuple[str, str]:
     """Where the edge's packets come from, and which record said so."""
-    code, out = run(
-        ["docker", "network", "inspect", network, "-f", "{{(index .IPAM.Config 0).Subnet}}"]
-    )
+    code, out = run(["docker", "network", "inspect", network, "-f", "{{(index .IPAM.Config 0).Subnet}}"])
     got = (out or "").strip().splitlines()[0].strip() if (out or "").strip() else ""
     if code == 0 and re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}", got):
         return got, f"the live '{network}' network"
     return (cfg.edge_subnet or "").strip(), "ARMARIUM_EDGE_SUBNET"
 
 
-def check_ui_edge_rule(
-    run: Runner, cfg: Config, *, network: str = EDGE_NETWORK, proto: str = "tcp"
-) -> Check:
+def check_ui_edge_rule(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK, proto: str = "tcp") -> Check:
     """Can Traefik's container actually reach the app? The rule the panel needed for its own API."""
     bind = (cfg.bind or "").strip()
     port = cfg.port
@@ -350,9 +326,7 @@ def check_ui_edge_rule(
         return Check("ui_edge_rule", SKIP, out)
     low = out.lower()
     if "status: inactive" in low:
-        return Check(
-            "ui_edge_rule", WARN, "ufw is inactive: nothing is filtering, and RUNBOOK step 3 assumes it is"
-        )
+        return Check("ui_edge_rule", WARN, "ufw is inactive: nothing is filtering, and RUNBOOK step 3 assumes it is")
     if code != 0 or "status: active" not in low:
         first = out.splitlines()[0] if out.strip() else "it printed nothing"
         return Check("ui_edge_rule", SKIP, f"cannot read `ufw status` (run the doctor with root): {first}")
@@ -474,14 +448,12 @@ def check_vm_boot_unit(run: Runner, unit: str = BOOT_UNIT) -> Check:
         return Check(
             "vm_boot_unit",
             FAIL,
-            f"{unit}.service is masked, so it cannot start at boot: `systemctl unmask {unit}` — and find "
-            "out who masked it",
+            f"{unit}.service is masked, so it cannot start at boot: `systemctl unmask {unit}` — and find out who masked it",
         )
     return Check(
         "vm_boot_unit",
         FAIL,
-        f"{unit}.service is {word or 'unknown'}: the guest will not start itself after a reboot — "
-        f"`systemctl enable {unit}`",
+        f"{unit}.service is {word or 'unknown'}: the guest will not start itself after a reboot — `systemctl enable {unit}`",
     )
 
 
@@ -491,9 +463,7 @@ def check_state_dirs(cfg: Config, *, user: str = SERVICE_USER) -> Check:
     try:
         uid = pwd.getpwnam(user).pw_uid
     except KeyError:
-        return Check(
-            "state_ownership", WARN, f"no such user {user!r}: the unit names a user that does not exist here"
-        )
+        return Check("state_ownership", WARN, f"no such user {user!r}: the unit names a user that does not exist here")
     dirs = [
         cfg.db_path if os.path.exists(cfg.db_path) else "",
         os.path.dirname(cfg.db_path),

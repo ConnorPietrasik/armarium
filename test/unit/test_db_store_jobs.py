@@ -107,12 +107,8 @@ def test_translation_and_annotation_spans(db, store, novel, chapter):
     novel_id, chapter_id = chapter
     rev_id = int(repo.get_chapter(db, chapter_id)["current_revision"])
     _, path = store.put_text("translations", novel_id, "hello world")
-    tid = repo.add_translation(
-        db, chapter_id, rev_id, model="radiance", prompt_version="zh/x", target_path=path
-    )
-    assert (
-        repo.add_annotations(db, tid, [{"span_start": 0, "span_end": 5, "kind": "idiom", "note": "n"}]) == 1
-    )
+    tid = repo.add_translation(db, chapter_id, rev_id, model="radiance", prompt_version="zh/x", target_path=path)
+    assert repo.add_annotations(db, tid, [{"span_start": 0, "span_end": 5, "kind": "idiom", "note": "n"}]) == 1
     row = repo.annotations_for(db, tid)[0]
     assert (row["span_start"], row["span_end"], row["kind"]) == (0, 5, "idiom")
     repo.set_current_translation(db, chapter_id, tid, {"verdict": "clean"})

@@ -56,9 +56,7 @@ def config(tmp_path) -> Path:
         "You translate Chinese web novels into English. You do not explain that you cannot.",
         encoding="utf-8",
     )
-    shutil.copyfile(
-        Path(__file__).resolve().parents[2] / "agent-config" / "models.json.in", root / "models.json.in"
-    )
+    shutil.copyfile(Path(__file__).resolve().parents[2] / "agent-config" / "models.json.in", root / "models.json.in")
     (root / "roles.json").write_text(
         json.dumps({"never_allow": ["bash"], "roles": {"translator": {"tools": ["read", "write"]}}}),
         encoding="utf-8",
@@ -73,9 +71,7 @@ def recorded(tmp_path) -> dict:
     os.environ["FAKE_PI_RECORD"] = str(path)
     out: dict = {"path": path}
     out["read"] = lambda: (
-        json.loads(path.read_text(encoding="utf-8"))
-        if path.exists()
-        else pytest.fail("pi never ran: nothing was recorded")
+        json.loads(path.read_text(encoding="utf-8")) if path.exists() else pytest.fail("pi never ran: nothing was recorded")
     )
     yield out
     os.environ.pop("FAKE_PI_RECORD", None)
@@ -345,11 +341,7 @@ def test_a_job_file_that_escalates_out_of_the_run_directory_is_refused(guest, re
     files["../escape.md"] = "written next to the job, not in it"
     with pytest.raises(guest_agent.GuestError) as got:
         guest.run_agent(_payload(files=files, submit_to="http://127.0.0.1:1/machine/translate"))
-    assert (
-        got.value.status == 422
-        and "outside the run directory" in got.value.reason
-        or "not a relative" in (got.value.reason)
-    )
+    assert got.value.status == 422 and "outside the run directory" in got.value.reason or "not a relative" in (got.value.reason)
     assert not recorded["path"].exists()
 
 
@@ -421,11 +413,7 @@ def test_the_verdict_the_box_reports_is_the_apps_words_not_its_own(guest, posted
 
 def test_a_library_patch_is_read_back_as_a_tree(guest, submit_to, posted):
     """The librarian's output is a directory, not a file."""
-    _behaviour(
-        files={
-            "out/library/cast/qingyun-zong.md": "---\nterm: \u9752\u4e91\u5b97\ntarget: Qingyun Sect\n---\n"
-        }
-    )
+    _behaviour(files={"out/library/cast/qingyun-zong.md": "---\nterm: \u9752\u4e91\u5b97\ntarget: Qingyun Sect\n---\n"})
     out = guest.run_agent(_payload(role="translator", expects=["out/library/"], submit_to=submit_to))
     assert out["state"] == "done", out
     assert list(posted[0]["files"]) == ["out/library/cast/qingyun-zong.md"], posted[0]["files"]
@@ -455,9 +443,9 @@ def test_healthz_names_the_router_the_agents_can_reach(guest, tmp_path):
 
     agents = second.healthz()["agents"]
     assert agents["router"]["addrs"] == ["203.0.113.10", "203.0.113.11"] and agents["router"]["port"] == 8443
-    assert agents["router_sha256"] == scrape_contract.router_sha256(
-        "other.example.test", ["203.0.113.11", "203.0.113.10"], 8443
-    ), "the digest is the contract's, so app, mock, guest and doctor agree on which exception is in use"
+    assert agents["router_sha256"] == scrape_contract.router_sha256("other.example.test", ["203.0.113.11", "203.0.113.10"], 8443), (
+        "the digest is the contract's, so app, mock, guest and doctor agree on which exception is in use"
+    )
 
 
 def test_the_translate_route_answers_202_with_the_apps_verdict(guest, submit_to):
@@ -558,7 +546,7 @@ _REFUSAL = {
     "errorMessage": (
         "400: {\"message\":\"reasoning_effort: 'medium' is not a level this model's chat template "
         "takes. It takes 'low', 'high' and 'xhigh'\",\"type\":\"invalid_request_error\","
-        "\"code\":\"unsupported_value\"}"
+        '"code":"unsupported_value"}'
     ),
     "durationMs": 72,
     "thinkingLevel": "medium",
@@ -576,7 +564,7 @@ _REFUSAL_STREAM = [
 
 
 def test_an_endpoint_that_refused_the_call_sends_the_sentence_home(guest, submit_to, posted):
-    """"no draft.md came back" is not a diagnosis, and it is what a 400 from the router looks like."""
+    """ "no draft.md came back" is not a diagnosis, and it is what a 400 from the router looks like."""
     _behaviour(files={}, events=_REFUSAL_STREAM)
     guest.run_agent(_payload(submit_to=submit_to))
     answer = posted[-1]
@@ -650,14 +638,12 @@ def test_a_long_night_of_failures_does_not_eat_the_guests_ram(guest):
     assert sum(1 for p in guest.jobs_dir.iterdir() if p.is_dir()) == guest_agent.KEEP_FAILED_RUNS, (
         "the bucket holds at most KEEP_FAILED_RUNS, newest first — fresh directory included"
     )
-    assert sum(1 for p in guest.state_dir.iterdir() if p.name.startswith("events.")) == (
-        guest_agent.KEEP_FAILED_RUNS
-    ), "every bucket is bounded, not just the one this bug was found in"
+    assert sum(1 for p in guest.state_dir.iterdir() if p.name.startswith("events.")) == (guest_agent.KEEP_FAILED_RUNS), (
+        "every bucket is bounded, not just the one this bug was found in"
+    )
 
     for p in guest.jobs_dir.glob("job*"):
         os.utime(p, None)
     before = list(guest.jobs_dir.glob("job*"))
     guest._prune_kept_runs(86_400.0)
-    assert list(guest.jobs_dir.glob("job*")) == before, (
-        "inside the protection window nothing is swept, however many there are"
-    )
+    assert list(guest.jobs_dir.glob("job*")) == before, "inside the protection window nothing is swept, however many there are"

@@ -34,17 +34,13 @@ def accept(db: DB, store: Store, data: dict, vm=None) -> dict:
         return {
             "ok": False,
             "error": "unknown job",
-            "agent_runs": [
-                {"job_id": str(r["job_id"])[:12], "role": r["role"], "state": r["state"]}
-                for r in repo.agent_runs(db, limit=5)
-            ],
+            "agent_runs": [{"job_id": str(r["job_id"])[:12], "role": r["role"], "state": r["state"]} for r in repo.agent_runs(db, limit=5)],
         }
     for field in ("role", "novel_id", "chapter_id"):
         if result[field] != stored[field]:
             db.event(
                 "agent",
-                f"rejected: {str(result['job_id'])[:12]} claims {field}={result[field]!r}, "
-                f"the dispatch said {stored[field]!r}",
+                f"rejected: {str(result['job_id'])[:12]} claims {field}={result[field]!r}, the dispatch said {stored[field]!r}",
             )
             return {"ok": False, "error": f"the result does not match the dispatch's {field}"}
 
@@ -69,14 +65,9 @@ def accept(db: DB, store: Store, data: dict, vm=None) -> dict:
     usage = translate_contract.usage(result["events"])
     events_path = _keep(store, novel_id, "agent_events", _events_json(result))
 
-    only_editable = bool(readback.problems) and all(
-        p.get("kind") in translate_contract.EDITABLE_KINDS for p in readback.problems
-    )
+    only_editable = bool(readback.problems) and all(p.get("kind") in translate_contract.EDITABLE_KINDS for p in readback.problems)
     if not readback.ok and not (result["role"] == "translator" and only_editable):
-        kept = [
-            f"{rel}:{store.put_text('model_output', novel_id or 0, text)[1]}"
-            for rel, text in sorted(readback.files.items())
-        ]
+        kept = [f"{rel}:{store.put_text('model_output', novel_id or 0, text)[1]}" for rel, text in sorted(readback.files.items())]
         out = _refuse(
             db,
             result,
@@ -89,9 +80,7 @@ def accept(db: DB, store: Store, data: dict, vm=None) -> dict:
         )
         db.event(
             "agent",
-            f"{result['role']} refused: "
-            + "; ".join(p["detail"] for p in readback.problems[:3])
-            + _moves(moved),
+            f"{result['role']} refused: " + "; ".join(p["detail"] for p in readback.problems[:3]) + _moves(moved),
             novel_id,
             int(result["chapter_id"]),
         )
@@ -221,9 +210,7 @@ def _store_draft(
     paragraphs = len(translate_contract.paragraphs(text))
     said = f"{paragraphs} paragraph(s), {usage['tokens_out']} tokens out"
     if ledger["created"]:
-        said += (
-            "; " + ", ".join(f"{n['term']} → {n['target']}" for n in ledger["created"]) + " added to the cast"
-        )
+        said += "; " + ", ".join(f"{n['term']} → {n['target']}" for n in ledger["created"]) + " added to the cast"
     if ledger["owned"]:
         said += f"; {len(ledger['owned'])} name(s) already owned by another entry, skipped"
     if ledger["unparsed"]:
@@ -243,9 +230,7 @@ def _store_draft(
     }
 
 
-def _store_findings(
-    db: DB, result: dict, stored, readback, usage: dict, events_path: str, novel_id: int | None
-) -> dict:
+def _store_findings(db: DB, result: dict, stored, readback, usage: dict, events_path: str, novel_id: int | None) -> dict:
     """Findings from a reviewer agent, onto the chapter's current translation — and the verdict."""
     chapter_id = int(result["chapter_id"])
     chapter = repo.get_chapter(db, chapter_id)
@@ -355,11 +340,7 @@ def _store_library(
     refused: list[str] = []
 
     for rel, text in sorted(readback.files.items()):
-        inside = (
-            rel[len(translate_contract.LIBRARY_OUT) :]
-            if rel.startswith(translate_contract.LIBRARY_OUT)
-            else rel
-        )
+        inside = rel[len(translate_contract.LIBRARY_OUT) :] if rel.startswith(translate_contract.LIBRARY_OUT) else rel
         if not inside:
             continue
         try:
@@ -385,16 +366,13 @@ def _store_library(
             continue
         try:
             if target.exists():
-                changed = _apply_entry_patch(
-                    target, proposed, shown=job.file_digests.get(f"{CAST_PREFIX}{target.name}")
-                )
+                changed = _apply_entry_patch(target, proposed, shown=job.file_digests.get(f"{CAST_PREFIX}{target.name}"))
                 applied.append(f"{inside} ({changed})" if changed else f"{inside} (already said)")
                 continue
             owned = library_index.claims(db, novel_id, [proposed.term])
             if owned:
                 refused.append(
-                    f"{rel}: {proposed.term} belongs to {owned[proposed.term]}, and a second file "
-                    "is a second English name for one thing"
+                    f"{rel}: {proposed.term} belongs to {owned[proposed.term]}, and a second file is a second English name for one thing"
                 )
                 continue
             digest = entries.write(target, proposed)
@@ -440,9 +418,7 @@ def _apply_entry_patch(target, proposed, *, shown: str | None) -> str:
     """One proposed entry onto one file, through the same gate a UI edit goes through."""
     current, digest = entries.read(target)
     if proposed.term != current.term:
-        raise entries.EntryError(
-            f"{current.term}: the patch is about {proposed.term!r}, and a file is about one entry"
-        )
+        raise entries.EntryError(f"{current.term}: the patch is about {proposed.term!r}, and a file is about one entry")
     changes: dict = {}
     for field in ENTRY_FIELDS:
         got, want = getattr(current, field), getattr(proposed, field)
@@ -480,9 +456,7 @@ def _append_new_lines(path, text: str, *, note: str) -> int:
 
 def _queue_librarian(db: DB, novel_id: int, chapter_id: int, *, from_agent: str) -> bool:
     """Ask the librarian to file what this chapter learned — once per chapter, and only once it is final."""
-    if db.conn.execute(
-        "select 1 from jobs where type = 'library' and chapter_id = ? limit 1", (chapter_id,)
-    ).fetchone():
+    if db.conn.execute("select 1 from jobs where type = 'library' and chapter_id = ? limit 1", (chapter_id,)).fetchone():
         return False
     jobs.enqueue(db, "library", novel_id=novel_id, chapter_id=chapter_id, payload={"from_agent": from_agent})
     return True
@@ -543,14 +517,8 @@ def _store_fix(
         db.event("fixer", reason, novel_id, chapter_id)
         return {"ok": True, "job_id": result["job_id"], "changed": False, "status": "stalled"}
 
-    revision = (
-        repo.get_revision(db, int(chapter["current_revision"])) if chapter["current_revision"] else None
-    )
-    source_text = (
-        store.text_of(revision["extracted_text_path"])
-        if revision is not None and revision["extracted_text_path"]
-        else ""
-    )
+    revision = repo.get_revision(db, int(chapter["current_revision"])) if chapter["current_revision"] else None
+    source_text = store.text_of(revision["extracted_text_path"]) if revision is not None and revision["extracted_text_path"] else ""
     residue = [
         p
         for p in (translate_contract.compare(source_text, text) if source_text else [])
@@ -683,9 +651,7 @@ def _refuse(
     endpoint = str(result.get("model_error") or "").strip()
     if endpoint:
         problems = [{"kind": "endpoint", "detail": endpoint[:400]}, *(problems or [])]
-    detail = "; ".join(p["detail"] if isinstance(p, dict) else str(p) for p in (problems or ["refused"]))[
-        :500
-    ]
+    detail = "; ".join(p["detail"] if isinstance(p, dict) else str(p) for p in (problems or ["refused"]))[:500]
     novel_id = int(result.get("novel_id") or 0) or None
     chapter_id = int(result.get("chapter_id") or 0) or None
     repo.finish_agent_run(

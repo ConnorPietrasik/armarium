@@ -43,9 +43,7 @@ def test_first_twenty_chapters_of_a_new_domain_are_doubled(pacer):
     st = pacer.domain("new.example")
     pacer.record_request("new.example", ordinal=20)
     st.next_allowed_at = 0
-    assert 60 <= pacer.wait_seconds("new.example", ordinal=21) <= 180, (
-        "past the first ~20 the tier interval applies again"
-    )
+    assert 60 <= pacer.wait_seconds("new.example", ordinal=21) <= 180, "past the first ~20 the tier interval applies again"
 
 
 def test_backoff_ladder_then_blocked(pacer):

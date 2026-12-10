@@ -119,9 +119,7 @@ def chapter(db, store, novel) -> tuple[int, int]:
     html = site.paths[site.sample]
     body = extract_blocks(html.decode("utf-8"), tag="span", attrs=(("id", "Content"),))
     text = body.markdown()
-    chapter_id, _ = repo.upsert_chapter(
-        db, novel, number=1, title=CHAPTER_ONE_TITLE, url="https://shape-a.example/read/27965/2.html"
-    )
+    chapter_id, _ = repo.upsert_chapter(db, novel, number=1, title=CHAPTER_ONE_TITLE, url="https://shape-a.example/read/27965/2.html")
     _, raw_path = store.put_raw(novel, html)
     digest, text_path = store.put_text("txt", novel, text)
     rev = repo.add_revision(

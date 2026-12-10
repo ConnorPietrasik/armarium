@@ -84,8 +84,7 @@ def test_a_route_may_not_point_at_an_address_the_app_does_not_listen_on(tmp_path
 
     named = check_traefik(Config(traefik_dynamic=_route(tmp_path, "armarium-host")))
     assert named.state == "ok" and "(a name)" in named.detail, (
-        "a hostname upstream cannot be compared with ARMARIUM_BIND from here; saying what was seen beats "
-        "guessing at it"
+        "a hostname upstream cannot be compared with ARMARIUM_BIND from here; saying what was seen beats guessing at it"
     )
 
 

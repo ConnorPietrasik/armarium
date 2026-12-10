@@ -50,9 +50,7 @@ def env_for(tmp_path: Path, port: int, submit_port: int | None = None, **over: s
     return env
 
 
-def spawn(
-    tmp_path: Path, role: str, port: int, submit_port: int | None = None, **over: str
-) -> subprocess.Popen:
+def spawn(tmp_path: Path, role: str, port: int, submit_port: int | None = None, **over: str) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-m", "app.main", "--role", role],
         cwd=str(tmp_path),
@@ -171,6 +169,7 @@ def test_refuses_a_wildcard_bind_when_a_guest_is_configured(tmp_path):
     assert code != 0 and "ARMARIUM_SUBMIT_HOST" in out, out
     assert "submit" in out.lower(), out
 
+
 def test_refuses_to_start_without_db_and_store(tmp_path):
     env = env_for(tmp_path, free_port())
     env.pop("ARMARIUM_DB"), env.pop("ARMARIUM_STORE")
@@ -229,8 +228,7 @@ def enqueue_from_outside(db_path: Path, type_: str) -> None:
     """Put a row in the queue the way any client would: over the database, from another process."""
     with sqlite3.connect(db_path, timeout=30) as conn:
         conn.execute(
-            "insert into jobs(type, payload_json, priority, state, created_at) "
-            "values(?,?,?,'ready',strftime('%s','now'))",
+            "insert into jobs(type, payload_json, priority, state, created_at) values(?,?,?,'ready',strftime('%s','now'))",
             (type_, "{}", 100),
         )
         conn.commit()
@@ -242,9 +240,7 @@ def wait_job_closed(db_path: Path, proc: subprocess.Popen, deadline: float = 40.
         if proc.poll() is not None:
             raise AssertionError(f"process exited early ({proc.returncode}):\n{proc.stdout.read()}")
         with sqlite3.connect(db_path, timeout=30) as conn:
-            row = conn.execute(
-                "select state from jobs where type = 'translate' order by id desc limit 1"
-            ).fetchone()
+            row = conn.execute("select state from jobs where type = 'translate' order by id desc limit 1").fetchone()
         if row and row[0] in ("done", "failed", "parked"):
             return True
         time.sleep(0.3)

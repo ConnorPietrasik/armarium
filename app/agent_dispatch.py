@@ -87,9 +87,7 @@ def dispatch(
         tools=tools,
     )
 
-    _, path = store.put_text(
-        "agent_jobs", int(job.novel_id or 0), json.dumps(payload, ensure_ascii=False, indent=1)
-    )
+    _, path = store.put_text("agent_jobs", int(job.novel_id or 0), json.dumps(payload, ensure_ascii=False, indent=1))
     repo.record_agent_dispatch(
         db,
         job_id=payload["job_id"],
@@ -118,8 +116,7 @@ def dispatch(
         return {"ok": False, "reason": f"agent dispatch: {e.reason}", "park": e.status == 401}
     db.event(
         "agent",
-        f"{role} dispatched to the guest ({payload['job_id'][:12]}): {out.get('status') or 'accepted'}"
-        + (f" — {note}" if note else ""),
+        f"{role} dispatched to the guest ({payload['job_id'][:12]}): {out.get('status') or 'accepted'}" + (f" — {note}" if note else ""),
         job.novel_id,
         job.chapter_id,
     )
@@ -138,11 +135,8 @@ def dispatch(
     return {
         "ok": True,
         "requeue": silent,
-        "waiting": f"{role} run {payload['job_id'][:12]} came back {state or 'without a state'}"
-        if silent
-        else None,
-        "status": f"{role}: dispatched ({payload['job_id'][:12]})"
-        + (", no answer promised" if silent else ""),
+        "waiting": f"{role} run {payload['job_id'][:12]} came back {state or 'without a state'}" if silent else None,
+        "status": f"{role}: dispatched ({payload['job_id'][:12]})" + (", no answer promised" if silent else ""),
         "job_id": payload["job_id"],
     }
 
@@ -182,9 +176,7 @@ def wait_for_router(
         try:
             info = vm.healthz()
         except VMError as e:
-            raise RouterNotInstalled(
-                f"the guest stopped answering while its firewall was being updated: {e.reason[:160]}"
-            ) from e
+            raise RouterNotInstalled(f"the guest stopped answering while its firewall was being updated: {e.reason[:160]}") from e
         verdict, detail = router_verdict(info, want)
         if verdict == "match":
             return detail

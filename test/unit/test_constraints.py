@@ -36,11 +36,7 @@ def test_every_declared_dependency_is_pinned():
 
 
 def test_the_constraints_file_installs_nothing_editable():
-    body = "\n".join(
-        line
-        for line in (REPO / "constraints.txt").read_text(encoding="utf-8").splitlines()
-        if not line.startswith("#")
-    )
+    body = "\n".join(line for line in (REPO / "constraints.txt").read_text(encoding="utf-8").splitlines() if not line.startswith("#"))
     for token in ("-e ", "--editable", "git+", "file://"):
         assert token not in body, f"constraints.txt contains {token!r}"
     assert "armarium" not in pinned(), "the app itself is installed with -e; pinning it here is a lie"

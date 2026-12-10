@@ -198,9 +198,7 @@ def check_result(data: dict) -> dict:
         except (TypeError, ValueError) as e:
             raise Contract(f"result's {key} is not a number: {out.get(key)!r}") from e
     files = out.get("files")
-    if not isinstance(files, dict) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in files.items()
-    ):
+    if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
         raise Contract("result.files must be an object of path -> text")
     events = out.get("events") or []
     if not isinstance(events, list):
@@ -213,22 +211,14 @@ def check_dispatch(stored, result: dict) -> list[str]:
     """Why this result is not the one the app asked for, or nothing."""
     problems: list[str] = []
     if str(stored["job_id"]) != str(result["job_id"]):
-        problems.append(
-            f"job_id {str(result['job_id'])[:12]} is not the dispatched job {str(stored['job_id'])[:12]}"
-        )
+        problems.append(f"job_id {str(result['job_id'])[:12]} is not the dispatched job {str(stored['job_id'])[:12]}")
     if str(stored["role"]) != str(result["role"]):
         problems.append(f"result is a {result['role']} run; the job was a {stored['role']} run")
     if int(stored["chapter_id"] or 0) != int(result["chapter_id"]):
-        problems.append(
-            f"result is for chapter {result['chapter_id']}, the job was for {stored['chapter_id']}"
-        )
+        problems.append(f"result is for chapter {result['chapter_id']}, the job was for {stored['chapter_id']}")
     if int(stored["revision_id"] or 0) != int(result.get("revision_id") or 0):
-        problems.append(
-            f"result is for revision {result.get('revision_id')}, the job was for {stored['revision_id']}"
-        )
-    if str(stored["library_digest"] or "") and str(stored["library_digest"]) != str(
-        result.get("library_digest") or ""
-    ):
+        problems.append(f"result is for revision {result.get('revision_id')}, the job was for {stored['revision_id']}")
+    if str(stored["library_digest"] or "") and str(stored["library_digest"]) != str(result.get("library_digest") or ""):
         problems.append(LIBRARY_MOVED)
     return problems
 
@@ -255,9 +245,7 @@ def stored_job(job_json: str, *, job_id: str) -> tuple[Job, str]:
     if not job.role or job.role not in ROLE_OUTPUTS:
         raise Contract(f"stored job has role {job.role!r}")
     if job.identity() != job_id:
-        raise Contract(
-            f"the stored job is not the run being answered ({job.identity()[:12]} ≠ {job_id[:12]})"
-        )
+        raise Contract(f"the stored job is not the run being answered ({job.identity()[:12]} ≠ {job_id[:12]})")
     return job, files.get("chapter.md", "")
 
 
@@ -429,11 +417,7 @@ def assemble(
         library_digest=library_digest,
         file_digests=dict(file_digests),
         names=tuple(dict.fromkeys(names)),
-        targets={
-            str(r["term"]): str(r["target"])
-            for r in rows
-            if str(r.get("term") or "") and str(r.get("target") or "")
-        },
+        targets={str(r["term"]): str(r["target"]) for r in rows if str(r.get("term") or "") and str(r.get("target") or "")},
         locked=locked,
     )
     files["brief.md"] = brief(job, task_note=task_note)
@@ -607,9 +591,7 @@ def compare(source: str, draft: str) -> list[dict]:
     stray = [m.group(0) for m in _CJK.finditer(draft)]
     if stray:
         sample = "".join(stray[:12])
-        problems.append(
-            {"kind": "untranslated", "detail": f"{len(stray)} CJK characters left in the draft: {sample}…"}
-        )
+        problems.append({"kind": "untranslated", "detail": f"{len(stray)} CJK characters left in the draft: {sample}…"})
     ratio = _ratio(source, draft)
     if ratio < 0.25:
         problems.append({"kind": "short", "detail": f"draft is {ratio:.0%} of the source length"})

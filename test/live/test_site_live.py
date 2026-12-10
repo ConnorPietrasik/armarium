@@ -10,12 +10,9 @@ import pytest
 
 pytestmark = [
     pytest.mark.live,
+    pytest.mark.skipif(os.environ.get("ARMARIUM_LIVE") != "1", reason="set ARMARIUM_LIVE=1 to ask a real site"),
     pytest.mark.skipif(
-        os.environ.get("ARMARIUM_LIVE") != "1", reason="set ARMARIUM_LIVE=1 to ask a real site"
-    ),
-    pytest.mark.skipif(
-        not (os.environ.get("ARMARIUM_LIVE_SITE_URL") or "").strip()
-        or not (os.environ.get("ARMARIUM_LIVE_ADAPTER") or "").strip(),
+        not (os.environ.get("ARMARIUM_LIVE_SITE_URL") or "").strip() or not (os.environ.get("ARMARIUM_LIVE_ADAPTER") or "").strip(),
         reason="ARMARIUM_LIVE_SITE_URL and ARMARIUM_LIVE_ADAPTER name the site; this repo names none",
     ),
 ]
@@ -28,11 +25,7 @@ def _env(name: str, default: str = "") -> str:
 SITE = _env("ARMARIUM_LIVE_SITE_URL")
 ADAPTER = _env("ARMARIUM_LIVE_ADAPTER")
 PAGES = [1, 2]
-JUNK = tuple(
-    w.strip()
-    for w in _env("ARMARIUM_LIVE_JUNK", "哦豁,传送门,下一页,尾页,App下载,所属专题").split(",")
-    if w.strip()
-)
+JUNK = tuple(w.strip() for w in _env("ARMARIUM_LIVE_JUNK", "哦豁,传送门,下一页,尾页,App下载,所属专题").split(",") if w.strip())
 
 
 @pytest.fixture(scope="module")
@@ -180,9 +173,7 @@ def test_one_bounded_visit_to_a_real_paginated_site(live):
     # --- the hour, refused before it costs a request -----------------------------------------------
     paced = worker.tick(max_jobs=1)
     assert paced and "site pace" in paced[0][1], f"the follow-up visit ran instead of waiting: {paced}"
-    row = db.conn.execute(
-        "select state, not_before from jobs where type = 'scrape' order by id desc limit 1"
-    ).fetchone()
+    row = db.conn.execute("select state, not_before from jobs where type = 'scrape' order by id desc limit 1").fetchone()
     assert row["state"] == "ready" and row["not_before"] > time.time(), "waiting, not failed and not parked"
     assert int(repo.site_pace_report(db, gap_s=3600)[0]["fetches"]) == 1, (
         "the refused visit did not count as an ask, because it was not one"

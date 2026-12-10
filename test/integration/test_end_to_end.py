@@ -114,9 +114,7 @@ def test_a_chapter_mode_scrape_stores_that_pages_own_html(db, store, worker, sit
 def test_a_reviewer_that_blocks_produces_a_stalled_chapter_a_human_can_see(db, store, worker, site, vm):
     novel_id = add_novel(db, site)
     worker.tick(max_jobs=1)
-    vm.pi_script["reviewer"] = pi_mock.PiRun(
-        files={"findings.md": "- [blocking] wrong_gender \u00b61: 他/她 unresolved for 西稚\n"}
-    )
+    vm.pi_script["reviewer"] = pi_mock.PiRun(files={"findings.md": "- [blocking] wrong_gender \u00b61: 他/她 unresolved for 西稚\n"})
     worker.tick(max_jobs=4)
     chapter = repo.chapters_in_order(db, novel_id)[0]
     assert chapter["state"] == "stalled"
@@ -179,14 +177,10 @@ def test_a_completed_novel_is_never_re_polled(db, store, worker, site, vm, route
     assert repo.get_novel(db, novel_id)["last_poll"]
 
 
-def test_an_ongoing_novel_is_polled_and_only_the_new_chapters_are_fetched(
-    db, store, worker, site, vm, router
-):
+def test_an_ongoing_novel_is_polled_and_only_the_new_chapters_are_fetched(db, store, worker, site, vm, router):
     novel_id = add_novel(db, site)
     worker.tick(max_jobs=1)
-    db.conn.execute(
-        "update novels set complete = 0, status = '连载中', state = 'up-to-date' where id = ?", (novel_id,)
-    )
+    db.conn.execute("update novels set complete = 0, status = '连载中', state = 'up-to-date' where id = ?", (novel_id,))
     db.conn.execute("update novels set last_poll = 0 where id = ?", (novel_id,))
     assert [r["id"] for r in jobs.poll_due(db)] == [novel_id]
     db.conn.execute("delete from chapters where novel_id = ? and number = 61", (novel_id,))
@@ -199,9 +193,7 @@ def test_an_ongoing_novel_is_polled_and_only_the_new_chapters_are_fetched(
     assert poll["mode"] == "chapter" and poll["chapters"] == [61], "only what is missing after 60"
     assert [c["number"] for c in repo.chapters_in_order(db, novel_id)][-1] == 61, "it came back"
 
-    db.conn.execute(
-        "update novels set complete = 0, status = '连载中', last_poll = 0 where id = ?", (novel_id,)
-    )
+    db.conn.execute("update novels set complete = 0, status = '连载中', last_poll = 0 where id = ?", (novel_id,))
     jobs.enqueue(db, "poll", novel_id=novel_id)
     dispatches, probes = len(vm.dispatches), len(vm.probes)
     out = polls.tick(max_jobs=1)
@@ -212,9 +204,7 @@ def test_an_ongoing_novel_is_polled_and_only_the_new_chapters_are_fetched(
     db.conn.execute("update novels set complete = 1, last_poll = 0 where id = ?", (novel_id,))
     jobs.enqueue(db, "poll", novel_id=novel_id)
     assert "completed" in polls.tick(max_jobs=1)[0][1]
-    assert len(vm.dispatches) == dispatches and len(vm.probes) == probes + 1, (
-        "a completed novel does not even get the probe"
-    )
+    assert len(vm.dispatches) == dispatches and len(vm.probes) == probes + 1, "a completed novel does not even get the probe"
 
 
 # --- restart behaviour ------------------------------------------------------
@@ -249,9 +239,7 @@ def release_pace(db, gap: int) -> None:
     db.write("update jobs set not_before = not_before - ? where not_before is not null", (back,))
 
 
-def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_read(
-    db, store, worker, site, vm
-):
+def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_read(db, store, worker, site, vm):
     """One request per site per bound (240 s shipped), from a ledger the app owns and the operator can see."""
     db.set_setting("site_request_gap_s", PACE)
     novel_id = add_novel(db, site)
@@ -273,9 +261,7 @@ def test_a_site_is_asked_once_an_hour_and_the_wait_is_written_where_it_can_be_re
     assert row["state"] == "ready", "a paced job is not a failure and must not look like one"
     assert row["not_before"] and row["not_before"] > repo.now(), "it is ready but not yet due"
     assert "site pace" in str(row["last_error"]), "the queue has to say why it has not moved"
-    assert int(repo.site_pace_report(db, gap_s=PACE)[0]["fetches"]) == 1, (
-        "a refused ask must not count as an ask"
-    )
+    assert int(repo.site_pace_report(db, gap_s=PACE)[0]["fetches"]) == 1, "a refused ask must not count as an ask"
     assert repo.get_novel(db, novel_id)["state"] != "scraping", "nothing is being scraped"
 
     release_pace(db, PACE)
@@ -290,9 +276,7 @@ def test_a_poll_that_never_happened_is_not_a_poll(db, store, worker, site, vm):
     novel_id = add_novel(db, site)
     worker.tick(max_jobs=1)
     db.write("delete from jobs where type in ('translate', 'scrape')")
-    db.conn.execute(
-        "update novels set complete = 0, status = '连载中', last_poll = 0 where id = ?", (novel_id,)
-    )
+    db.conn.execute("update novels set complete = 0, status = '连载中', last_poll = 0 where id = ?", (novel_id,))
     jobs.enqueue(db, "poll", novel_id=novel_id)
     polls = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, types=("poll",))
 

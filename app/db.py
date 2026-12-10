@@ -334,9 +334,7 @@ class DB:
         with self.transaction("immediate"):
             got = self.conn.execute("select value from meta where key = 'schema_version'").fetchone()
             if got is None:
-                self.conn.execute(
-                    "insert into meta(key, value) values('schema_version', ?)", (str(SCHEMA_VERSION),)
-                )
+                self.conn.execute("insert into meta(key, value) values('schema_version', ?)", (str(SCHEMA_VERSION),))
             for k, v in DEFAULT_SETTINGS.items():
                 self.conn.execute(
                     "insert or ignore into settings(key, value_json, updated_at) values(?,?,?)",
@@ -427,9 +425,7 @@ class DB:
 
     # --- events -----------------------------------------------------------
 
-    def event(
-        self, type_: str, message: str, novel_id: int | None = None, chapter_id: int | None = None
-    ) -> None:
+    def event(self, type_: str, message: str, novel_id: int | None = None, chapter_id: int | None = None) -> None:
         self.write(
             "insert into events(novel_id, chapter_id, type, message, created_at) values(?,?,?,?,?)",
             (novel_id or None, chapter_id or None, type_, message, now()),
@@ -438,8 +434,4 @@ class DB:
     def recent_events(self, limit: int = 50, novel_id: int | None = None) -> list[sqlite3.Row]:
         if novel_id is None:
             return list(self.conn.execute("select * from events order by id desc limit ?", (limit,)))
-        return list(
-            self.conn.execute(
-                "select * from events where novel_id = ? order by id desc limit ?", (novel_id, limit)
-            )
-        )
+        return list(self.conn.execute("select * from events where novel_id = ? order by id desc limit ?", (novel_id, limit)))

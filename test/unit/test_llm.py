@@ -99,9 +99,7 @@ def test_client_error_is_not_retried(router, provider, monkeypatch):
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
     router.faults(status={"radiance": 400})
     with pytest.raises(LLModelError):
-        LLM(provider).chat(
-            [{"role": "system", "content": "Translator — task contract"}, {"role": "user", "content": "x"}]
-        )
+        LLM(provider).chat([{"role": "system", "content": "Translator — task contract"}, {"role": "user", "content": "x"}])
     assert len(router.requests("radiance")) == 1
 
 
@@ -109,16 +107,12 @@ def test_a_non_json_body_is_a_transport_error(router, provider, monkeypatch):
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
     router.faults(status={"radiance": 502})
     with pytest.raises(LLModelError):
-        LLM(provider).chat(
-            [{"role": "system", "content": "Reviewer — task contract"}, {"role": "user", "content": "x"}]
-        )
+        LLM(provider).chat([{"role": "system", "content": "Reviewer — task contract"}, {"role": "user", "content": "x"}])
 
 
 def test_settings_roundtrip_keeps_the_key_out_of_the_database(db, router):
     """The DB stores the env var *name*, never the secret."""
-    db.set_setting(
-        "provider", {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"}
-    )
+    db.set_setting("provider", {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"})
     raw = db.conn.execute("select value_json from settings where key = 'provider'").fetchone()["value_json"]
     assert MOCK_KEY not in raw and "ARMARIUM_LLM_API_KEY" in raw
     assert Provider.from_settings(db.setting("provider")).api_key_env == "ARMARIUM_LLM_API_KEY"
@@ -145,8 +139,7 @@ TR_PROMPT = [
     {"role": "system", "content": "Translate the Chinese into English. Keep paragraph structure."},
     {
         "role": "user",
-        "content": "\u3000\u4ed6\u8d70\u4e86\u3002\u3000\u5979\u8ffd\u51fa\u53bb\uff0c\u4f46\u95e8\u5df2\u7ecf\u5173\u4e0a\u3002"
-        * 20,
+        "content": "\u3000\u4ed6\u8d70\u4e86\u3002\u3000\u5979\u8ffd\u51fa\u53bb\uff0c\u4f46\u95e8\u5df2\u7ecf\u5173\u4e0a\u3002" * 20,
     },
 ]
 
@@ -314,9 +307,7 @@ def test_preflight_names_the_role_that_asked_for_a_model_that_is_not_there(route
 def test_a_bare_model_name_is_a_valid_role_override():
     from app.llm import Provider
 
-    p = Provider.from_settings(
-        {"base_url": "https://x.example/v1", "model": "slow", "roles": {"translator": "Qwen4-35B"}}
-    )
+    p = Provider.from_settings({"base_url": "https://x.example/v1", "model": "slow", "roles": {"translator": "Qwen4-35B"}})
     assert p.for_role("translator").model == "Qwen4-35B"
     assert p.models_in_use()["reviewer"] == "slow"
 

@@ -31,9 +31,7 @@ def key_sha256(key: object) -> str:
     return hashlib.sha256(raw).hexdigest() if raw else ""
 
 
-def model_probe(
-    models_url: str, api_key: object, *, timeout_s: float = MODEL_PROBE_TIMEOUT_S, blocked: str = ""
-) -> dict:
+def model_probe(models_url: str, api_key: object, *, timeout_s: float = MODEL_PROBE_TIMEOUT_S, blocked: str = "") -> dict:
     """Ask the model router, from inside this box, with this box's own key."""
     out: dict[str, Any] = {
         "ok": False,
@@ -100,9 +98,7 @@ def allowlist_sha256(domains: object) -> str:
 def router_sha256(host: str, addrs: object, port: int) -> str:
     """The one definition of "which router exception is installed right now"."""
     cleaned = sorted({str(a).strip() for a in list(addrs) if str(a).strip()})
-    return hashlib.sha256(
-        json.dumps({"host": str(host or "").strip().lower(), "addrs": cleaned, "port": int(port)}).encode()
-    ).hexdigest()
+    return hashlib.sha256(json.dumps({"host": str(host or "").strip().lower(), "addrs": cleaned, "port": int(port)}).encode()).hexdigest()
 
 
 def installed_router_sha(healthz: object) -> str:
@@ -142,9 +138,7 @@ def probe_summary(pr: Any, adapter: Adapter) -> dict:
         "status": pr.meta.status,
         "complete": pr.meta.complete,
         "synopsis": pr.meta.synopsis,
-        "chapters": [
-            {"number": c.number, "title": c.title, "kind": c.kind, "url": c.url} for c in pr.chapters
-        ],
+        "chapters": [{"number": c.number, "title": c.title, "kind": c.kind, "url": c.url} for c in pr.chapters],
         "bulk_links": [link.url for link in pr.bulk_links],
         "warnings": list(pr.warnings),
     }
@@ -217,8 +211,7 @@ def run_scrape(
                 and time.monotonic() - started + wait + FETCH_GRACE_S > budget
             ):
                 body["meta"]["visit_stopped"] = (
-                    f"time budget {budget:.0f}s: fetched {len(body['chapters'])} "
-                    f"of {min(cap, len(refs))} pages this visit"
+                    f"time budget {budget:.0f}s: fetched {len(body['chapters'])} of {min(cap, len(refs))} pages this visit"
                 )
                 break
             polite(host)
@@ -337,9 +330,7 @@ def collect_evidence(
     stopped = ""
     attempts = 0
     max_requests = limit + 4
-    while (
-        (prefix_q or other_q) and len([p for p in pages if p.get("text")]) < limit and attempts < max_requests
-    ):
+    while (prefix_q or other_q) and len([p for p in pages if p.get("text")]) < limit and attempts < max_requests:
         reserve = RESERVED_OTHER if limit >= 5 else 0
         if prefix_q and (len(pages) < limit - reserve or not other_q):
             url, depth = prefix_q.pop(0)
@@ -360,12 +351,7 @@ def collect_evidence(
             break
         wait = pace.wait_seconds(host)
         owed = 0.0 if not pace.domain(host).seen_before else wait
-        if (
-            budget_s
-            and pages
-            and wait != float("inf")
-            and time.monotonic() - started + owed + FETCH_GRACE_S > budget_s
-        ):
+        if budget_s and pages and wait != float("inf") and time.monotonic() - started + owed + FETCH_GRACE_S > budget_s:
             stopped = f"time budget {budget_s:.0f}s: fetched {len(pages)} page(s)"
             break
         polite_request(pace, host, sleep)
@@ -515,9 +501,7 @@ def accept_adapter(
         findings.append(_finding("routing", f"matches({seed_url!r}) is false, so no job would ever reach it"))
     hosts = [str(h).lower() for h in adapter.hosts]
     if seed_host and not any(seed_host == h or seed_host.endswith("." + h.lstrip(".")) for h in hosts):
-        findings.append(
-            _finding("routing", f"hosts {hosts} do not cover the seed host {seed_host!r}", blocking=False)
-        )
+        findings.append(_finding("routing", f"hosts {hosts} do not cover the seed host {seed_host!r}", blocking=False))
     if adapter.needs_browser:
         findings.append(
             _finding(
@@ -531,11 +515,7 @@ def accept_adapter(
     if tier not in TIERS:
         findings.append(_finding("politeness", f"tier {tier!r} is not one of {sorted(TIERS)}"))
     if int(adapter.politeness.min_interval_s or 0) < 5:
-        findings.append(
-            _finding(
-                "politeness", f"min_interval_s={adapter.politeness.min_interval_s} is a hammer, not a pace"
-            )
-        )
+        findings.append(_finding("politeness", f"min_interval_s={adapter.politeness.min_interval_s} is a hammer, not a pace"))
     if int(adapter.politeness.in_flight or 1) != 1:
         findings.append(_finding("politeness", "in_flight must be 1: one request per site, always"))
 
@@ -587,15 +567,11 @@ def accept_adapter(
         text = ch.text or ""
         stripped = text.strip()
         if len(stripped) < 80:
-            findings.append(
-                _finding("extract", f"chapter {ref.number} came back with {len(stripped)} characters")
-            )
+            findings.append(_finding("extract", f"chapter {ref.number} came back with {len(stripped)} characters"))
         lowered = stripped.lower()
         for marker in ("<!doctype", "<div", "<span", "<p>", "</p>", "href="):
             if marker in lowered:
-                findings.append(
-                    _finding("extract", f"chapter {ref.number} still contains markup ({marker!r})")
-                )
+                findings.append(_finding("extract", f"chapter {ref.number} still contains markup ({marker!r})"))
                 break
         if "http://" in lowered or "https://" in lowered:
             findings.append(
@@ -618,9 +594,7 @@ def accept_adapter(
             }
         )
     if pr is not None and len(refs) > max_chapters:
-        findings.append(
-            _finding("coverage", f"{len(refs)} references found, {max_chapters} executed", blocking=False)
-        )
+        findings.append(_finding("coverage", f"{len(refs)} references found, {max_chapters} executed", blocking=False))
 
     bulk_note = "none offered"
     try:
@@ -655,10 +629,7 @@ def accept_adapter(
             findings.append(_finding("bulk", f"bulk() raised {type(e).__name__}: {e}"))
 
     if probe_fetch.missing:
-        said = (
-            "the adapter fetched "
-            f"{len(probe_fetch.missing)} url(s) it was never shown, e.g. {probe_fetch.missing[:3]}"
-        )
+        said = f"the adapter fetched {len(probe_fetch.missing)} url(s) it was never shown, e.g. {probe_fetch.missing[:3]}"
         findings.append(_finding("invented_urls", said, blocking=not samples))
     offsite = sorted({host_of(u) for u in probe_fetch.asked if host_of(u) and host_of(u) != seed_host})
     if offsite:

@@ -184,9 +184,7 @@ def cross_check(probe: ProbeResult, bulk: BulkDownload) -> list[str]:
         problems.append(f"count: index {len(idx)} vs bulk {len(got)}")
     if [n for n, _ in idx] != [n for n, _ in got]:
         problems.append("chapter numbers differ between index and bulk")
-    title_mismatch = [
-        n for (n, a), (m, b) in zip(idx, got, strict=False) if a.strip() != b.strip() and n == m
-    ]
+    title_mismatch = [n for (n, a), (m, b) in zip(idx, got, strict=False) if a.strip() != b.strip() and n == m]
     if title_mismatch:
         problems.append(f"titles differ at chapters {title_mismatch[:8]}")
     if bulk.doc.unparsed_headings:

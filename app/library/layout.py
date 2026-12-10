@@ -150,9 +150,7 @@ class Library:
             if target.stem.isdigit():
                 return target
             raise LibraryPath(f"'{raw}': synopsis files are named by chapter number")
-        raise LibraryPath(
-            f"'{raw}': not a file the agents write (allowed: {CAST}/*.md, {SYNOPSIS}/NNNN.md, {STYLE}, {QUESTIONS})"
-        )
+        raise LibraryPath(f"'{raw}': not a file the agents write (allowed: {CAST}/*.md, {SYNOPSIS}/NNNN.md, {STYLE}, {QUESTIONS})")
 
     def text_of(self, rel: str) -> str:
         return self.resolve(rel).read_text(encoding="utf-8")

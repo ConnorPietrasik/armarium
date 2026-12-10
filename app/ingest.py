@@ -154,9 +154,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         )
         created += int(is_new)
         updated += int(not is_new)
-        had = db.conn.execute(
-            "select current_revision, content_hash from chapters where id = ?", (chapter_id,)
-        ).fetchone()
+        had = db.conn.execute("select current_revision, content_hash from chapters where id = ?", (chapter_id,)).fetchone()
 
         raw = _b64(entry.get("raw_b64"), "raw_b64")
         raw_path = None
@@ -183,16 +181,8 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         repo.set_chapter_state(db, chapter_id, "extracted")
         stored += int(had["current_revision"] is None or had["content_hash"] != tdigest)
 
-        history = [
-            r["word_count"] or 0
-            for r in repo.chapters_in_order(db, novel_id)
-            if r["id"] != chapter_id and r["word_count"]
-        ]
-        others = [
-            (int(r["id"]), r["content_hash"])
-            for r in repo.chapters_in_order(db, novel_id)
-            if r["content_hash"]
-        ]
+        history = [r["word_count"] or 0 for r in repo.chapters_in_order(db, novel_id) if r["id"] != chapter_id and r["word_count"]]
+        others = [(int(r["id"]), r["content_hash"]) for r in repo.chapters_in_order(db, novel_id) if r["content_hash"]]
         found = anomaly.check_chapter(
             text,
             word_count=len(text),
@@ -207,14 +197,10 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             parked += 1
             anomalies_seen += [a.as_dict() for a in found]
         else:
-            jobs.enqueue(
-                db, "translate", novel_id=novel_id, chapter_id=chapter_id, payload={"revision": rev_id}
-            )
+            jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id, payload={"revision": rev_id})
 
     if payload.meta.get("chapters_list"):
-        order = anomaly.check_order(
-            [(c.get("number"), str(c.get("title") or "")) for c in payload.meta["chapters_list"]]
-        )
+        order = anomaly.check_order([(c.get("number"), str(c.get("title") or "")) for c in payload.meta["chapters_list"]])
         if order:
             anomaly.flag_novel(db, novel_id, order)
             anomalies_seen += [a.as_dict() for a in order]
@@ -224,9 +210,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
 
     counts = jobs.counts(db)
     pending = counts.get("ready", 0) + counts.get("running", 0)
-    rows = db.conn.execute(
-        "select state, count(*) n from chapters where novel_id = ? group by state", (novel_id,)
-    ).fetchall()
+    rows = db.conn.execute("select state, count(*) n from chapters where novel_id = ? group by state", (novel_id,)).fetchall()
     by_state = {str(r["state"]): int(r["n"]) for r in rows}
     total = sum(by_state.values())
     done = by_state.get("final", 0) + by_state.get("rejected", 0)
@@ -235,8 +219,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         db,
         novel_id,
         state,
-        progress=f"{total} chapters stored, {done} done, {pending} queued"
-        + (f", {parked} parked" if parked else ""),
+        progress=f"{total} chapters stored, {done} done, {pending} queued" + (f", {parked} parked" if parked else ""),
     )
     if not anomalies_seen:
         anomaly.clear(db, novel_id)
@@ -245,8 +228,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
     db.event(
         "scrape",
         f"submit {payload.mode}: +{created} new row(s), {max(0, stored - created)} chapter(s) got their text, "
-        f"{max(0, len(payload.chapters) - stored)} already had this text"
-        + (f", {parked} parked" if parked else ""),
+        f"{max(0, len(payload.chapters) - stored)} already had this text" + (f", {parked} parked" if parked else ""),
         novel_id=novel_id,
     )
 

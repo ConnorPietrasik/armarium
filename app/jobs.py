@@ -87,8 +87,7 @@ def enqueue(
             number = c["number"] if c else None
         priority = priority_for(db, novel_id, number)
     return db.insert(
-        "insert into jobs(type, novel_id, chapter_id, payload_json, priority, state, created_at) "
-        "values(?,?,?,?,?,'ready',?)",
+        "insert into jobs(type, novel_id, chapter_id, payload_json, priority, state, created_at) values(?,?,?,?,?,'ready',?)",
         (type_, novel_id, chapter_id, json.dumps(payload or {}, ensure_ascii=False), priority, now()),
     )
 
@@ -119,8 +118,7 @@ def claim(
         if row is None:
             return None
         claimed = db.changed(
-            "update jobs set state='claimed', claimed_by=?, claimed_at=?, attempts=attempts+1 "
-            "where id = ? and state = 'ready'",
+            "update jobs set state='claimed', claimed_by=?, claimed_at=?, attempts=attempts+1 where id = ? and state = 'ready'",
             (worker, now(), row["id"]),
         )
     if claimed != 1:
@@ -131,8 +129,7 @@ def claim(
 def wait(db: DB, job_id: int, *, until: float, reason: str) -> None:
     """Put a claimed row back to `ready` at a future moment, with the reason visible while it waits."""
     db.write(
-        "update jobs set state = 'ready', claimed_by = null, claimed_at = null, last_error = ?, "
-        "not_before = ? where id = ?",
+        "update jobs set state = 'ready', claimed_by = null, claimed_at = null, last_error = ?, not_before = ? where id = ?",
         (reason[:400], float(until), job_id),
     )
 
@@ -155,8 +152,7 @@ def set_payload(db: DB, job_id: int, payload: dict) -> None:
 def finish(db: DB, job_id: int, *, ok: bool, error: str | None = None, park: bool = False) -> None:
     state = "done" if ok else ("parked" if park else "failed")
     db.write(
-        "update jobs set state = ?, last_error = ?, finished_at = ?, claimed_by = null, "
-        "not_before = null where id = ?",
+        "update jobs set state = ?, last_error = ?, finished_at = ?, claimed_by = null, not_before = null where id = ?",
         (state, error, now(), job_id),
     )
 
@@ -172,8 +168,7 @@ def park(db: DB, job_id: int, reason: str) -> None:
 def park_ready_for_novel(db: DB, novel_id: int, reason: str) -> int:
     """Park what is waiting for one novel, and nothing that is in flight."""
     return db.changed(
-        "update jobs set state = 'parked', claimed_by = null, finished_at = ?, last_error = ? "
-        "where novel_id = ? and state = 'ready'",
+        "update jobs set state = 'parked', claimed_by = null, finished_at = ?, last_error = ? where novel_id = ? and state = 'ready'",
         (now(), reason[:400], novel_id),
     )
 
@@ -189,8 +184,7 @@ def requeue_archived(db: DB, novel_id: int) -> int:
 
 def release_stale(db: DB, older_than_s: float) -> int:
     return db.changed(
-        "update jobs set state = 'ready', claimed_by = null, not_before = null "
-        "where state = 'claimed' and claimed_at < ?",
+        "update jobs set state = 'ready', claimed_by = null, not_before = null where state = 'claimed' and claimed_at < ?",
         (now() - older_than_s,),
     )
 
@@ -198,8 +192,7 @@ def release_stale(db: DB, older_than_s: float) -> int:
 def release_claims_by(db: DB, claimed_by: str) -> int:
     """Give back the jobs *this* worker was holding when it last died."""
     return db.changed(
-        "update jobs set state = 'ready', claimed_by = null, not_before = null "
-        "where state = 'claimed' and claimed_by = ?",
+        "update jobs set state = 'ready', claimed_by = null, not_before = null where state = 'claimed' and claimed_by = ?",
         (claimed_by,),
     )
 
@@ -215,10 +208,7 @@ def requeue_failed(db: DB, novel_id: int | None = None, chapter_id: int | None =
 
 
 def queue(db: DB, limit: int = 200, state: str | None = None) -> list[dict]:
-    q = (
-        "select j.*, c.number chapter_number, c.state chapter_state from jobs j "
-        "left join chapters c on c.id = j.chapter_id "
-    )
+    q = "select j.*, c.number chapter_number, c.state chapter_state from jobs j left join chapters c on c.id = j.chapter_id "
     args: list = []
     if state:
         q += "where j.state = ? "
@@ -234,9 +224,7 @@ def queue(db: DB, limit: int = 200, state: str | None = None) -> list[dict]:
 
 
 def counts(db: DB) -> dict[str, int]:
-    return {
-        r["state"]: int(r["n"]) for r in db.conn.execute("select state, count(*) n from jobs group by state")
-    }
+    return {r["state"]: int(r["n"]) for r in db.conn.execute("select state, count(*) n from jobs group by state")}
 
 
 # --- run window -----------------------------------------------------------

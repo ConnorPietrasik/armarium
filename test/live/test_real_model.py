@@ -11,17 +11,19 @@ from app.llm import ROLES
 
 pytestmark = [
     pytest.mark.live,
-    pytest.mark.skipif(
-        os.environ.get("ARMARIUM_LIVE") != "1", reason="set ARMARIUM_LIVE=1 to hit the real router"
-    ),
+    pytest.mark.skipif(os.environ.get("ARMARIUM_LIVE") != "1", reason="set ARMARIUM_LIVE=1 to hit the real router"),
 ]
 
 from test.live.live_provider import live_provider  # noqa: E402
 
 LP = live_provider()
-BASE_URL = (os.environ.get("ARMARIUM_LIVE_BASE_URL") or os.environ.get("ARMARIUM_ROUTER_BASE_URL") or
-            (LP.base_url if LP else "") or "https://llm.pietrasik.top/v1")
-MODEL = (os.environ.get("ARMARIUM_LIVE_MODEL") or (LP.model if LP else "") or "default")
+BASE_URL = (
+    os.environ.get("ARMARIUM_LIVE_BASE_URL")
+    or os.environ.get("ARMARIUM_ROUTER_BASE_URL")
+    or (LP.base_url if LP else "")
+    or "https://llm.pietrasik.top/v1"
+)
+MODEL = os.environ.get("ARMARIUM_LIVE_MODEL") or (LP.model if LP else "") or "default"
 KEY_ENV = os.environ.get("ARMARIUM_LIVE_KEY_ENV", "ARMARIUM_LLM_API_KEY")
 THINKING = os.environ.get("ARMARIUM_LIVE_THINKING", "auto")
 SOURCE = LP.source if LP else "the hardcoded fallback (no env names, no provider row in the database)"

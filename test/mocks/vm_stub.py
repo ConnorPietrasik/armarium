@@ -133,9 +133,7 @@ class MockVM:
                 "router_exception": self.installed_router(),
                 "router_sha256": self.installed_router_sha(),
                 "hosts_pin": (
-                    f"{self.router_installed['host']} -> {', '.join(self.router_installed['addrs'])}"
-                    if self.router_installed
-                    else "none"
+                    f"{self.router_installed['host']} -> {', '.join(self.router_installed['addrs'])}" if self.router_installed else "none"
                 ),
                 "app_exception": "172.17.0.4:8791",
                 "dns_via_proxy": True,
@@ -288,9 +286,7 @@ class MockVM:
             "status": pr.meta.status,
             "complete": pr.meta.complete,
             "synopsis": pr.meta.synopsis,
-            "chapters": [
-                {"number": c.number, "title": c.title, "kind": c.kind, "url": c.url} for c in pr.chapters
-            ],
+            "chapters": [{"number": c.number, "title": c.title, "kind": c.kind, "url": c.url} for c in pr.chapters],
             "bulk_links": [link.url for link in pr.bulk_links],
             "warnings": list(pr.warnings),
         }
@@ -340,8 +336,7 @@ class MockVM:
                 "ts": time.time(),
                 "unit": "armarium-batch",
                 "message": (
-                    f"checked {payload.get('site_id')}: "
-                    f"{'ok' if out.get('ok') else str(len(out.get('blocking') or [])) + ' blocking'}"
+                    f"checked {payload.get('site_id')}: {'ok' if out.get('ok') else str(len(out.get('blocking') or [])) + ' blocking'}"
                 ),
             }
         )
@@ -361,9 +356,7 @@ class MockVM:
             raise ValueError("; ".join(e.problems)) from e
         self.adapters[site_id] = mine
         self.adapter_sources[site_id] = source
-        self.journal.append(
-            {"ts": time.time(), "unit": "adapters", "message": f"{site_id} loaded ({mine[:12]})"}
-        )
+        self.journal.append({"ts": time.time(), "unit": "adapters", "message": f"{site_id} loaded ({mine[:12]})"})
         return {
             "site_id": site_id,
             "adapter_version": adapter.adapter_version,
@@ -381,10 +374,7 @@ class MockVM:
         if named and named not in self.adapters:
             return self._send(
                 422,
-                {
-                    "error": f'no adapter matches {url!r} (name one with "adapter"; this box holds '
-                    f"{sorted(self.adapters) or 'nothing'})"
-                },
+                {"error": f'no adapter matches {url!r} (name one with "adapter"; this box holds {sorted(self.adapters) or "nothing"})'},
             )
         if named:
             self.adapter = REGISTRY.get(named) or self.adapter
@@ -403,9 +393,7 @@ class MockVM:
                     "synopsis": pr.meta.synopsis,
                     "status": pr.meta.status,
                     "complete": pr.meta.complete,
-                    "chapters_list": [
-                        {"number": c.number, "title": c.title, "kind": c.kind} for c in pr.chapters
-                    ],
+                    "chapters_list": [{"number": c.number, "title": c.title, "kind": c.kind} for c in pr.chapters],
                 },
                 "chapters": [],
             }
@@ -435,8 +423,7 @@ class MockVM:
                         and time.monotonic() - started + wait + scrape_contract.FETCH_GRACE_S > budget
                     ):
                         body["meta"]["visit_stopped"] = (
-                            f"time budget {budget:.0f}s: fetched {len(body['chapters'])} "
-                            f"of {min(cap, len(refs))} pages this visit"
+                            f"time budget {budget:.0f}s: fetched {len(body['chapters'])} of {min(cap, len(refs))} pages this visit"
                         )
                         break
                     self.pacer.floor(host, tier)
@@ -554,11 +541,7 @@ class MockVM:
         if r.status_code >= 400:
             answer += f": {str(self.agent_submit_replies[-1].get('error') or '')[:160]}"
         else:
-            answer += (
-                ": "
-                + ", ".join(sorted(produced))
-                + f" ({translate_contract.usage(run['events'])['tokens_out']} tokens out)"
-            )
+            answer += ": " + ", ".join(sorted(produced)) + f" ({translate_contract.usage(run['events'])['tokens_out']} tokens out)"
         self.journal.append({"ts": time.time(), "unit": "armarium-agent", "message": answer})
         reply = r.json() if r.content else {}
         return 202, {
@@ -607,8 +590,7 @@ class MockVM:
             {
                 "ts": time.time(),
                 "unit": "armarium-proxy",
-                "message": f"allowlist rewritten: {len(before)} -> {len(applied)} domains"
-                + (f" ({note})" if note else ""),
+                "message": f"allowlist rewritten: {len(before)} -> {len(applied)} domains" + (f" ({note})" if note else ""),
                 "sha256": self.allowlist_sha256,
             }
         )

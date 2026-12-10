@@ -1,6 +1,5 @@
-# Lint policy (make lint). Line length is generous: prompt text and CN fixtures
-# are long strings, and wrapping them is worse than a long line.
-line-length = 110
+# Lint policy (make lint).
+line-length = 140
 target-version = "py314"
 
 [lint]
@@ -18,7 +17,7 @@ select = [
     "RET504",
 ]
 ignore = [
-    "E501",   # line length (see above)
+    "E501",   # line length: the formatter wraps at `line-length`, it does not forbid a long string
     "B008",   # function call in default arg (FastAPI Depends)
     "SIM108",  # ternary over if/else (clarity wins for state machines)
 ]

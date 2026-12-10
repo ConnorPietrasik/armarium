@@ -137,14 +137,7 @@ def extract_blocks(
             continue
         if note_policy != "none" and any(text.replace("　", "").startswith(m) for m in author_note_markers):
             seen_note = True
-        if (
-            seen_note
-            and note_policy == "to_end"
-            or seen_note
-            and note_policy == "para"
-            and i
-            and _is_note_only(text, author_note_markers)
-        ):
+        if seen_note and note_policy == "to_end" or seen_note and note_policy == "para" and i and _is_note_only(text, author_note_markers):
             blocks.append(Block("author_note", text))
         else:
             blocks.append(Block("para", text))

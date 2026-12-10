@@ -106,8 +106,7 @@ def check_name_coverage(text: str, terms: Sequence[str]) -> list[Anomaly]:
         return [
             Anomaly(
                 "name_set_diverged",
-                f"only {present}/{len(names)} known names appear ({ratio:.0%}) "
-                "— different novel or wrong chapter?",
+                f"only {present}/{len(names)} known names appear ({ratio:.0%}) — different novel or wrong chapter?",
             )
         ]
     return []
@@ -116,11 +115,7 @@ def check_name_coverage(text: str, terms: Sequence[str]) -> list[Anomaly]:
 def check_watermarks(text: str, baseline: float) -> list[Anomaly]:
     hits = len(watermark_hits(text))
     if baseline and hits > max(4, baseline * WATERMARK_SPIKE_RATIO):
-        return [
-            Anomaly(
-                "watermark_spike", f"{hits} site-junk hits vs baseline {baseline:.1f} — cleaning rules stale"
-            )
-        ]
+        return [Anomaly("watermark_spike", f"{hits} site-junk hits vs baseline {baseline:.1f} — cleaning rules stale")]
     return []
 
 
@@ -165,9 +160,7 @@ def clear(db: DB, novel_id: int) -> bool:
     return True
 
 
-def park(
-    db: DB, chapter_id: int, novel_id: int, anomalies: Sequence[Anomaly], *, state: str = "rejected"
-) -> None:
+def park(db: DB, chapter_id: int, novel_id: int, anomalies: Sequence[Anomaly], *, state: str = "rejected") -> None:
     from app import repo
 
     detail = "; ".join(f"{a.kind}: {a.detail}" for a in anomalies) or "unspecified anomaly"
@@ -175,9 +168,7 @@ def park(
     db.event("anomaly", detail, novel_id=novel_id, chapter_id=chapter_id)
     row = db.conn.execute("select state from novels where id = ?", (novel_id,)).fetchone()
     if row and row["state"] not in ("blocked",):
-        db.conn.execute(
-            "update novels set error = ? where id = ?", (f"{PARK_PREFIX}{detail[:400]}", novel_id)
-        )
+        db.conn.execute("update novels set error = ? where id = ?", (f"{PARK_PREFIX}{detail[:400]}", novel_id))
 
 
 def flag_novel(db: DB, novel_id: int, anomalies: Sequence[Anomaly]) -> None:
