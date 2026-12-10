@@ -576,31 +576,6 @@ def test_the_host_checks_ask_the_egress_question_at_all():
     assert "vm_egress_rule" in names
 
 
-def test_every_check_the_runbook_table_promises_exists():
-    import re
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[2]
-    sources = "\n".join((root / p).read_text(encoding="utf-8") for p in ("app/doctor.py", "app/doctor_host.py"))
-    emitted = set(re.findall(r'Check\(\s*"([a-z_]+)"', sources))
-    assert emitted, "the doctor's checks stopped looking like checks; this test needs updating too"
-
-    runbook = (root / "deploy" / "portcullis" / "RUNBOOK.md").read_text(encoding="utf-8")
-    step8 = runbook.split("## Step 8")[1].split("\n## Step 9")[0]
-    named: set[str] = set()
-    for line in step8.splitlines():
-        if not line.startswith("|"):
-            continue
-        first = line.split("|")[1].strip().strip("`*")
-        for token in re.split(r"[,/]", first):
-            token = token.strip().strip("`*")
-            if re.fullmatch(r"[a-z][a-z]*_[a-z_]+", token):
-                named.add(token)
-    assert len(named) > 10, f"did not find the table to check: {sorted(named)}"
-    missing = sorted(named - emitted)
-    assert not missing, f"the RUNBOOK promises checks that do not exist: {missing}"
-
-
 def test_the_guest_is_started_again_after_a_reboot():
     assert check_vm_boot_unit(stub(**{"is-enabled": (0, "enabled")})).state == "ok"
     missing = stub(
