@@ -427,6 +427,24 @@ function entryEditor(novelId, e) {
 
 const escapeRe = (t) => String(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+function keepSpans(text) {
+  const re = /«([^«»\n]{1,80})»/g;
+  const out = [];
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const at = m[0].indexOf("→");
+    if (at < 0) continue;
+    const glyph = m[0].slice(1, at).trim();
+    if (!glyph) continue;
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(h("span", { class: "kept", title: m[0].slice(at + 1).trim() }, glyph));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
 function nameSpans(text, names, literal) {
   if (!text || !names || !names.length) return [text];
   const by = new Map(names.map((n) => [n.target, n]));
@@ -486,10 +504,12 @@ async function reader(chapterId) {
   const proseBody = h("div", {});
   const paint = () => proseBody.replaceChildren(...paras.map((p, i) => {
     const mark = hits.get(i);
+    const parts = keepSpans(p.text).flatMap((part) =>
+      typeof part === "string" ? nameSpans(part, names, literalNames) : [part]);
     return h("p", {
       class: (p.text.startsWith(">") ? "note " : "") + (mark ? "hit" : ""),
       title: mark ? mark.map((a) => `[${a.kind}] ${a.note}`).join("\n") : null,
-    }, ...nameSpans(p.text, names, literalNames));
+    }, ...parts);
   }));
   paint();
   const literalBox = h("input", {
@@ -666,11 +686,6 @@ async function ops() {
     role_models: ["translator", "reviewer", "fixer", "librarian", "adapter_drafter", "adapter_reviewer"].map((r) =>
       h("input", { value: (prov.roles || {})[r]?.model || "", size: 16,
                    placeholder: prov.model || "same as model", "data-role": r })),
-    thinking: h("select", {}, ["off", "auto", "on"].map((t) => {
-      const o = h("option", { value: t }, t);
-      if ((prov.thinking || "auto") === t) o.selected = true;
-      return o;
-    })),
   };
 
   const roleModels = (f) => {
@@ -714,7 +729,6 @@ async function ops() {
         h("div", {}, "base_url"), f.base_url,
         h("div", {}, "model"), f.model,
         h("div", {}, "key env"), f.api_key_env,
-        h("div", {}, "thinking"), f.thinking,
         h("div", {}, "max output"), f.max_output,
         h("div", {}, "timeout s (0 = none)"), f.timeout_s,
         h("div", {}, "role models"), h("div", { class: "row" }, f.role_models),
@@ -728,7 +742,7 @@ async function ops() {
           onclick: async () => {
             await api("/api/settings", { method: "PUT", body: {
               provider: { ...prov, base_url: f.base_url.value, model: f.model.value,
-                          api_key_env: f.api_key_env.value, thinking: f.thinking.value,
+                          api_key_env: f.api_key_env.value,
                           max_output_tokens: Number(f.max_output.value) || null,
                           roles: roleModels(f),
                           timeout_s: Number(f.timeout_s.value) || 0 },
@@ -755,7 +769,7 @@ async function ops() {
         h("span", { id: "pf", class: "muted small" },
           settings.preflight ? `last: ${settings.preflight.ok ? "ok" : "no"} — ${settings.preflight.reason}` : "never run"),
         h("div", { class: "muted small" },
-          "no caps: output = the model's whole context window minus the prompt, previous chapters go in whole, thinking defaults to auto (the model thinks; if it burns the whole budget thinking instead of answering, the call is re-asked without thinking and the chapter says so)."),
+          "no caps: output = the model's whole context window minus the prompt, previous chapters go in whole, and no thinking parameter is ever sent — each model answers at its own template's default."),
         h("div", { class: "muted small" },
           "model work is refused until preflight is green — nothing is ever silently translated somewhere else"))),
 

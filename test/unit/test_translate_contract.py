@@ -18,6 +18,7 @@ from app.translate_contract import (
     Job,
     assemble,
     compare,
+    kept_spans,
     model_error,
     parse_findings,
     read_back,
@@ -122,7 +123,7 @@ def test_the_task_card_is_facts_and_the_role_brief_is_the_instructions(tmp_path)
         source=SOURCE,
         style_text="",
         library=lib,
-        provider={"model": "some-model", "thinking": "auto"},
+        provider={"model": "some-model"},
     )
     brief = job.files["brief.md"]
     assert "Write: draft.md" in brief
@@ -194,6 +195,38 @@ def _job(tmp_path) -> Job:
         names=("青云宗", "明野"),
         targets={"青云宗": "Qingyun Sect", "明野": "Ming Ye"},
     )
+
+
+def test_a_character_the_draft_marks_as_meant_to_stay_is_left_alone(tmp_path):
+    """A shape, a talisman, a sign in the story: the character is the content, not a missed translation."""
+    draft = _draft(above="above the clouds, in the shape of a «口 → mouth» seal")
+    result = read_back(_job(tmp_path), {"draft.md": draft}, source=SOURCE)
+    assert result.ok, result.problems
+    assert "«口 → mouth»" in result.files["draft.md"], "the mark stays in the bytes, so the next check still sees it"
+    assert kept_spans(draft) == [("口", "mouth")]
+    assert any("meant to stay Chinese" in n for n in result.notes)
+
+
+def test_a_name_is_never_allowed_inside_a_kept_span(tmp_path):
+    result = read_back(_job(tmp_path), {"draft.md": _draft(above="«青云宗 → Qingyun Sect» stood above the clouds.")}, source=SOURCE)
+    assert [p["kind"] for p in result.problems] == ["untranslated"], result.problems
+    assert "Qingyun Sect" in result.problems[0]["detail"], "the finding names the spelling the library decided"
+
+
+def test_guillemets_without_a_gloss_are_punctuation_not_a_span(tmp_path):
+    """The gloss is what makes it a decision rather than a quotation of Chinese nobody translated."""
+    result = read_back(_job(tmp_path), {"draft.md": _draft(above="«青云宗» stood above the clouds.")}, source=SOURCE)
+    assert "untranslated" in [p["kind"] for p in result.problems], result.problems
+    assert not any("meant to stay Chinese" in n for n in result.notes)
+    assert kept_spans(_draft(above="«青云宗»")) == []
+
+
+def test_a_span_too_long_to_be_a_glyph_is_not_a_span(tmp_path):
+    """The bound is what stops a whole untranslated paragraph being wrapped and waved through."""
+    long_span = "«" + "青云宗的山门在云上。" * 6 + " → the sect's gate above the clouds" + "»"
+    result = read_back(_job(tmp_path), {"draft.md": _draft(above="above the clouds " + long_span)}, source=SOURCE)
+    assert "untranslated" in [p["kind"] for p in result.problems]
+    assert not any("meant to stay Chinese" in n for n in result.notes)
 
 
 def test_a_faithful_draft_is_accepted(tmp_path):
@@ -342,7 +375,7 @@ def test_the_role_briefs_and_the_contract_agree_about_the_directories():
     assert set(roles["roles"]) == set(ROLE_OUTPUTS), "a role on one side and not the other"
     for name, role in roles["roles"].items():
         text = (config / role["brief"]).read_text()
-        for out in role["writes"]:
+        for out in ROLE_OUTPUTS[name]:
             if out.endswith("/"):
                 continue
             assert out in text, f"{name}'s brief never mentions {out}, which is all it may write"
@@ -403,13 +436,12 @@ def test_model_error_reads_the_sentence_a_refused_call_leaves_behind():
         "model": "thorough",
         "stopReason": "error",
         "errorMessage": "400: reasoning_effort: 'medium' is not a level this model's chat template takes",
-        "thinkingLevel": "medium",
         "usage": _use(0, 0),
     }
     stream = [{"type": "message_end", "message": refusal}, {"type": "agent_end", "messages": [refusal]}]
     sentence = model_error(stream)
     assert "chat template" in sentence, sentence
-    assert "model thorough" in sentence and "thinking level medium" in sentence, sentence
+    assert "model thorough" in sentence, sentence
     assert "2 calls refused" in sentence, "a retried refusal is not one refusal"
 
 

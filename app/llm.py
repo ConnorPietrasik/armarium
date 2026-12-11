@@ -1,4 +1,4 @@
-"""Translation model transport: one OpenAI-compatible endpoint, configured in Settings."""
+"""The model router: one OpenAI-compatible endpoint, configured in Settings, probed before a run."""
 
 from __future__ import annotations
 
@@ -14,11 +14,6 @@ RETRY_STATUS = (429, 500, 502, 503)
 PREFLIGHT_PROMPT = "Translate literally, keep meaning: 他走了。"
 
 DEFAULT_CONTEXT_WINDOW = 250_000
-
-THINKING_OFF: dict[str, Any] = {
-    "chat_template_kwargs": {"enable_thinking": False},
-    "reasoning_effort": "none",
-}
 
 
 def _pos_int(value) -> int | None:
@@ -42,7 +37,7 @@ ROLES = (
     "adapter_drafter",
     "adapter_reviewer",
 )
-ROLE_KEYS = ("model", "base_url", "thinking", "max_output_tokens")
+ROLE_KEYS = ("model", "base_url", "max_output_tokens")
 
 
 def _role_overrides(value) -> dict[str, dict]:
@@ -56,8 +51,6 @@ def _role_overrides(value) -> dict[str, dict]:
         if not isinstance(over, dict):
             continue
         keep = {k: v for k, v in over.items() if k in ROLE_KEYS and v not in (None, "")}
-        if keep.get("thinking") not in (None, "off", "auto", "on"):
-            keep.pop("thinking")
         if "base_url" in keep:
             keep["base_url"] = str(keep["base_url"]).rstrip("/")
         if "max_output_tokens" in keep:
@@ -80,7 +73,6 @@ class Provider:
     concurrency: int = 3
     run_window: dict | None = None
     retries: int = 3
-    thinking: str = "auto"
     extra_body: dict[str, Any] = field(default_factory=dict)
     max_output_tokens: int | None = None
     context_window: int | None = None
@@ -89,9 +81,6 @@ class Provider:
     @classmethod
     def from_settings(cls, settings: dict) -> Provider:
         p = settings or {}
-        thinking = str(p.get("thinking") or "auto").strip().lower()
-        if thinking not in ("off", "auto", "on"):
-            thinking = "auto"
         return cls(
             base_url=str(p.get("base_url", "")).rstrip("/"),
             model=str(p.get("model", "")),
@@ -101,7 +90,6 @@ class Provider:
             concurrency=int(p.get("concurrency", 3)),
             run_window=p.get("run_window"),
             retries=int(p.get("retries", 3)),
-            thinking=thinking,
             extra_body=dict(p.get("extra_body") or {}),
             max_output_tokens=_pos_int(p.get("max_output_tokens")),
             context_window=_pos_int(p.get("context_window")),
@@ -119,16 +107,10 @@ class Provider:
         """Every model this provider will actually call, by role."""
         return {role: self.for_role(role).model for role in ROLES}
 
-    def body_for(self, max_tokens: int, temperature: float, *, thinking_off: bool = False) -> dict[str, Any]:
+    def body_for(self, max_tokens: int, temperature: float) -> dict[str, Any]:
         body: dict[str, Any] = {"max_tokens": max_tokens, "temperature": temperature}
         body.update(self.extra_body)
-        if thinking_off:
-            body.update(THINKING_OFF)
         return body
-
-    def asks_for_no_thinking(self) -> bool:
-        """True when the provider, or the operator's extra_body, already turns thinking off."""
-        return self.thinking == "off" or any(self.extra_body.get(k) == v for k, v in THINKING_OFF.items())
 
     def api_key(self) -> str:
         return os.environ.get(self.api_key_env, "")
@@ -150,9 +132,6 @@ class Completion:
     model: str
     latency_ms: int
     finish_reason: str = ""
-    reasoning_tokens: int = 0
-    note: str = ""
-    budget: int = 0
 
 
 @dataclass
@@ -266,13 +245,13 @@ class LLM:
                 checked_at=ts,
             )
         try:
-            c = self.chat([{"role": "user", "content": probe}], max_tokens=256, thinking="off")
+            c = self.chat([{"role": "user", "content": probe}], max_tokens=256)
         except LLModelError as e:
             return PreflightResult(False, f"probe call failed: {e.reason}", models, checked_at=ts)
         return PreflightResult(True, "ok", models, c.latency_ms, ts, roles=wanted)
 
-    def _post_once(self, payload: dict[str, Any], prov: Provider | None = None) -> tuple[str, dict, str, int, str]:
-        """One POST, translated into (content, usage, finish_reason, reasoning_tokens, model)."""
+    def _post_once(self, payload: dict[str, Any], prov: Provider | None = None) -> tuple[str, dict, str, str]:
+        """One POST, translated into (content, usage, finish_reason, model)."""
         prov = prov or self.provider
         r = self._client.post(prov.completions_url, json=payload, headers=self._headers(prov))
         if r.status_code in RETRY_STATUS:
@@ -284,25 +263,23 @@ class LLM:
             choice = (data.get("choices") or [{}])[0]
             msg = choice.get("message") or {}
             usage = data.get("usage") or {}
-            details = usage.get("completion_tokens_details") or {}
             return (
                 str(msg.get("content") or choice.get("text") or ""),
                 usage,
                 str(choice.get("finish_reason") or ""),
-                int(details.get("reasoning_tokens") or 0),
                 str(data.get("model") or prov.model),
             )
         except (ValueError, KeyError, IndexError, TypeError) as e:
             raise LLModelError(f"unparseable router response: {e}") from e
 
-    def _post(self, payload: dict[str, Any], prov: Provider | None = None) -> tuple[str, dict, str, int, str, int]:
+    def _post(self, payload: dict[str, Any], prov: Provider | None = None) -> tuple[str, dict, str, str, int]:
         prov = prov or self.provider
         last: LLModelError | None = None
         for attempt in range(prov.retries + 1):
             t0 = time.monotonic()
             try:
-                text, usage, finish, reasoning, model = self._post_once(payload, prov)
-                return (text, usage, finish, reasoning, model, int((time.monotonic() - t0) * 1000))
+                text, usage, finish, model = self._post_once(payload, prov)
+                return (text, usage, finish, model, int((time.monotonic() - t0) * 1000))
             except LLModelError as e:
                 last = e if e.retryable else e
                 if not e.retryable:
@@ -321,46 +298,24 @@ class LLM:
         max_tokens: int | None = None,
         temperature: float = 0.0,
         stop: list[str] | None = None,
-        thinking: str | None = None,
         role: str | None = None,
     ) -> Completion:
-        """One completion. `thinking="off"` is for latency probes only."""
+        """One completion. No thinking knob is sent: the endpoint's own default answers."""
         prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
         prov = self.provider.for_role(role)
         budget = max_tokens or prov.max_output_tokens or self.output_budget(prompt_chars, prov)
-        thinking_off = prov.asks_for_no_thinking() or thinking == "off"
-        rescued = ""
-        while True:
-            payload: dict[str, Any] = dict(
-                {"model": prov.model, "messages": messages},
-                **prov.body_for(budget, temperature, thinking_off=thinking_off),
-            )
-            if stop:
-                payload["stop"] = stop
-            text, usage, finish, reasoning, model, latency = self._post(payload, prov)
-            if text.strip() or thinking == "off":
-                return Completion(
-                    text=text,
-                    tokens_in=int(usage.get("prompt_tokens") or 0),
-                    tokens_out=int(usage.get("completion_tokens") or 0),
-                    model=model,
-                    latency_ms=latency,
-                    finish_reason=finish,
-                    reasoning_tokens=reasoning,
-                    note=rescued,
-                    budget=budget,
-                )
-            if finish == "length" and prov.thinking == "auto" and not thinking_off:
-                thinking_off, rescued = (
-                    True,
-                    (f"translated without reasoning: the model spent all {budget} output tokens thinking and returned no text"),
-                )
-                continue
-            raise LLModelError(
-                "model returned no text: reasoning filled the output budget "
-                f"({budget} tokens, finish={finish or 'unknown'}). Set the provider's "
-                'thinking to "off" (or "auto") in Settings — this router will spend any '
-                "budget you give it thinking instead of translating, which is a fact about "
-                "the endpoint, not about this chapter",
-                retryable=False,
-            )
+        payload: dict[str, Any] = dict(
+            {"model": prov.model, "messages": messages},
+            **prov.body_for(budget, temperature),
+        )
+        if stop:
+            payload["stop"] = stop
+        text, usage, finish, model, latency = self._post(payload, prov)
+        return Completion(
+            text=text,
+            tokens_in=int(usage.get("prompt_tokens") or 0),
+            tokens_out=int(usage.get("completion_tokens") or 0),
+            model=model,
+            latency_ms=latency,
+            finish_reason=finish,
+        )

@@ -12,6 +12,10 @@ reason this system is worth running: a fast model drafted it, and you are the th
 
 Write `findings.md`. Nothing else. You are not the translator: do not rewrite prose.
 
+A `«口 → mouth»` pair is the translator saying this character is meant to stay Chinese and what it
+means. Judge the gloss, not the character — and never flag a name that is inside one, because a name
+is refused by the app before it reaches you.
+
 ## Check these, in this order
 
 1. **Anything missing.** Paragraph counts do not lie: count the paragraphs of `chapter.md` and

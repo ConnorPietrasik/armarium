@@ -3,7 +3,7 @@
 You are translating one chapter of a Chinese web novel into English. Work in the directory you
 were started in; it contains everything you have.
 
-    chapter.md   the chapter, in Chinese. Read it whole before you write a word.
+    chapter.md   the chapter, in Chinese.
     prev-1.md    the previous chapter, in English. prev-2.md, the one before that.
     index.md     the names that occur in this chapter: what each is called in English, and
                  which file in library/ describes it.
@@ -13,13 +13,13 @@ were started in; it contains everything you have.
 
 ## The order of work
 
-1. Read `chapter.md` start to finish. Do not start translating from the first paragraph.
+1. Read `chapter.md` start to finish.
 2. Read `index.md`. For every name in it you intend to write about, read its file under
    `library/cast/` before you use it — the line in the index is a pointer, not the answer.
-3. Read the last third of `prev-1.md` so the opening of your chapter continues a voice rather
+3. Read `prev-1.md` so the opening of your chapter continues a voice rather
    than starting one.
 4. Write `draft.md`. Then read it against `chapter.md` once, paragraph by paragraph, and fix
-   what you find.
+   any problems you find.
 
 ## What is not negotiable
 
@@ -38,6 +38,10 @@ disagree with.
   the top of `draft.md` as plain text — no `#`, no markdown markup, nothing you added. If
   `chapter.md` has no title line, invent none: the app counts your paragraphs against the source's,
   and a heading is counted as a paragraph and refuses a translation that was otherwise right.
+- A character that is meant to stay Chinese goes in guillemets with what it means after an arrow:
+  `«口 → mouth»`. That is for a shape, a talisman, a sign in the story — a character the reader is
+  meant to see, and meant to understand. The reader hovers it and gets the gloss. Never for a name:
+  a name is spelled as `index.md` says, and a name in guillemets comes back as a finding.
 - Nothing is skipped. A paragraph you find embarrassing, repetitive or clearly the author
   padding word count still gets translated. If you cannot translate a passage, write your best
   reading and put a `> unclear:` line at the end saying which one and why.

@@ -25,7 +25,6 @@ BASE_URL = (
 )
 MODEL = os.environ.get("ARMARIUM_LIVE_MODEL") or (LP.model if LP else "") or "default"
 KEY_ENV = os.environ.get("ARMARIUM_LIVE_KEY_ENV", "ARMARIUM_LLM_API_KEY")
-THINKING = os.environ.get("ARMARIUM_LIVE_THINKING", "auto")
 SOURCE = LP.source if LP else "the hardcoded fallback (no env names, no provider row in the database)"
 ROLE_MODELS = {role: {"model": model} for role, model in ((LP.roles if LP else {}) or {}).items() if role in ROLES}
 CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
@@ -42,7 +41,6 @@ def live():
             "base_url": BASE_URL,
             "model": MODEL,
             "api_key_env": KEY_ENV,
-            "thinking": THINKING,
             "roles": ROLE_MODELS,
             "timeout_s": float(os.environ.get("ARMARIUM_LIVE_TIMEOUT_S", 0)),
             "retries": 1,

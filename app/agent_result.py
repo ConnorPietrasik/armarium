@@ -632,8 +632,8 @@ def _thinking_note(usage: dict | None, problems: list) -> str:
     if spent < 2000 or kinds - {"missing", "dispatch"}:
         return ""
     return (
-        f" — the run spent {spent} tokens reasoning and wrote nothing, which is the shape of an answer"
-        " eaten by its own thinking: lower this role's `--thinking`, or give it fewer pages"
+        f" — the run spent {spent} tokens reasoning and wrote nothing: give it fewer pages, or a model"
+        " that answers inside the output limit"
     )
 
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -621,7 +620,3 @@ def rounds_allowed(db: DB) -> int:
 def note(db: DB, novel_id: int, text: str) -> None:
     """One line for the operator's timeline. Cheap, and the only trace a parked round leaves."""
     db.event("adapter", text, novel_id=novel_id)
-
-
-def now_s() -> float:
-    return time.time()

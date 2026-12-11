@@ -34,9 +34,7 @@ class MockRouter:
             "status": {},
             "malformed": {},
             "latency_ms": 0,
-            "reasoning_eats": {},
         }
-        self._eaten: dict[str, int] = {}
         self._server: QuietServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -86,9 +84,7 @@ class MockRouter:
                 "status": {},
                 "malformed": {},
                 "latency_ms": 0,
-                "reasoning_eats": {},
             }
-            self._eaten = {}
 
     def requests(self, model: str | None = None) -> list[dict]:
         """Recorded requests, optionally only those that asked for `model`."""
@@ -135,37 +131,15 @@ class MockRouter:
             payload = DEFAULT_ANSWER
         if malformed:
             return 200, {"choices": [{"message": {"content": '{"translation": "truncated'}}]}
-        eaten = self._eaten_for(asked, body)
-        if eaten:
-            return 200, self._openai("", body, model=body.get("model") or self.model, length=True)
         if isinstance(payload, str):
             return 200, self._openai(payload, body, model=body.get("model") or self.model)
         if isinstance(payload, dict) and "raw" in payload:
             return int(payload.get("status", 200)), payload["raw"]
         return 200, self._openai(json.dumps(payload, ensure_ascii=False), body, model=body.get("model") or self.model)
 
-    def _eaten_for(self, model: str, body: dict) -> bool:
-        ctk = body.get("chat_template_kwargs") or {}
-        if ctk.get("enable_thinking") is False or body.get("reasoning_effort") == "none":
-            return False
-        eats = self._faults.get("reasoning_eats") or 0
-        limit = int(eats.get(model, 0)) if isinstance(eats, dict) else int(eats)
-        with self._lock:
-            if self._eaten.get(model, 0) >= limit:
-                return False
-            self._eaten[model] = self._eaten.get(model, 0) + 1
-            return True
-
-    def _openai(self, content: str, body: dict, *, model: str | None = None, length: bool = False) -> dict:
+    def _openai(self, content: str, body: dict, *, model: str | None = None) -> dict:
         prompt = sum(len(m.get("content", "")) for m in body.get("messages", []))
-        asked = int(body.get("max_tokens") or 1024)
         usage = {"prompt_tokens": max(1, prompt // 4), "completion_tokens": max(1, len(content) // 4)}
-        if length:
-            usage = {
-                "prompt_tokens": usage["prompt_tokens"],
-                "completion_tokens": asked,
-                "completion_tokens_details": {"reasoning_tokens": asked},
-            }
         return {
             "id": f"mock-{uuid.uuid4().hex[:8]}",
             "object": "chat.completion",
@@ -174,7 +148,7 @@ class MockRouter:
                 {
                     "index": 0,
                     "message": {"role": "assistant", "content": content},
-                    "finish_reason": "length" if length else "stop",
+                    "finish_reason": "stop",
                 }
             ],
             "usage": usage,

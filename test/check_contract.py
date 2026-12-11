@@ -475,40 +475,31 @@ def check_guest_contract(rep: Report) -> None:
     except (OSError, ValueError) as e:
         rep.fail("guest image", f"agent-config/roles.json does not parse: {e}")
         roles = {}
-    never = set(roles.get("never_allow") or []) | {"bash"}
-    known = {"read", "grep", "find", "ls", "edit", "write"}
+    try:
+        from app.translate_contract import PI_TOOLS, ROLE_OUTPUTS
+    except ImportError as e:
+        rep.fail("translate contract", f"app/translate_contract.py does not import: {e}")
+        PI_TOOLS, ROLE_OUTPUTS = frozenset(), {}
     for name, role in (roles.get("roles") or {}).items():
-        tools = list(role.get("tools") or [])
-        if not tools:
+        listed = [str(t) for t in role.get("tools") or ()]
+        if not listed:
             problems.append(f"role {name} has no tools: it could not read the chapter")
-        for t in tools:
-            if t in never:
-                problems.append(f"role {name} is allowed {t}")
-            elif t not in known:
-                problems.append(f"role {name} names an unknown tool {t!r}")
+        for t in listed:
+            if t not in PI_TOOLS:
+                problems.append(f"role {name} is granted {t!r}, which no role may run")
         brief = ROOT / "agent-config" / str(role.get("brief") or "")
         if not role.get("brief") or not brief.is_file() or not brief.read_text(encoding="utf-8").strip():
             problems.append(f"role {name} has no brief file")
-        if not (role.get("writes") or []):
-            problems.append(f"role {name} declares nothing it may write")
-    if not (ROOT / "agent-config" / "models.json.in").is_file():
-        problems.append("agent-config/models.json.in is missing: the runner has nothing to render")
-
-    try:
-        from app.translate_contract import ROLE_OUTPUTS
-    except ImportError as e:
-        rep.fail("translate contract", f"app/translate_contract.py does not import: {e}")
-        ROLE_OUTPUTS = {}
     if ROLE_OUTPUTS:
-        for name, role in (roles.get("roles") or {}).items():
-            want, declared = ROLE_OUTPUTS.get(name), role.get("writes") or []
-            if want is None:
-                problems.append(f"role {name} is not a role the app can dispatch")
-            elif sorted(want) != sorted(str(w) for w in declared):
-                problems.append(f"role {name} writes {declared} but the contract expects {want}")
         for name in ROLE_OUTPUTS:
             if name not in (roles.get("roles") or {}):
                 problems.append(f"the app dispatches {name} and agent-config has no such role")
+    for name in roles.get("roles") or {}:
+        if name not in ROLE_OUTPUTS:
+            problems.append(f"agent-config has a role {name} the app cannot dispatch")
+    if not (ROOT / "agent-config" / "models.json.in").is_file():
+        problems.append("agent-config/models.json.in is missing: the runner has nothing to render")
+
     if problems:
         rep.fail("guest image", "; ".join(problems))
     else:

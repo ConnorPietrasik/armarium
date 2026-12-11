@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from app.text.html_extract import blocks_from_text
 from app.text.numerals import ChapterTitle, parse_chapter_title
 
 HEADING = re.compile(r"^\s*(第\s*[0-9〇零一二三四五六七八九十百千万亿萬]+\s*[章节节].{0,60})$")
@@ -108,8 +107,3 @@ def split_bulk(text: str) -> BulkDoc:
             )
         )
     return BulkDoc(header=header, fields=fields, blurb=blurb, chapters=chapters, unparsed_headings=unparsed)
-
-
-def chapter_markdown(sc: SplitChapter) -> str:
-    """Extracted-text shape for a bulk chapter — identical to a chapter page's."""
-    return blocks_from_text(sc.body).markdown()

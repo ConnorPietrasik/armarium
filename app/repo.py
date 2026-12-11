@@ -199,14 +199,6 @@ def set_novel_meta(
     )
 
 
-def add_tokens(db: DB, novel_id: int, tokens_in: int, tokens_out: int) -> None:
-    """Counters only — nothing in this app throttles on them."""
-    db.write(
-        "update novels set tokens_in = tokens_in + ?, tokens_out = tokens_out + ? where id = ?",
-        (tokens_in, tokens_out, novel_id),
-    )
-
-
 def novel_progress(db: DB, novel_id: int) -> dict:
     rows = db.conn.execute("select state, count(*) n from chapters where novel_id = ? group by state", (novel_id,)).fetchall()
     out = {r["state"]: r["n"] for r in rows}
@@ -306,16 +298,6 @@ def set_current_revision(db: DB, chapter_id: int, revision_id: int, *, content_h
 
 def get_revision(db: DB, revision_id: int) -> sqlite3.Row | None:
     return db.conn.execute("select * from chapter_revisions where id = ?", (revision_id,)).fetchone()
-
-
-def duplicate_hashes(db: DB, novel_id: int) -> list[sqlite3.Row]:
-    return list(
-        db.conn.execute(
-            "select content_hash, count(*) n, group_concat(id) ids from chapters "
-            "where novel_id = ? and content_hash is not null group by content_hash having n > 1",
-            (novel_id,),
-        )
-    )
 
 
 # --- translations / annotations / findings --------------------------------
@@ -586,17 +568,6 @@ def set_novel_library(db: DB, novel_id: int, path: str) -> None:
 def novel_library(db: DB, novel_id: int) -> str:
     row = db.conn.execute("select library_path from novels where id = ?", (int(novel_id),)).fetchone()
     return str((row and row["library_path"]) or "")
-
-
-# --- synopses -------------------------------------------------------------
-
-
-def add_synopsis(db: DB, novel_id: int, chapter_id: int | None, summary: str) -> None:
-    db.write("insert into synopses(novel_id, chapter_id, summary) values(?,?,?)", (novel_id, chapter_id, summary))
-
-
-def recent_synopses(db: DB, novel_id: int, limit: int = 3) -> list[sqlite3.Row]:
-    return list(db.conn.execute("select * from synopses where novel_id = ? order by id desc limit ?", (novel_id, limit)))[::-1]
 
 
 # --- allowlist ------------------------------------------------------------

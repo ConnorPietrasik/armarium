@@ -1,6 +1,3 @@
-A better politeness budget based on word-count; 'normal' should basically just be my normal reading speed
-Fix all this immutability stuff
-Fix deterministic checks thing; sometimes a raw character is correct (for shapes)
-Get rid of tool call budget!
-Get rid of the sending thinking auto thingy
 Containerize stuff
+Fix all this immutability stuff
+A better politeness budget based on word-count; 'normal' should basically just be my normal reading speed

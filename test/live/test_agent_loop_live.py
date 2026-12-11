@@ -100,7 +100,6 @@ def live(tmp_path_factory):
             "concurrency": 1,
             "agent_concurrency": 1,
             "timeout_s": 0,
-            "thinking": _env("ARMARIUM_LIVE_THINKING", "auto"),
         },
     )
 

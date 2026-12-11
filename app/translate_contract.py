@@ -87,6 +87,11 @@ SEGMENT_END = "<<<TRANSLATE-END>>>"
 MARKERS = (SEGMENT_BEGIN, SEGMENT_END)
 _MARKED = re.compile(rf"{re.escape(SEGMENT_BEGIN)}[\s\S]*?{re.escape(SEGMENT_END)}")
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff]")
+# A span the translator says is meant to stay Chinese, with what it means: «口 → mouth».
+# The gloss is what makes it a decision rather than a quotation, and it is what the reader hovers.
+# Bounded, so wrapping a paragraph in it is not a way past the check.
+KEEP_SPAN = re.compile(r"«([^«»\n]{1,80})»")
+KEEP_ARROW = "→"
 DIRECTIVE = re.compile(r"^>\s*(note|new|unclear)\s*:\s*(.+)$", re.M)
 
 
@@ -165,19 +170,6 @@ def dispatch_payload(job: Job, *, provider: dict, submit_to: str, tools: list[st
         "provider": {k: v for k, v in provider.items() if "key" not in str(k).lower()},
         "submit_to": submit_to,
         "timeout_s": int(provider.get("agent_timeout_s") or DEFAULT_TIMEOUT_S),
-    }
-
-
-def result_payload(job: Job, files: dict[str, str], *, events: list | None = None) -> dict:
-    return {
-        "job_id": job.identity(),
-        "role": job.role,
-        "novel_id": job.novel_id,
-        "chapter_id": job.chapter_id,
-        "revision_id": job.revision_id,
-        "library_digest": job.library_digest,
-        "files": files,
-        "events": events or [],
     }
 
 
@@ -297,11 +289,11 @@ def usage(events: list) -> dict:
 
 
 def _collect_errors(node, out: list) -> None:
-    """Every `errorMessage` in pi's own stream, with the model and level the call named."""
+    """Every `errorMessage` in pi's own stream, with the model the call named."""
     if isinstance(node, dict):
         err = node.get("errorMessage")
         if isinstance(err, str) and err.strip():
-            out.append((str(node.get("model") or ""), str(node.get("thinkingLevel") or ""), err.strip()))
+            out.append((str(node.get("model") or ""), err.strip()))
         for value in node.values():
             _collect_errors(value, out)
     elif isinstance(node, list):
@@ -315,12 +307,11 @@ def model_error(events: list) -> str:
     _collect_errors(events, found)
     if not found:
         return ""
-    model, level, err = found[-1]
+    model, err = found[-1]
     who = "; ".join(
         x
         for x in (
             f"model {model}" if model else "",
-            f"thinking level {level}" if level else "",
             f"{len(found)} calls refused" if len(found) > 1 else "",
         )
         if x
@@ -526,6 +517,16 @@ def read_back(job: Job, produced: dict[str, str], *, source: str | None = None) 
             elif marker in body:
                 out.notes.append(f"stripped a fenced block from draft.md ({marker}); it is not prose")
                 body = stripped
+        kept = kept_spans(body)
+        if kept:
+            out.notes.append(f"kept {len(kept)} span(s) the draft marked as meant to stay Chinese")
+        for glyph, _ in kept:
+            for name in job.names:
+                if name and name in glyph:
+                    out.reject(
+                        "untranslated",
+                        f"{name} is inside a kept span: a name is never left Chinese, the draft says {job.targets.get(name) or '?'}",
+                    )
         if source:
             body, note, problems = settle_title(body, source)
             if note:
@@ -588,7 +589,7 @@ def compare(source: str, draft: str) -> list[dict]:
                 "detail": f"source has {len(left)} paragraphs, the draft has {len(right)}",
             }
         )
-    stray = [m.group(0) for m in _CJK.finditer(draft)]
+    stray = [m.group(0) for m in _CJK.finditer(_blank_out(draft))]
     if stray:
         sample = "".join(stray[:12])
         problems.append({"kind": "untranslated", "detail": f"{len(stray)} CJK characters left in the draft: {sample}…"})
@@ -598,13 +599,28 @@ def compare(source: str, draft: str) -> list[dict]:
     return problems
 
 
-def blank_runs(text: str) -> int:
-    """How many blank-separated blocks a text has. `0` means the whole text is one block."""
-    return len(paragraphs(text)) - 1 if paragraphs(text) else 0
-
-
 def paragraphs(text: str) -> list[str]:
     return [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+
+
+def kept_spans(text: str) -> list[tuple[str, str]]:
+    """(the character, its literal meaning) for every span the draft marked as meant to stay."""
+    out: list[tuple[str, str]] = []
+    for m in KEEP_SPAN.finditer(text):
+        head, arrow, tail = m.group(1).partition(KEEP_ARROW)
+        if arrow and head.strip():
+            out.append((head.strip(), tail.strip()))
+    return out
+
+
+def _blank_out(text: str) -> str:
+    """The text with every kept span replaced by spaces: same offsets, nothing to count."""
+
+    def blank(m: re.Match) -> str:
+        head, arrow, _ = m.group(1).partition(KEEP_ARROW)
+        return " " * len(m.group(0)) if arrow and head.strip() else m.group(0)
+
+    return KEEP_SPAN.sub(blank, text)
 
 
 def _ratio(source: str, draft: str) -> float:

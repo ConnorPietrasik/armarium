@@ -317,22 +317,3 @@ def test_vm_healthz_reports_firewall_state_for_the_doctor(site, tmp_path):
             "pushed_utc": info["router"]["pushed_utc"],
         }
         assert info["firewall"]["egress"]["router_exception"] == "443 to 203.0.113.7 (router.example)"
-
-
-def test_reasoning_eats_fault_answers_like_a_real_reasoning_model(router):
-    status, payload = router.handle_completions(
-        {"model": "radiance", "max_tokens": 128, "messages": [{"role": "user", "content": "TRANSLATE: x"}]},
-        {"authorization": f"Bearer {router.key}"},
-    )
-    assert payload["choices"][0]["finish_reason"] == "stop" and payload["choices"][0]["message"]["content"]
-
-    router.faults(reasoning_eats=1)
-    status, payload = router.handle_completions(
-        {"model": "radiance", "max_tokens": 128, "messages": [{"role": "user", "content": "TRANSLATE: x"}]},
-        {"authorization": f"Bearer {router.key}"},
-    )
-    assert status == 200
-    assert payload["choices"][0]["message"]["content"] == ""
-    assert payload["choices"][0]["finish_reason"] == "length"
-    assert payload["usage"]["completion_tokens"] == 128
-    assert payload["usage"]["completion_tokens_details"]["reasoning_tokens"] == 128

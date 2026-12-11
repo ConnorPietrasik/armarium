@@ -776,10 +776,6 @@ def _read_events(path: Path) -> list[dict]:
     return out
 
 
-def _usage(events: list[dict]) -> dict:
-    return translate_contract.usage(events)
-
-
 def _adapter_for(url: str, adapter_id: str | None = None):
     named = REGISTRY.get(str(adapter_id or ""))
     if named is not None:

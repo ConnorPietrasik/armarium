@@ -58,7 +58,7 @@ def config(tmp_path) -> Path:
     )
     shutil.copyfile(Path(__file__).resolve().parents[2] / "agent-config" / "models.json.in", root / "models.json.in")
     (root / "roles.json").write_text(
-        json.dumps({"never_allow": ["bash"], "roles": {"translator": {"tools": ["read", "write"]}}}),
+        json.dumps({"roles": {"translator": {"tools": ["read", "write"]}}}),
         encoding="utf-8",
     )
     return root
@@ -549,7 +549,6 @@ _REFUSAL = {
         '"code":"unsupported_value"}'
     ),
     "durationMs": 72,
-    "thinkingLevel": "medium",
 }
 _REFUSAL_STREAM = [
     {"type": "session", "version": 3, "id": "fake", "timestamp": 1700000000000, "cwd": "/tmp"},
@@ -570,7 +569,7 @@ def test_an_endpoint_that_refused_the_call_sends_the_sentence_home(guest, submit
     answer = posted[-1]
     sentence = str(answer.get("model_error") or "")
     assert "chat template" in sentence, answer.keys()
-    assert "model thorough" in sentence and "thinking level medium" in sentence, sentence
+    assert "model thorough" in sentence, sentence
     assert answer.get("kept"), "the refusal deleted the stream it was quoting"
     assert list(guest.jobs_dir.glob("aaaaaaaa*")), "the work directory was swept with the refusal in it"
 

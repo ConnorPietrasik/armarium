@@ -346,7 +346,7 @@ def test_an_endpoint_refusal_is_the_reason_not_a_missing_file(agents):
     agents["vm"].pi_script = _script({})
     agents["vm"].pi_error = (
         "the endpoint refused the model's call: reasoning_effort: 'medium' is not a level this model's "
-        "chat template takes; model thorough; thinking level medium"
+        "chat template takes; model thorough"
     )
     out = _run(agents)
     run = repo.get_agent_run(agents["db"], out.jobs[-1]["job_id"])

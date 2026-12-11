@@ -83,7 +83,7 @@ Decision: pi runs (agents), driven headlessly
 
 **Where the agents run: the scraper VM**
 
-The app dispatches a translate job to the guest over the private edge bridge with the same bearer token as scrape jobs. The payload carries all the input to the run: the chapter text, the previous two chapters, index.md, the role brief, the relevant subset of the library as files, the role’s model/thinking. The guest runs pi in a work directory on tmpfs. And posts back draft.md / findings.md / the edits, the librarian’s file changes, token usage, the JSONL event log and the list of files it read. The app ingests that into SQLite and the object store; ownership does not change, the app remains the only writer (submit listener on the internal port gains a translation endpoint next to `/machine/scrape`).
+The app dispatches a translate job to the guest over the private edge bridge with the same bearer token as scrape jobs. The payload carries all the input to the run: the chapter text, the previous two chapters, index.md, the role brief, the relevant subset of the library as files, the role’s model. The guest runs pi in a work directory on tmpfs. And posts back draft.md / findings.md / the edits, the librarian’s file changes, token usage, the JSONL event log and the list of files it read. The app ingests that into SQLite and the object store; ownership does not change, the app remains the only writer (submit listener on the internal port gains a translation endpoint next to `/machine/scrape`).
 
 New dir for each agent run:
 
@@ -120,4 +120,4 @@ Roles and order per chapter
 5. re-review, up to existing maximum (`fix_rounds`)
 6. librarian once per chapter (updates library: merges new names/aliases/terms, deduplicates, marks conflicts for human)
 
-Translator and reviewer have a bounded budget of tool calls (6 reads) and are always given a small set of likely to be relevant files fetched for them in advance so they don’t need to do any.
+No role has a read budget. The cast files for the names a chapter actually uses ship in its job directory, so a role that wants them does not have to go looking..

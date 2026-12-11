@@ -270,7 +270,6 @@ DEFAULT_SETTINGS: dict[str, object] = {
         "concurrency": 3,
         "run_window": None,
         "timeout_s": 1800,
-        "thinking": "auto",
         "agent_timeout_s": 3600,
         "agent_redispatch": 2,
         "agent_concurrency": 1,

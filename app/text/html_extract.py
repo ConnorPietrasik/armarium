@@ -188,12 +188,6 @@ def normalize_body(body: ExtractedBody, steps: Sequence[Step]) -> tuple[Extracte
     return ExtractedBody(tuple(parse_markdown(norm.text)), body.title, body.signals), norm.metadata()
 
 
-def page_text(html: str) -> str:
-    """Tag-stripped text of a whole page (probe/diagnostics only)."""
-    stripped = re.sub(r"<(script|style)\b.*?</\1>", "", html, flags=re.S | re.I)
-    return re.sub(r"\s*\n\s*", "\n", re.sub(r"<[^>]+>", "\n", stripped)).strip()
-
-
 def page_signals(html: str) -> dict:
     return {
         "p_count": len(re.findall(r"<p\b", html, re.I)),

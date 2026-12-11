@@ -118,7 +118,7 @@ def test_settings_roundtrip_keeps_the_key_out_of_the_database(db, router):
     assert Provider.from_settings(db.setting("provider")).api_key_env == "ARMARIUM_LLM_API_KEY"
 
 
-# --- reasoning models -----------------------------------------------------------------
+# --- what the request looks like ------------------------------------------------
 
 
 def _prov(router, **kw) -> Provider:
@@ -149,38 +149,14 @@ def keyed(monkeypatch):
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
 
 
-def test_nothing_is_turned_off_by_default(router, keyed):
+def test_no_thinking_parameter_is_ever_sent(router, keyed):
+    """Each model's chat template names its own reasoning levels, so a level named here is a 400
+    on somebody's model. The endpoint's default is the only answer this app wants."""
     LLM(_prov(router)).chat(TR_PROMPT, max_tokens=100)
     body = router.requests("radiance")[0]["body"]
-    assert "enable_thinking" not in body.get("chat_template_kwargs", {})
+    assert "chat_template_kwargs" not in body
     assert "reasoning_effort" not in body
-
-
-def test_thinking_off_says_it_in_both_dialects(router, keyed):
-    LLM(_prov(router, thinking="off")).chat(TR_PROMPT, max_tokens=100)
-    body = router.requests("radiance")[0]["body"]
-    assert body["chat_template_kwargs"]["enable_thinking"] is False
-    assert body["reasoning_effort"] == "none"
-
-
-def test_auto_asks_normally_then_rescues_without_thinking_and_says_so(router, keyed):
-    router.faults(reasoning_eats={"radiance": 1})
-    c = LLM(_prov(router, thinking="auto")).chat(TR_PROMPT, max_tokens=100)
-    assert c.text.strip() and "without reasoning" in c.note
-    bodies = [r["body"] for r in router.requests("radiance")]
-    assert len(bodies) == 2
-    assert "enable_thinking" not in bodies[0].get("chat_template_kwargs", {})
-    assert bodies[1]["chat_template_kwargs"]["enable_thinking"] is False
-
-
-def test_thinking_on_never_sends_the_knobs_and_the_failure_names_the_setting(router, keyed):
-    router.faults(reasoning_eats={"radiance": 9})
-    with pytest.raises(LLModelError) as got:
-        LLM(_prov(router, thinking="on")).chat(TR_PROMPT, max_tokens=100)
-    assert "no text" in got.value.reason and "thinking" in got.value.reason
-    assert got.value.retryable is False
-    bodies = [r["body"] for r in router.requests("radiance")]
-    assert all("enable_thinking" not in b.get("chat_template_kwargs", {}) for b in bodies)
+    assert set(body) == {"model", "messages", "max_tokens", "temperature"}, body
 
 
 def test_the_request_asks_for_everything_the_window_leaves_free(router, keyed):
@@ -198,21 +174,13 @@ def test_the_request_asks_for_everything_the_window_leaves_free(router, keyed):
     LLM(_prov(router, max_output_tokens=9_000)).chat(TR_PROMPT)
     assert router.requests("radiance")[-1]["body"]["max_tokens"] == 9_000
 
-    assert llm.chat(TR_PROMPT).budget == asked, "the chapter records the number it asked for"
 
-
-def test_the_latency_probe_does_not_pay_for_a_reasoning_pass(router, keyed):
-    assert LLM(_prov(router, thinking="on")).preflight().ok
-    probe = router.requests()[-1]["body"]
-    assert probe["chat_template_kwargs"]["enable_thinking"] is False
-    assert probe["reasoning_effort"] == "none"
-
-
-def test_reasoning_tokens_are_reported_but_never_enforced(router, keyed):
-    router.faults(reasoning_eats={"radiance": 1})
-    eaten = LLM(_prov(router, thinking="auto"))
-    c = eaten.chat(TR_PROMPT, max_tokens=64)
-    assert c.tokens_out > 0 and c.finish_reason == "stop" and c.reasoning_tokens == 0
+def test_an_empty_answer_is_reported_as_one(router, keyed):
+    """A model that answers with nothing is a refusal the caller sees, not a re-ask."""
+    router.script(radiance=[""])
+    got = LLM(_prov(router)).chat(TR_PROMPT, max_tokens=100)
+    assert got.text == "" and got.finish_reason == "stop"
+    assert len(router.requests("radiance")) == 1, "one call, no rescue"
 
 
 ROLE_KEY = "ARMARIUM_LLM_API_KEY"
@@ -232,7 +200,7 @@ def test_a_role_can_use_its_own_model(router, monkeypatch):
             "api_key_env": ROLE_KEY,
             "roles": {
                 "translator": {"model": "Qwen4-35B"},
-                "reviewer": {"model": "Qwen3.8-27B", "thinking": "off"},
+                "reviewer": {"model": "Qwen3.8-27B"},
             },
         }
     )
@@ -248,8 +216,7 @@ def test_a_role_can_use_its_own_model(router, monkeypatch):
     assert "Qwen4-35B" in asked and "Qwen3.8-27B" in asked, asked
     assert "radiance" in asked, "an unnamed role uses the configured model"
     bodies = {r["model"]: r["body"] for r in router.requests()}
-    assert bodies["Qwen3.8-27B"].get("chat_template_kwargs", {}).get("enable_thinking") is False
-    assert "chat_template_kwargs" not in bodies["Qwen4-35B"]
+    assert all("chat_template_kwargs" not in b and "reasoning_effort" not in b for b in bodies.values()), bodies
 
 
 def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):
@@ -264,7 +231,7 @@ def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):
                 "translator": {"model": "Qwen4-35B", "concurrency": 99, "temperature": 1.7},
                 "reviewr": {"model": "typo"},
                 "fixer": {"model": ""},
-                "synopsis": {"thinking": "sideways", "model": "Qwen4-35B"},
+                "synopsis": {"model": "Qwen4-35B"},
                 "librarian": {"model": "cheap-librarian"},
             },
         }

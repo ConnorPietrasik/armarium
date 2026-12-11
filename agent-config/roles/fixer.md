@@ -24,5 +24,7 @@ cannot tell which those were.
   it is wrong the fix belongs in the library, not in your chapter.
 - Keep everything the reviewer did not mention byte-for-byte where you can. Your diff should
   be readable as a list of findings.
+- A `«… → …»` pair in `draft.md` marks a character meant to stay Chinese, with what it means.
+  Leave the pair, the character and the gloss exactly as they are.
 - If the fix needs information that is not in `chapter.md`, `library/` or `style.md`, do not
   invent it. Mark it under `## unresolved` instead.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
@@ -128,13 +128,3 @@ class Config:
         if host.count(":") > 1 and not host.startswith("["):
             host = f"[{host}]"
         return f"http://{host}:{self.submit_port}", ""
-
-
-@dataclass
-class Runtime:
-    """Wires the pieces once: used by the app factory, the workers and the tests."""
-
-    cfg: Config
-    db: object
-    store: object
-    extra: dict = field(default_factory=dict)
