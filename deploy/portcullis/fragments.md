@@ -133,7 +133,7 @@ else
   fi
   # Armarium's own facts: printed, never bad. This is the part a rewrite gets wrong.
   if [ ! -x /opt/armarium-repo/deploy/doctor.sh ]; then
-    warn "armarium is routed here but /opt/armarium-repo/deploy/doctor.sh is not installed (RUNBOOK steps 1-5)"
+    warn "armarium is routed here but /opt/armarium-repo/deploy/doctor.sh is not installed (run deploy/setup.sh)"
   else
     # `--host` because this runs on the server with sudo: without the host half the unit, its
     # ReadWritePaths drop-in, the libvirt domain, the INPUT rules, the forwarded egress rule and the
@@ -214,7 +214,7 @@ if [[ "${ARMARIUM_UPDATE:-1}" == "1" ]]; then
   if (( ! armarium_defined )); then
     info "armarium: no route in the repo or deployed tree (not installed) — skipping its update"
   elif [[ ! -x /opt/armarium-repo/deploy/update.sh ]]; then
-    warn "armarium: route defined but /opt/armarium-repo/deploy/update.sh is missing — skipping its update (first install: that repo's RUNBOOK steps 1-5; its doctor section covers the gap)"
+    warn "armarium: route defined but /opt/armarium-repo/deploy/update.sh is missing — skipping its update (first install: deploy/setup.sh; its doctor section covers the gap)"
   else
     # Re-warm sudo before the exec, for the servitor tail's own reason: this point of an update is reached
     # minutes after the last sudo, the health gate and doctor can outlive the timestamp, and a prompt in a
@@ -236,8 +236,8 @@ if [[ "${ARMARIUM_UPDATE:-1}" == "1" ]]; then
       info "armarium: restaging the app (venv against constraints.txt, restart, fresh worker heartbeat; non-gating)"
       # No `UPDATE_DOCTOR` pass-through: unlike servitor's, `deploy/update.sh` always finishes with its own
       # doctor and has no switch to skip it. Its exit code therefore means three different things, and the
-      # tail says which one happened — 2 is "updated, and the doctor is red", which the RUNBOOK calls the
-      # doctor working, and printing it as a failed update is how an operator stops believing the line.
+      # tail says which one happened — 2 is "updated, and the doctor is red", which means the
+      # doctor is working, and printing it as a failed update is how an operator stops believing the line.
       # ARMARIUM_ENV_FILE is forwarded guarded and defaults to empty: Armarium reads
       # `${ARMARIUM_ENV_FILE:-$REPO/.env}`, so empty means "the checkout's own .env" and a panel that keeps
       # the app's configuration elsewhere passes it through. Never `$ARMARIUM_ENV_FILE` bare — this script

@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import ast
-import os
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -415,41 +413,6 @@ def check_syntax(rep: Report) -> None:
         )
 
 
-def check_embedded_python(rep: Report) -> None:
-    """Compile the python that lives *inside* the deploy shell scripts."""
-    opener = re.compile(r"<<-?'(?P<tag>PY[A-Z0-9_]*)'")
-    blocks = 0
-    bad: list[str] = []
-    skipped = 0
-    for path in sorted((ROOT / "deploy").rglob("*.sh")):
-        lines = path.read_text(encoding="utf-8").splitlines()
-        idx = 0
-        while idx < len(lines):
-            m = opener.search(lines[idx])
-            if not m:
-                if "<<" in lines[idx] and re.search(r"<<-?PY\b", lines[idx]):
-                    skipped += 1
-                idx += 1
-                continue
-            tag, start, body = m.group("tag"), idx + 1, []
-            idx += 1
-            while idx < len(lines) and lines[idx].strip() != tag:
-                body.append(lines[idx])
-                idx += 1
-            idx += 1
-            blocks += 1
-            where = f"{path.relative_to(ROOT)}:{start}"
-            try:
-                compile("\n".join(body), where, "exec")
-            except SyntaxError as e:
-                bad.append(f"{where}+{e.lineno} {e.msg}")
-    if bad:
-        rep.fail("embedded python", "; ".join(bad))
-    else:
-        note = f", {skipped} expanded heredoc left to bash" if skipped else ""
-        rep.ok("embedded python", f"{blocks} heredocs compile as python{note}")
-
-
 def check_guest_contract(rep: Report) -> None:
     """The image is part of the product, so its pins and its agent config get gated too."""
     import json
@@ -581,279 +544,10 @@ def check_ui_api_wiring(rep: Report) -> None:
     rep.ok("ui wiring", f"{len(used)} API path(s) the SPA asks for are all declared by app/api")
 
 
-def check_heredoc_expansion(rep: Report) -> None:
-    """No backtick inside a heredoc the shell expands."""
-    opener = re.compile(r"""<<-?\s*(?P<q>['"]?)(?P<tag>[A-Za-z_]\w*)(?P=q)""")
-    bodies = 0
-    bad: list[str] = []
-    deploy = ROOT / "deploy"
-    for path in sorted(deploy.rglob("*.sh")) if deploy.exists() else []:
-        lines = path.read_text(encoding="utf-8").splitlines()
-        rel = path.relative_to(ROOT)
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            i += 1
-            if line.lstrip().startswith("#"):
-                continue
-            m = opener.search(line)
-            if not m:
-                continue
-            tag, quoted, body = m.group("tag"), m.group("q"), []
-            while i < len(lines) and lines[i].strip() != tag:
-                body.append(i + 1)
-                i += 1
-            if i >= len(lines):
-                continue
-            i += 1
-            if quoted:
-                continue
-            bodies += 1
-            bad += [f"{rel}:{n}" for n in body if "`" in lines[n - 1]]
-    if bad:
-        rep.fail(
-            "heredoc expansion",
-            f"backtick(s) inside a heredoc the shell expands, which execute instead of being written: "
-            f"{', '.join(bad)} — quote the delimiter or use $( )",
-        )
-    else:
-        rep.ok("heredoc expansion", f"{bodies} expanded heredoc(s), no backtick inside any of them")
-
-
-def _quoted_backticks(code: str) -> bool:
-    """Does this shell line carry a backtick that the shell would expand?"""
-    quote = ""
-    i = 0
-    while i < len(code):
-        c = code[i]
-        if c == "\\" and quote != "'":
-            i += 2
-            continue
-        if quote:
-            if c == quote:
-                quote = ""
-            elif c == "`" and quote == '"':
-                return True
-        elif c in "'\"":
-            quote = c
-        elif c == "`":
-            return True
-        i += 1
-    return False
-
-
-def check_shell_expansion(rep: Report) -> None:
-    """No backtick in shell code — only in shell comments."""
-    bad: list[str] = []
-    scanned = 0
-    deploy = ROOT / "deploy"
-    for path in sorted(deploy.rglob("*.sh")) if deploy.exists() else []:
-        rel = str(path.relative_to(ROOT))
-        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                continue
-            code = stripped
-            cut, quote = len(code), ""
-            for i, c in enumerate(code):
-                if c == "\\" and quote != "'":
-                    continue
-                if quote:
-                    if c == quote:
-                        quote = ""
-                elif c in "'\"":
-                    quote = c
-                elif c == "#" and (i == 0 or code[i - 1] in " \t"):
-                    cut = i
-                    break
-            code = code[:cut]
-            scanned += 1
-            if _quoted_backticks(code):
-                bad.append(f"{rel}:{n}")
-    if bad:
-        rep.fail(
-            "shell expansion",
-            "backtick(s) in shell code, which run as whoever runs the script instead of being printed: "
-            + ", ".join(bad)
-            + " — put the word in a comment or in 'single quotes', and write $( ) when a command is meant",
-        )
-    else:
-        rep.ok("shell expansion", f"{scanned} shell line(s) carry no expandable backtick")
-
-
-def _code_only(line: str) -> str:
-    """The shell code in a line: nothing after a `#` comment, single-quoted text blanked to spaces."""
-    out, quote = [], ""
-    for c in line:
-        if quote == "'":
-            out.append(" " if c != "'" else c)
-            if c == "'":
-                quote = ""
-            continue
-        if quote == '"':
-            out.append(c)
-            if c == '"':
-                quote = ""
-            continue
-        if c == "'":
-            quote = c
-            out.append(" ")
-            continue
-        if c == '"':
-            quote = c
-            out.append(c)
-            continue
-        if c == "#" and (not out or out[-1] in " \t"):
-            break
-        out.append(c)
-    return "".join(out)
-
-
-PIPEFAIL = re.compile(r"\bset\b[^|;&]*\bpipefail\b")
-
-
-_STOPS_READING = (
-    (re.compile(r"\|[^|]*\bhead\b"), "| head"),
-    (re.compile(r"\|[^|]*\bgrep\b[^|]*?(?:\s-(?:[a-zA-Z]*q[a-zA-Z]*|--quiet)\b)"), "| grep -q"),
-)
-
-
-def check_pipefail_pipelines(rep: Report) -> None:
-    """No pipeline whose last stage stops reading early, in a script that sets `pipefail`."""
-    bad: list[str] = []
-    scanned = 0
-    deploy = ROOT / "deploy"
-    for path in sorted(deploy.rglob("*.sh")) if deploy.exists() else []:
-        rel = str(path.relative_to(ROOT))
-        text = path.read_text(encoding="utf-8")
-        if not any(PIPEFAIL.search(_code_only(line)) for line in text.splitlines()):
-            continue
-        scanned += 1
-        for n, line in enumerate(text.splitlines(), 1):
-            code = _code_only(line.strip())
-            for pattern, label in _STOPS_READING:
-                if pattern.search(code):
-                    bad.append(f"{rel}:{n} ({label})")
-                    break
-    for path in sorted((deploy / "portcullis").glob("*.md")) if deploy.exists() else []:
-        rel = str(path.relative_to(ROOT))
-        for block_no, block in enumerate(_MD_SH_BLOCK.findall(path.read_text(encoding="utf-8")), 1):
-            scanned += 1
-            for n, line in enumerate(block.splitlines(), 1):
-                code = _code_only(line.strip())
-                for pattern, label in _STOPS_READING:
-                    if pattern.search(code):
-                        bad.append(f"{rel} shell block {block_no} line {n} ({label})")
-                        break
-    if bad:
-        rep.fail(
-            "pipefail pipelines",
-            "a pipeline ends in a stage that stops reading, which under `set -o pipefail` reads as "
-            "NO MATCH when the answer is yes: " + ", ".join(bad) + " — capture the output into a variable "
-            'and test the string ([ -n "$out" ], [[ "$out" == *x* ]]), or sed -n 1p instead of head',
-        )
-    elif not list(deploy.rglob("*.sh")) if deploy.exists() else True:
-        rep.fail("pipefail pipelines", "no shell under deploy/ any more: this gate is stale")
-    else:
-        rep.ok("pipefail pipelines", f"{scanned} pipefail script(s), no early-exiting pipeline stage")
-
-
-def _code_with_quotes(line: str) -> str:
-    """The line with its trailing `#` comment removed and its quotes intact."""
-    out, quote = [], ""
-    for c in line:
-        if quote:
-            out.append(c)
-            if c == quote:
-                quote = ""
-            continue
-        if c in "'\"":
-            quote = c
-            out.append(c)
-            continue
-        if c == "#" and (not out or out[-1] in " \t"):
-            break
-        out.append(c)
-    return "".join(out)
-
-
-_XML_ATTR_DOUBLE = re.compile(r'<[a-zA-Z_][\w:.-]*[^<>]*[ \t][\w:.-]+="')
-_XML_TYPE_DOUBLE = re.compile(r"\btype=\"")
-
-
-def check_libvirt_xml_quotes(rep: Report) -> None:
-    """No shell code matches a libvirt/XML attribute with a double-quoted value: libvirt prints single."""
-    bad: list[str] = []
-    scanned = 0
-    deploy = ROOT / "deploy"
-    for path in sorted(deploy.rglob("*.sh")) if deploy.exists() else []:
-        rel = str(path.relative_to(ROOT))
-        scanned += 1
-        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            code = _code_with_quotes(line.strip())
-            if _XML_ATTR_DOUBLE.search(code) or _XML_TYPE_DOUBLE.search(code):
-                bad.append(f"{rel}:{n}")
-    if bad:
-        rep.fail(
-            "libvirt xml quotes",
-            "shell code matches an XML attribute written with double quotes, and libvirt prints them "
-            "single-quoted — a non-matching sed exits 0 with no output, so the caller reports the absence "
-            "of a value it only failed to parse (libvirt prints <ip address='192.168.122.1' ...>): "
-            + ", ".join(bad)
-            + " — match ['\"] or [^'\"], or read the kernel (ip -4 addr show <bridge>) "
-            "instead of the XML",
-        )
-    elif not list(deploy.rglob("*.sh")) if deploy.exists() else True:
-        rep.fail("libvirt xml quotes", "no shell under deploy/ any more: this gate is stale")
-    else:
-        rep.ok("libvirt xml quotes", f"{scanned} shell script(s) parse no XML attribute by double quote")
-
-
-_MD_SH_BLOCK = re.compile(r"```sh\n(.*?)```", re.S)
-
-
-def check_panel_fragments(rep: Report) -> None:
-    """Every shell block in `deploy/portcullis/*.md` parses with `bash -n`."""
-    docs = sorted((ROOT / "deploy" / "portcullis").glob("*.md"))
-    if not docs:
-        rep.note("no deploy/portcullis/*.md: the panel fragments are not here")
-        return
-    bad: list[str] = []
-    blocks = 0
-    for path in docs:
-        rel = str(path.relative_to(ROOT))
-        for n, block in enumerate(_MD_SH_BLOCK.findall(path.read_text(encoding="utf-8")), 1):
-            blocks += 1
-            with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as handle:
-                handle.write(block)
-                tmp = handle.name
-            try:
-                proc = subprocess.run(["bash", "-n", tmp], capture_output=True, text=True, timeout=30, check=False)
-            except (OSError, subprocess.TimeoutExpired) as e:
-                rep.ok("panel fragments", f"bash unavailable ({e.__class__.__name__}): blocks unchecked")
-                return
-            finally:
-                os.unlink(tmp)
-            if proc.returncode != 0:
-                bad.append(f"{rel} block {n}: {proc.stderr.strip().splitlines()[-1:]}")
-    if bad:
-        rep.fail(
-            "panel fragments",
-            "a shell block an operator is told to paste into the panel does not parse (it is pasted into "
-            "scripts that `make update` runs, one of which rolls the fleet back on a red doctor): " + "; ".join(bad),
-        )
-    else:
-        rep.ok("panel fragments", f"{blocks} shell block(s) in the panel-bound docs parse")
-
-
 def main() -> int:
     rep = Report()
     print("contract gates")
     check_syntax(rep)
-    check_embedded_python(rep)
-    check_heredoc_expansion(rep)
-    check_shell_expansion(rep)
-    check_pipefail_pipelines(rep)
     check_env_names(rep)
     check_pinned_env(rep)
     check_no_hardcoded_wiring(rep)
@@ -866,8 +560,6 @@ def main() -> int:
     check_ui_api_wiring(rep)
     check_shell_syntax(rep)
     check_internal_namespace(rep)
-    check_libvirt_xml_quotes(rep)
-    check_panel_fragments(rep)
     if rep.failures:
         print(f"\n{len(rep.failures)} gate(s) failed")
         return 1

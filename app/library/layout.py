@@ -87,9 +87,6 @@ class Library:
     def entry_path(self, slug: str) -> Path:
         return self.cast_dir / f"{slug}.md"
 
-    def synopsis_path(self, chapter_number: int) -> Path:
-        return self.synopsis_dir / f"{int(chapter_number):04d}.md"
-
     def relative(self, path: str | Path) -> str:
         return Path(path).resolve().relative_to(self.root.resolve()).as_posix()
 

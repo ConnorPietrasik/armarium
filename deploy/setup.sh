@@ -71,9 +71,9 @@ fi
 
 # --- packages -------------------------------------------------------------------------
 if ! command -v pacman >/dev/null; then
-  echo "no pacman: this script assumes the Arch-family host the RUNBOOK describes." >&2
+  echo "no pacman: this script assumes the Arch-family host Portcullis runs." >&2
   echo "Install qemu-desktop, libvirt, dnsmasq, ufw, iproute2, curl, rsync, python by hand," >&2
-  echo "then continue at RUNBOOK step 3." >&2
+  echo "then re-run this script." >&2
   PKGS=()
 else
   INSTALL=(pacman -Syu --noconfirm)
@@ -106,7 +106,7 @@ for d in "$(dirname "$ARMARIUM_STORE")" "$ARMARIUM_ADAPTER_DIR"; do
   elif [ "$vol" != "$ROOT_VOLUME" ]; then
     echo "  $d is on $vol, not the root volume ($ROOT_VOLUME)"
   else
-    echo "  NOTE $d is on the root volume ($ROOT_VOLUME): the RUNBOOK puts state on the data volume named in .env" >&2
+    echo "  NOTE $d is on the root volume ($ROOT_VOLUME): state belongs on the data volume named in .env" >&2
   fi
 done
 if [ "$(cd "$REPO" && pwd)" != "$APP_REPO" ] && [ "$DRY" = "0" ]; then
@@ -246,13 +246,13 @@ if command -v virsh >/dev/null; then
   elif [ -n "$BRIDGE" ]; then
     NET_WHY="libvirt defines 'default' on $BRIDGE, but $BRIDGE carries no IPv4 address: the network is"
     NET_WHY="$NET_WHY defined and not up, or its bridge/dnsmasq failed. No firewall rule for the guest can"
-    NET_WHY="$NET_WHY be written against a bridge that carries nothing (RUNBOOK step 3; look with:"
+    NET_WHY="$NET_WHY be written against a bridge that carries nothing (look with:"
     NET_WHY="$NET_WHY ip -4 addr show $BRIDGE)"
   elif [ -n "$NET_XML" ]; then
     NET_WHY="libvirt's 'default' network names no <bridge name=...>, which is a definition this script"
     NET_WHY="$NET_WHY cannot use: $VIRSH_SYS net-dumpxml default"
   fi
-else HOST_IP=""; GUEST_NET=""; NET_WHY="virsh is not installed: RUNBOOK step 2 and step 3 are manual here"; fi
+else HOST_IP=""; GUEST_NET=""; NET_WHY="virsh is not installed: the guest and its firewall rules are manual here"; fi
 if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
   need_root "firewall rules"
   UFW_STATUS="$(ufw status)"
@@ -277,7 +277,7 @@ if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
   if [ "$SUBMIT_UNREACHABLE" = "1" ]; then
     echo "  NOT added: ARMARIUM_BIND is $SUBMIT_HOST, so the guest would be told to post its results to"
     echo "   127.0.0.1 — inside the guest that is the guest's own door, and no rule on $HOST_IF can fix"
-    echo "   that. This is the expected state before the edge merge (RUNBOOK step 6), and nothing can"
+    echo "   that. This is the expected state before the edge route is merged, and nothing can"
     echo "   scrape until it changes: name an address on $HOST_IF in ARMARIUM_BIND, or the address the"
     echo "   guest should reach in ARMARIUM_SUBMIT_HOST, and re-run this script to get the rule."
   fi
@@ -297,13 +297,13 @@ if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
       echo "   sudo ufw status numbered, then sudo ufw delete <n>)"
     fi
   else echo "  submit-port rule present for ${SUBMIT_HOST:-any destination on $HOST_IF}"; fi
-  echo "  NOT added, by hand (RUNBOOK step 3): sudo ufw route allow from ${ARMARIUM_VM_IP}/32 comment 'armarium VM egress'"
+  echo "  NOT added, by hand: sudo ufw route allow from ${ARMARIUM_VM_IP}/32 comment 'armarium VM egress'"
 else
   if [ "$DRY" = "1" ] && [ "$(id -u)" != "0" ] && command -v virsh >/dev/null; then
     echo "  no virbr0 read: a dry run as $(id -un) may not be allowed to read qemu:///system. The three"
-    echo "  rules below need root and need virbr0; step 3 has them verbatim for the real run." >&2
+    echo "  rules below need root and need virbr0; the real run prints them verbatim." >&2
   else
-    echo "  ${NET_WHY:-no virbr0 to read — apply RUNBOOK step 3 by hand}" >&2
+    echo "  ${NET_WHY:-no virbr0 to read — apply the guest firewall rules by hand}" >&2
   fi
 fi
 
@@ -314,7 +314,7 @@ if command -v ufw >/dev/null; then
     "" | 127.* | localhost | ::1)
       echo "  NOT added: the UI rule. The app binds ${UI_BIND:-nothing}, so nothing off this host can reach"
       echo "   it and the rule would admit traffic that cannot exist. Name the address Traefik's container"
-      echo "   can reach in ARMARIUM_BIND (RUNBOOK step 4) and re-run this to get the rule."
+      echo "   can reach in ARMARIUM_BIND and re-run this to get the rule."
       ;;
     *)
       need_root "the UI firewall rule"
@@ -449,10 +449,10 @@ if command -v virsh >/dev/null; then
       run $VIRSH_SYS start armarium-guest || echo "  domain did not start: check deploy/guest/README.md (rule 26: a rebuilt image is not the running guest)"
     fi
   else
-    echo "  --no-image: the guest image was not rebuilt or defined. RUNBOOK steps 1-2 before the app can scrape anything."
+    echo "  --no-image: the guest image was not rebuilt or defined. Build and define it before the app can scrape anything."
   fi
 else
-  echo "  no virsh: skipping the guest work (the boot unit needs it). RUNBOOK steps 1-2 before the app can scrape anything." >&2
+  echo "  no virsh: skipping the guest work (the boot unit needs it). Build and define the guest before the app can scrape anything." >&2
 fi
 
 echo "== done. Not done on purpose:"

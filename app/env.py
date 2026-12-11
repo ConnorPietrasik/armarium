@@ -123,7 +123,7 @@ class Config:
             return "", (
                 f"the submit address would be {host}, which inside the guest is the guest itself: name "
                 "the address the guest can reach in ARMARIUM_SUBMIT_HOST (the libvirt bridge gateway, "
-                "or whatever address the RUNBOOK step 3 rule allows from 192.168.122.0/24)"
+                "or whatever address the host's guest-egress rule allows from 192.168.122.0/24)"
             )
         if host.count(":") > 1 and not host.startswith("["):
             host = f"[{host}]"

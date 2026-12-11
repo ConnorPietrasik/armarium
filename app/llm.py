@@ -198,9 +198,6 @@ class LLM:
             raise LLModelError("model router returned non-JSON on /models") from e
         return self._model_items(data)
 
-    def list_models(self) -> list[str]:
-        return [str(d.get("id") or "") for d in self.list_model_details() if d.get("id")]
-
     @staticmethod
     def _model_items(data: Any) -> list[dict]:
         items = data.get("data", data if isinstance(data, list) else [])

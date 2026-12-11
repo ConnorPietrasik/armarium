@@ -114,14 +114,6 @@ class Entry:
             self.gender = "unknown"
 
     @property
-    def is_person(self) -> bool:
-        return self.kind == "person"
-
-    @property
-    def kind_label(self) -> str:
-        return self.kind if self.kind != DEFAULT_KIND else ""
-
-    @property
     def names(self) -> tuple[str, ...]:
         """Everything this entry is called: the source term, its aliases, its English target."""
         return tuple(dict.fromkeys(n for n in (self.term, *self.aliases, self.target) if n))
@@ -130,16 +122,9 @@ class Entry:
     def digest(self) -> str:
         return sha256(serialize(self))
 
-    def protects(self, key: str) -> bool:
-        """True when a human has decided this field."""
-        return key in self.locked
-
     def slot(self, name: str) -> str:
         """One section's text, e.g. `entry.slot("who")`."""
         return body_slots(self.body).get(name, "")
-
-    def with_slot(self, name: str, text: str) -> Entry:
-        return replace(self, body=set_slot(self.body, name, text, agent=True))
 
     @property
     def words(self) -> int:

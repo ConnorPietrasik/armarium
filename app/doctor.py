@@ -213,14 +213,14 @@ def check_submit_address(cfg: Config) -> Check:
             WARN if cfg.vm_ip else SKIP,
             f"the guest is told to submit to {url}, and 127.0.0.1 inside the guest is the guest itself: "
             "a guest configured on this box cannot report anything until ARMARIUM_BIND names an address "
-            "it can reach (RUNBOOK step 3's firewall rule has to name the same destination)",
+            "it can reach (the host's egress rule has to name the same destination)",
         )
     return Check(
         "submit_address",
         OK,
         f"the guest submits to {url}"
         + ("" if cfg.submit_host else " (derived from ARMARIUM_BIND)")
-        + "; RUNBOOK step 3 must allow this destination from the guest's network",
+        + "; the host must allow this destination from the guest's network (`vm_egress_rule` says whether it does)",
     )
 
 

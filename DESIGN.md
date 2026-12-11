@@ -12,7 +12,7 @@ The app doesn’t require any authentication - it’s fronted with authelia.
 
 The key decision here is to separate it into a scraper VM and the app process doing everything else. The agents run in the VM - the app dispatches work to it and ingests what comes back.
 
-The app is a host process under systemd (`deploy/systemd/armarium.service`, `User=armarium`, running out of `/opt/armarium-repo`), not a container — the shape Servitor deploys in. Where this document says "app container" below, read "the app's own box": the isolation it is arguing for is between the app and the VM, and it does not depend on the app being containerised.
+The app is a host process under systemd (`deploy/systemd/armarium.service`, `User=armarium`, running out of `/opt/armarium-repo`), not a container — the shape Servitor deploys in. Whether that should change is open; `deploy/portcullis/RUNBOOK.md` is the note arguing for it.
 
 ```
 
@@ -45,13 +45,13 @@ The app will dispatch scrape jobs to a port on the VM ingress interface - a plai
 
 No Traefik route and no subdomain for it. The agent posts the results back to the app. These requests pass the VM firewall only from the edge subnet and then are verified on the app side with a key too - reachability from edge segment is not a gate.
 
-Note that “submit to app” endpoint will be a second listener on a port in the app container which the Traefik service URL never points at (panel-api /machine path only exists on the router-less host bind and portcullis doctor fails on any Traefik rule which would claim it)
+Note that “submit to app” endpoint will be a second listener on a port in the app which the Traefik service URL never points at (panel-api /machine path only exists on the router-less host bind and portcullis doctor fails on any Traefik rule which would claim it)
 
 The three keys:
 
 * ARMARIUM_EDGE_KEY for the browser-facing UI endpoints. Traefik-injected into the armarium-edge middleware header X-Armarium-Edge-Key and re-verified in the app on every route including SSE streams.
 * ARMARIUM_SUBMIT_TOKEN authenticates both machine directions: the VM verifies it on its dispatch endpoint (app → VM), the app verifies it on its submit endpoint (VM → app), constant-time compare, and it grants neither model nor panel access.
-* OMNISSIAH_API_KEY (== LLM_API_KEY value) authenticates LLM calls from both the app container and the scraper VM, via the llm.pietrasik.top fallback router.
+* OMNISSIAH_API_KEY (== LLM_API_KEY value) authenticates LLM calls from both the app and the scraper VM, via the llm.pietrasik.top fallback router.
 
 ## Trust boundaries
 
@@ -75,7 +75,7 @@ The three keys:
 * app/library/ - the cast files and their half of the code: `entries.py` (a card, its `locked:` fields), `index.py` (the cache rebuilt from files), `ledger.py` (the create-only librarian), `rename.py` (a rename that reaches into stored chapters), `migrate.py` and `reconcile.py` (the operator CLIs).
 * Chapter-number and title parsing (including Chinese numerals - 第123章, 第一千二百三十四章 -> int) is done by code, in `app/text/numerals.py`.
 * deploy/guest/ - build.sh, image.qcow2, sync.sh, doctor.sh, update.sh, nftables.conf (clone of servitor’s)
-* deploy/portcullis/ - INSTALL.md, RUNBOOK.md, traefik-dynamic/armarium.yml, panel-do/armarium_actions.go
+* deploy/portcullis/ - RUNBOOK.md (the containerisation question), traefik-dynamic/, authelia-rule.yml, fragments.md, panel-do/armarium_actions.go
 * test/ - tests for everything else
 
 The guest build script will output its result (root disk + kernel and initrd - GBs) to /models/armarium/images/ (an argument to the script).
@@ -85,7 +85,7 @@ The guest build script will output its result (root disk + kernel and initrd - G
 SQLite:
 
 ```sql
-create table novels (id, url, title, author, synopsis, status, complete, state, progress, created_at, last_poll, error, source_lang, target_lang, politeness_tier, fix_rounds, tokens_in, tokens_out, adapter_id, cover_path, bulk_path, bulk_sha256, bulk_bytes, last_read_number);
+create table novels (id, url, title, author, synopsis, status, complete, state, progress, created_at, last_poll, error, source_lang, target_lang, politeness_tier, fix_rounds, tokens_in, tokens_out, adapter_id, bulk_path, bulk_sha256, bulk_bytes, last_read_number);
 create table chapters (id, novel_id, number, kind, title, state, failure_reason, current_translation, current_revision, url, adapter_id, content_hash, word_count);
 create table chapter_revisions (id, chapter_id, created_at, raw_html_path, extracted_text_path, content_hash, fetch_metadata_json, adapter_version);
 create table translations (id, chapter_id, revision_id, created_at, model, prompt_version, target_path, completeness_ratio, reviewer_verdict_json, fix_rounds_used, tokens_in, tokens_out, status);
@@ -110,7 +110,7 @@ The provider settings (base URL, model name, key reference, optional window, con
 
 On-disk blob store in /models/armarium/store:
 
-* raw/.html.gz, txt/.md, art/cover.*
+* raw/.html.gz, txt/.md, translations/.md
 
 ### Storage
 
@@ -119,7 +119,7 @@ All the big things go under /models/armarium:
 * /models/armarium/images/ - guest build output (qcow2 root disk + kernel/initrd - GBs). `build.sh` writes them into `deploy/guest/images/` in the checkout and keeps the newest two plus anything a domain still names
 * /models/armarium/store/ - the app's SQLite DB (which is also the queue), the content-addressed object store, the materialised adapter directory and the cast files. Owned by `armarium`; created by the service itself, never by a root-run script or the doctor
 
-Text is small (a few thousand chapters will be a few hundred megabytes) but cover art and browser profiles are fat.
+Text is small: a few thousand chapters will be a few hundred megabytes. The fat things (the guest image, the browser profiles in it) are not here.
 
 ## Sizing
 
@@ -243,7 +243,7 @@ Both kinds are blocking findings.
 
 ## UI
 
-* Library: novel grid with cover, progress (number of chapters up-to-date by stage), new-chapter badge
+* Library: novel grid, progress (number of chapters up-to-date by stage), new-chapter badge
 * Novel page: list of chapters with state and failure reason, pause/resume/retry buttons, the library tab (cast cards, style, open questions), diff view of raw and translation
 * Chapter page: reviewer findings + fixer iteration history; stalled chapters show residual findings verbatim
 * Reader: phone-first; paged text, font size/width, dark mode, keyboard nav; stores reading position; annotations shown as footnotes/tooltips; novel-level “cultural notes” panel
@@ -258,7 +258,7 @@ Static React SPA served by the app (same port). Progress will go over SSE (requi
 
 ## Portcullis integration
 
-The merge procedure has exactly one owner: **`deploy/portcullis/RUNBOOK.md` step 6**, with the artifacts
+The merge procedure has exactly one owner: **`deploy/portcullis/fragments.md`**, with the artifacts
 to merge (`traefik-dynamic/armarium.yml`, `traefik-dynamic/armarium-edge-middleware.yml`,
 `authelia-rule.yml`, `fragments.md`) beside it. 
 

@@ -1,5 +1,5 @@
 # Boots the scraper VM after virbr0 exists; libvirt's own autostart fires before the network is up.
-# Install: copy to /etc/systemd/system/, daemon-reload, enable (RUNBOOK step 2).
+# Install: copy to /etc/systemd/system/, daemon-reload, enable (deploy/setup.sh does it).
 
 [Unit]
 Description=Armarium scraper VM — boot start after libvirt and virbr0

@@ -239,7 +239,7 @@ def check_vm_egress_rule(run: Runner, *, vm_ip: str = "", iface: str = GUEST_IFA
         f"nothing lets {vm_ip} out: the host forwards nothing and no `ALLOW FWD` rule names it, so every "
         f"site the guest asks times out. sudo ufw route allow from {vm_ip}/32 comment 'armarium VM egress' "
         f"— and if that rule is already there and nothing changes, the policy is what wins it: "
-        f"sudo ufw default allow routed (RUNBOOK step 3; prove it from inside the guest with curl, not here)",
+        f"sudo ufw default allow routed (deploy/setup.sh adds the rule; prove it from inside the guest with curl, not here)",
     )
 
 
@@ -260,7 +260,7 @@ def check_ufw(
             Check(
                 "ufw_guest_dns",
                 WARN,
-                "ufw is inactive: nothing is filtering, and RUNBOOK step 3 assumes it is",
+                "ufw is inactive: nothing is filtering, and the rules deploy/setup.sh adds assume it is",
             ),
             Check("ufw_submit_port", WARN, "ufw is inactive"),
         ]
@@ -318,7 +318,7 @@ def check_ui_edge_rule(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK,
             "ui_edge_rule",
             SKIP,
             f"the app binds {bind or '(unset)'}, so nothing off this host can reach the UI at all — that is "
-            "the unrouted state before RUNBOOK step 6, and the reason a merged route 502s here is the bind, "
+            "the unrouted state before the panel's Traefik route is merged, and the reason a merged route 502s here is the bind, "
             "not the firewall (`traefik_routes` and `submit_address` are the checks that say so)",
         )
     code, out = run(["ufw", "status"])
@@ -326,7 +326,7 @@ def check_ui_edge_rule(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK,
         return Check("ui_edge_rule", SKIP, out)
     low = out.lower()
     if "status: inactive" in low:
-        return Check("ui_edge_rule", WARN, "ufw is inactive: nothing is filtering, and RUNBOOK step 3 assumes it is")
+        return Check("ui_edge_rule", WARN, "ufw is inactive: nothing is filtering, and the UI rule assumes it is")
     if code != 0 or "status: active" not in low:
         first = out.splitlines()[0] if out.strip() else "it printed nothing"
         return Check("ui_edge_rule", SKIP, f"cannot read `ufw status` (run the doctor with root): {first}")
@@ -378,7 +378,7 @@ def check_ui_edge_rule(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK,
         f"{where}port {port}: Traefik's container connects to a *host* address, which is INPUT, and INPUT "
         f"is DROP — so the route answers 502 and the app's log stays empty, exactly as it does with a "
         f"loopback bind. This is the rule Portcullis ships for its own API over the same segment: {command} "
-        "(RUNBOOK step 3; prove it from inside an edge container, not from the host)",
+        "(deploy/setup.sh adds this one; prove it from inside an edge container, not from the host)",
     )
 
 

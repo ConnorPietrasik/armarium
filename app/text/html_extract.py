@@ -9,8 +9,6 @@ from html.parser import HTMLParser
 
 from app.text.normalize import AUTHOR_NOTE_MARKERS, Step
 
-_BLOCK_KINDS = ("para", "author_note")
-
 
 @dataclass(frozen=True)
 class Block:

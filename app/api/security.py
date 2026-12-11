@@ -9,7 +9,6 @@ from collections.abc import Mapping
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 EDGE_HEADER = "x-armarium-edge-key"
 GROUPS_HEADER = "remote-groups"
-USER_HEADER = "remote-user"
 ADMIN_GROUP = "admins"
 
 

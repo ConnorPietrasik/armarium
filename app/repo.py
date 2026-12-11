@@ -179,19 +179,17 @@ def set_novel_meta(
     title: str | None = None,
     author: str | None = None,
     synopsis: str | None = None,
-    cover_path: str | None = None,
     status: str | None = None,
     complete: bool | None = None,
 ) -> None:
     db.write(
         "update novels set title = coalesce(?, title), author = coalesce(?, author), "
-        "synopsis = coalesce(?, synopsis), cover_path = coalesce(?, cover_path), "
+        "synopsis = coalesce(?, synopsis), "
         "status = coalesce(?, status), complete = coalesce(?, complete) where id = ?",
         (
             title,
             author,
             synopsis,
-            cover_path,
             status,
             (None if complete is None else int(bool(complete))),
             novel_id,

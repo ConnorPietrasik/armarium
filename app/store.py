@@ -13,7 +13,6 @@ KINDS = (
     "txt",
     "translations",
     "bulk",
-    "art",
     "model_output",
     "agent_jobs",
     "agent_events",
@@ -88,14 +87,6 @@ class Store:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
         return digest, str(p)
-
-    def put_art(self, novel_id: int, data: bytes, ext: str = "jpg") -> str:
-        digest = self.digest(data)
-        p = self.root / "art" / str(novel_id) / f"cover-{digest[:12]}.{ext}"
-        if not p.exists():
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data)
-        return str(p)
 
     def read_bytes(self, path: str, *, gzipped: bool = False) -> bytes:
         data = Path(path).read_bytes()

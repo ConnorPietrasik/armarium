@@ -9,7 +9,7 @@
        nobody is watching is not a repairable failure.
 
      * One NIC, on the bridge the app dispatches across. In production that bridge carries
-       no default route to the internet (deploy/portcullis/RUNBOOK.md step 3); the guest's
+       no default route to the internet (deploy/portcullis/fragments.md); the guest's
        own nftables is the second lock, and the two fail independently.
 
      on_release: destroy — a domain that pauses when the host suspends would sit holding a
@@ -51,7 +51,7 @@
     </disk>
     <!-- type='network', not a raw bridge: libvirt owns the addressing and the local test
          works against its default NAT network with nothing extra created. The production
-         topology in deploy/portcullis/RUNBOOK.md step 3 replaces this with the private
+         topology in deploy/portcullis/fragments.md replaces this with the private
          edge bridge, which has no route to the internet. -->
     <interface type='network'>
       <mac address='@VM_MAC@'/>

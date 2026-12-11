@@ -69,4 +69,4 @@ doctor:
 	$(ENV_LOAD); ./deploy/doctor.sh $(DOCTOR_ARGS)
 
 deploy:
-	@echo "no deploy script on purpose — see deploy/portcullis/RUNBOOK.md"
+	@echo "no deploy script on purpose — the app is a host process; see deploy/portcullis/RUNBOOK.md"

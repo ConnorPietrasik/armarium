@@ -31,7 +31,6 @@ create table if not exists novels (
   tokens_in integer not null default 0,
   tokens_out integer not null default 0,
   adapter_id text,
-  cover_path text,
   bulk_path text,                               -- whole-novel TXT as downloaded (bulk-first sites)
   bulk_sha256 text,
   bulk_bytes integer,

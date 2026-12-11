@@ -544,7 +544,7 @@ def test_the_egress_rule_is_a_forward_rule_for_this_guest_and_nothing_else():
     got = check_vm_egress_rule(off, vm_ip="192.168.122.91")
     assert got.state == "fail" and "192.168.122.91" in got.detail
     assert "route allow" in got.detail and "default allow routed" in got.detail, (
-        "the two fixes the RUNBOOK names, because either one alone may be the missing half"
+        "the two fixes, because either one alone may be the missing half"
     )
 
 

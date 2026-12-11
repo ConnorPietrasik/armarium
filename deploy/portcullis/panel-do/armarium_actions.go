@@ -267,7 +267,7 @@ func armariumDoctor(ctx context.Context, args []string, logf func(string, ...any
 // means "and somebody is inside the process". Rollback is NOT an action:
 // `deploy/update.sh --ref <previous>` is a deliberate act with an argument, and
 // an argument a caller supplies is an argument this whitelist would have to
-// pattern-match. Run it over ssh, the way the RUNBOOK's step 7 says.
+// pattern-match. Run it over ssh.
 func armariumUpdate(ctx context.Context, args []string, logf func(string, ...any)) error {
 	script, err := checkManagedScript(armariumRepoPath, filepath.Join("deploy", "update.sh"))
 	if err != nil {

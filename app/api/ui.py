@@ -28,7 +28,6 @@ from app.pipeline import anomaly
 from app.store import Store
 from app.vm_client import VMClient, VMError
 
-CHUNK = 4096
 LIBRARY_TEXT_FILES = ("style.md", "open-questions.md")
 ARTIFACT_MAX_CHARS = 400_000
 

@@ -12,7 +12,6 @@ import httpx
 from adapters.base import Blocked, Fetched, FetchError
 
 DEFAULT_TIMEOUT = 25.0
-RETRY_STATUSES = (429, 500, 502, 503)
 
 
 class BrowserDriver(Protocol):

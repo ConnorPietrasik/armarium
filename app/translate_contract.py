@@ -22,7 +22,6 @@ JOB_ROLE = {
     "adapter_review": "adapter_reviewer",
 }
 
-LIBRARY_IN = "library/"
 LIBRARY_OUT = "out/library/"
 ADAPTER_OUT = "out/adapter.py"
 ADAPTER_REPORT = "out/report.md"
@@ -39,21 +38,6 @@ ADAPTER_ROLES = ("adapter_drafter", "adapter_reviewer")
 
 CAST_DIR = f"library/{_CAST_DIR_NAME}/"
 PI_TOOLS = frozenset({"read", "grep", "find", "ls", "edit", "write"})
-INPUT_FILES = (
-    "brief.md",
-    "chapter.md",
-    "index.md",
-    "style.md",
-    "job.json",
-    "findings.md",
-    "checks.json",
-    ADAPTER_OUT,
-    "pages/",
-    "examples/",
-    "contract/",
-    "samples/",
-    "previous/",
-)
 
 ROLE_REQUIRED_INPUT = {
     "translator": "chapter.md",
