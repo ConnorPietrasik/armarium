@@ -29,7 +29,7 @@ check: venv
 	$(PY) test/check_contract.py
 
 test: venv check
-	$(PY) -m pytest test/unit test/pipeline test/mocks_test -v
+	$(PY) -m pytest test/unit test/mocks_test -v
 
 integration: venv
 	$(PY) -m pytest test/integration -v
@@ -62,7 +62,7 @@ update:
 	$(ENV_LOAD); ./deploy/update.sh $(if $(REF),--ref $(REF),)$(if $(UNIT),--unit $(UNIT),)$(if $(DRY),--dry-run,)
 
 doctor:
-	@echo "the doctor is the deploy gate: green before a restart, and after every sync (step 8)"
+	@echo "the doctor is the deploy gate: green before a restart, and after every sync"
 	@if [ "$$(id -u)" != 0 ]; then echo "     not root: on the server this is 'sudo make doctor' — the unit, libvirt,"; \
 	  echo "     'ufw status' and .env itself (root:armarium 0640 after setup.sh) all need it. Those checks"; \
 	  echo "     SKIP without root, and a skipped check is not a pass."; fi

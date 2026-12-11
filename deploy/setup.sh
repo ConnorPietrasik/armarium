@@ -446,7 +446,7 @@ if command -v virsh >/dev/null; then
     if [ "$DRY" = "1" ]; then echo "  would: build the guest image (long; root + network)"; else
       run "$REPO_DEPLOY/guest/build.sh"
       run $VIRSH_SYS define "$REPO/deploy/guest/domain.xml"
-      run $VIRSH_SYS start armarium-guest || echo "  domain did not start: check deploy/guest/README.md (rule 26: a rebuilt image is not the running guest)"
+      run $VIRSH_SYS start armarium-guest || echo "  domain did not start: check deploy/guest/README.md (a rebuilt image is not the running guest: undefine it first)"
     fi
   else
     echo "  --no-image: the guest image was not rebuilt or defined. Build and define it before the app can scrape anything."

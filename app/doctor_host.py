@@ -95,7 +95,7 @@ def check_guest_domain(run: Runner, domain: str = GUEST_DOMAIN) -> Check:
             "guest_domain",
             FAIL,
             f"`virsh dominfo {domain}` has no such domain: virsh define deploy/guest/domain.xml "
-            "(and rule 26: after a rebuild, undefine the stale definition first)",
+            "(after a rebuild, undefine the stale definition first)",
         )
     state = ""
     for line in out.splitlines():

@@ -693,7 +693,7 @@ def test_the_manifest_is_found_in_the_checkout_and_not_beside_the_env_file(tmp_p
     cfg = Config(vm_ip="192.168.122.91", repo_env=str(secrets / "armarium.env"), repo_dir=str(tmp_path / "checkout"))
     found = check_guest_image_address(cfg)
     assert found.state == "ok", found.detail
-    assert str(images / "manifest.json") in found.detail, "and it names the manifest it read (rule 56)"
+    assert str(images / "manifest.json") in found.detail, "and it names the manifest it read"
 
     blind = check_guest_image_address(Config(vm_ip="192.168.122.91", repo_env=str(secrets / "armarium.env")))
     assert blind.state == "skip"

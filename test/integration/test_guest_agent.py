@@ -488,5 +488,8 @@ def test_the_mock_and_the_real_guest_answer_the_push_the_same_way(agent, client,
     with MockVM(site=site, state_dir=tmp_path / "mock") as vm:
         fake = VMClient("127.0.0.1", vm.port, "vm-token").push_router(**payload)
         assert real["applied"] == fake["applied"] and set(real) == set(fake)
-        assert vm.healthz()["router"] == client.healthz()["router"]
+        # Two separate pushes, so the wall-clock stamp can straddle a second between them.
+        real_state, fake_state = client.healthz()["router"], vm.healthz()["router"]
+        assert real_state.pop("pushed_utc") and fake_state.pop("pushed_utc")
+        assert fake_state == real_state
         assert vm.healthz()["firewall"]["egress"]["hosts_pin"] == f"{payload['host']} -> 203.0.113.7"

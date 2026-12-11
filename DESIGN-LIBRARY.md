@@ -15,7 +15,7 @@ app/
     guest/agent.py
     text/{encoding,normalize,html_extract,split,numerals}.py
     pipeline/anomaly.py
-    library/{entries,layout,index,ledger,rename,migrate,reconcile}.py
+    library/{entries,layout,index,ledger,rename,reconcile}.py
     agent_loop.py agent_result.py adapter_loop.py adapter_result.py llm.py translate_contract.py
 adapters/{base,registry}.py        # no site adapter is ever committed; agent-config/roles/*.md are the briefs
 static/

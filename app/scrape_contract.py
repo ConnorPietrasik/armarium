@@ -71,7 +71,7 @@ def model_probe(models_url: str, api_key: object, *, timeout_s: float = MODEL_PR
     if r.status_code in (401, 403):
         out["reason"] = (
             f"the router refused this box's key ({r.status_code}): the key baked into the image is not the "
-            "key the fleet uses now. Copy the new value into .env and rebuild the guest (rule 43) — "
+            "key the fleet uses now. Copy the new value into .env and rebuild the guest — "
             "`make update` cannot deliver it, because it lives on the disk"
         )
         return out

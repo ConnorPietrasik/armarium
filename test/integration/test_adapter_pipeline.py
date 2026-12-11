@@ -274,8 +274,7 @@ def test_a_reviewers_finding_sends_the_draft_back_and_a_clean_one_activates_it(p
     assert scrape and scrape[0]["payload"]["adapter"] == "shape_a", (
         "under the key the worker actually reads: the pipeline wrote `adapter_id` and the worker read "
         "`adapter`, so every first scrape after activation reached the box with no adapter named and the "
-        "guest was left to guess by host — the one thing rule 16 says must never happen, and the reason a "
-        "site worked at 21:00 and failed at 21:05"
+        "guest was left to guess by host, which is how a site worked at 21:00 and failed at 21:05"
     )
     assert novel["adapter_id"] == "shape_a", (
         "the novel row carries its adapter: a poll, a follow-up visit and a human pressing Scrape all "

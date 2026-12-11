@@ -6,7 +6,7 @@ import pytest
 
 from app.db import DB
 from app.env import Config
-from app.library import entries, migrate
+from app.library import entries
 from app.library import index as lib_index
 from app.library.entries import (
     AGENT_SLOTS,
@@ -309,36 +309,6 @@ def test_a_row_with_no_file_behind_it_is_dropped_not_invented(cfg, novel):
     out = rebuild_novel(db, lib)
     assert out["entries"] == 1 and out["stale_removed"] == ["明野"]
     assert [r["term"] for r in lib_index.rows(db, lib.novel_id)] == ["西稚"]
-
-
-def test_the_migrate_bridge_gives_a_legacy_row_a_card_and_then_refuses_to_drop_it(cfg, novel):
-    """A database that predates the library still has a `glossary` table with names in it."""
-    lib = for_novel(cfg, int(novel), title="例书")
-    lib.ensure()
-    db = DB.open(cfg.db_path)
-    db.conn.execute(
-        "create table glossary (novel_id integer, term text, target text, aliases_json text,"
-        " gender text, role text, notes text, locked integer, gender_evidence_chapter integer,"
-        " source text)"
-    )
-    db.conn.execute(
-        "insert into glossary values (1, '青云宗', 'Qingyun Sect', "
-        "'[\"\u9752\u4e91\u95e8\"]', 'unknown', 'sect', 'On the mountain.', 1, 4, 'user')"
-    )
-    db.conn.commit()
-    assert migrate.pending(db) == {int(novel): 1}
-
-    refused = migrate.retire(db, cfg)
-    assert not refused["ok"] and "--import" in refused["reason"], "a name with no card is not dropped"
-
-    out = migrate.import_novel(db, lib)
-    assert (out["created"], out["kept"]) == (1, 0)
-    text = lib.entry_path("青云宗").read_text(encoding="utf-8")
-    assert "On the mountain." in text and "locked: [target" in text, "a decided row stays decided"
-    assert lib_index.claims(DB.open(cfg.db_path), int(novel), ["青云门"]) == {"青云门": "青云宗"}
-
-    assert migrate.retire(db, cfg)["ok"], "the table is empty of names now, so it may go"
-    assert migrate.pending(DB.open(cfg.db_path)) == {}
 
 
 def test_the_library_path_follows_the_database_not_the_title(cfg):

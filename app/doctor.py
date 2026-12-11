@@ -145,8 +145,8 @@ def check_disk(cfg: Config, store: Store, *, server: bool = True) -> Check:
             "disk_space",
             FAIL if server else WARN,
             f"{free} GB free on {store.root}, below the {floor} GB floor{remedy}: the object store only "
-            "grows (rule 4) and a job that cannot write has already spent its model call. Purge an "
-            "archived novel (`DELETE /api/novels/{id}`, rule 47), move ARMARIUM_STORE, or raise the "
+            "grows and a job that cannot write has already spent its model call. Purge an "
+            "archived novel (`DELETE /api/novels/{id}`), move ARMARIUM_STORE, or raise the "
             "floor if this box really is meant to run this close",
         )
     if free < floor * 2:
@@ -404,7 +404,7 @@ def check_agent_version(vm: VMClient | None) -> Check:
             WARN,
             f"the box runs agent {got}, this checkout is {want}: the disk behind the code (briefs, tool "
             "allowlists and the rendered models.json all travel in the image). Rebuild with `make guest`, "
-            "then undefine/define/start as rule 26 says",
+            "then `virsh undefine` the stale definition before `virsh define` and `virsh start`",
         )
     return Check("vm_agent_version", OK, f"agent {got}, the version this tree dispatches")
 
@@ -489,7 +489,7 @@ def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
     drifted = (
         f"the guest's key is not the app's (guest {theirs[:12]}, app {ours[:12]}): the image was built "
         "against a key this box no longer holds. It works while the old key is still valid and fails "
-        "every chapter the moment it is revoked — copy the current value into .env and rebuild (rule 43)"
+        "every chapter the moment it is revoked — copy the current value into .env and rebuild"
     )
     if res.get("router_pushed") is False:
         if ours and theirs and ours != theirs:

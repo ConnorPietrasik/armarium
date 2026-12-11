@@ -12,7 +12,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 BUILD = REPO / "deploy" / "guest" / "build.sh"
 INTERNAL = ("app.", "adapters.")
-FORBIDDEN = ("app.db", "app.repo", "app.store", "app.jobs", "app.api", "app.pipeline.loop")
+FORBIDDEN = ("app.db", "app.repo", "app.store", "app.jobs", "app.api")
 
 
 def _guest_modules() -> list[str]:

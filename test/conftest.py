@@ -14,7 +14,7 @@ if not os.environ.get("ARMARIUM_LIVE"):
         print(
             f"conftest: dropped {len(_inherited)} ARMARIUM_* variable(s) inherited from the shell "
             f"({', '.join(_inherited[:4])}{' …' if len(_inherited) > 4 else ''}) — offline tests must "
-            "not read a developer's .env (AGENTS rule 18)"
+            "not read a developer's .env"
         )
 
 REPO = Path(__file__).resolve().parent.parent

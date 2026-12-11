@@ -72,7 +72,7 @@ The three keys:
 * static/ - the SPA. Vanilla JS, no build step, served by the app on the same port.
 * adapters/ - only the contract (`base.py`), the run-time loader and its safety boundary (`registry.py`), and the two reference shapes shipped to the drafter. **No site adapter lives in git** (`app/adapters_runtime.py`): adapters are stored objects + table rows + a materialised directory, pushed to the guest by digest.
 * agent-config/ - the role table (`roles.json`) and the role briefs (`roles/*.md`) shipped read-only into the image at `/opt/armarium/agent-config`. These are the prompt contracts: translator, reviewer, fixer, librarian, adapter_drafter, adapter_reviewer. A brief change reaches a running guest only through an image rebuild.
-* app/library/ - the cast files and their half of the code: `entries.py` (a card, its `locked:` fields), `index.py` (the cache rebuilt from files), `ledger.py` (the create-only librarian), `rename.py` (a rename that reaches into stored chapters), `migrate.py` and `reconcile.py` (the operator CLIs).
+* app/library/ - the cast files and their half of the code: `entries.py` (a card, its `locked:` fields), `index.py` (the cache rebuilt from files), `ledger.py` (the create-only librarian), `rename.py` (a rename that reaches into stored chapters), `reconcile.py` (the operator CLI).
 * Chapter-number and title parsing (including Chinese numerals - 第123章, 第一千二百三十四章 -> int) is done by code, in `app/text/numerals.py`.
 * deploy/guest/ - build.sh, image.qcow2, sync.sh, doctor.sh, update.sh, nftables.conf (clone of servitor’s)
 * deploy/portcullis/ - RUNBOOK.md (the containerisation question), traefik-dynamic/, authelia-rule.yml, fragments.md, panel-do/armarium_actions.go
