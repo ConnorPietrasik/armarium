@@ -58,7 +58,6 @@ Deleting the runbook left 22 code refs to a file with no steps:
 - `app/env.py` ×1
 - `Makefile` ×1 (`deploy/portcullis/RUNBOOK.md`)
 - `test/unit/test_doctor_host.py` ×1 (a failure-message string)
-- `deploy/portcullis/panel-do/armarium_actions.go` ×1 (“the way the RUNBOOK’s step 7 says”)
 
 Most → “run `deploy/doctor.sh`” (prints the fix). Step numbering load-bearing only in these strings.
 

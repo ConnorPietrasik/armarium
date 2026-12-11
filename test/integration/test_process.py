@@ -311,12 +311,13 @@ def test_a_slow_vm_call_does_not_stop_the_ui(tmp_path):
     threading.Thread(target=vm.serve_forever, daemon=True).start()
 
     submit = free_port()
-    proc = spawn(tmp_path, "ui", vm_port, submit, ARMARIUM_VM_IP="127.0.0.2")
+    ui_port = free_port()
+    proc = spawn(tmp_path, "ui", ui_port, submit, ARMARIUM_VM_IP="127.0.0.2", ARMARIUM_GUEST_PORT=str(vm_port))
     try:
-        wait_http(f"http://127.0.0.1:{vm_port}/healthz", proc)
+        wait_http(f"http://127.0.0.1:{ui_port}/healthz", proc)
         slow = threading.Thread(
             target=httpx.post,
-            args=(f"http://127.0.0.1:{vm_port}/api/novels",),
+            args=(f"http://127.0.0.1:{ui_port}/api/novels",),
             kwargs={
                 "json": {"url": "https://www.shape-a.example/read/27965/", "adapter_id": "shape_a"},
                 "timeout": 25.0,
@@ -329,7 +330,7 @@ def test_a_slow_vm_call_does_not_stop_the_ui(tmp_path):
             time.sleep(0.05)
         assert probe_slept.is_set(), "the VM never saw the probe"
         started = time.monotonic()
-        r = httpx.get(f"http://127.0.0.1:{vm_port}/healthz", timeout=5.0)
+        r = httpx.get(f"http://127.0.0.1:{ui_port}/healthz", timeout=5.0)
         took = time.monotonic() - started
         assert r.status_code == 200 and json.loads(r.text)["ok"] is True
         assert took < 1.0, f"/healthz waited {took:.1f}s behind the VM call: the loop is blocked"

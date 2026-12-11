@@ -26,7 +26,9 @@ DRY=0
 
 "$PY" - "$DRY" <<'PY'
 import sys
+
 from app.db import DB
+from app.env import DEFAULT_GUEST_PORT
 from app.store import Store
 from app.vm_client import VMClient, VMError
 from app.worker import Worker
@@ -34,7 +36,7 @@ from app.worker import Worker
 dry = sys.argv[1] == "1"
 import os
 db, store = DB.open(os.environ["ARMARIUM_DB"]), Store(os.environ["ARMARIUM_STORE"])
-vm = VMClient(os.environ["ARMARIUM_VM_IP"], int(os.environ.get("ARMARIUM_GUEST_PORT", "0") or 0),
+vm = VMClient(os.environ["ARMARIUM_VM_IP"], int(os.environ.get("ARMARIUM_GUEST_PORT") or DEFAULT_GUEST_PORT),
               os.environ["ARMARIUM_SUBMIT_TOKEN"])
 try:
     health = vm.healthz()

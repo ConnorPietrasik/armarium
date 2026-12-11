@@ -26,7 +26,7 @@ from adapters.base import Blocked, FetchError
 from adapters.registry import AdapterRejected, check_source
 from adapters.registry import sha256 as adapter_sha256
 from app import env, guest_evidence, scrape_contract, translate_contract
-from app.env import DEFAULT_UI_PORT, GUEST_AGENT_CONFIG
+from app.env import DEFAULT_GUEST_PORT, GUEST_AGENT_CONFIG
 from app.fetch import HttpFetcher
 from app.pacing import Pacer
 
@@ -956,7 +956,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("ARMARIUM_GUEST_PORT") or os.environ.get("ARMARIUM_PORT") or DEFAULT_UI_PORT),
+        default=int(os.environ.get("ARMARIUM_GUEST_PORT") or DEFAULT_GUEST_PORT),
     )
     ap.add_argument("--token", default=None)
     ap.add_argument("--submit-url", default=None)

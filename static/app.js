@@ -252,8 +252,8 @@ async function tabBody(which, n, chapters) {
       h("p", { class: "muted small" },
         "The cast as files: ", h("code", {}, lib.path),
         ". Fields you tick below are decided — agents read them and may not write them. Their prose " +
-        "replaces a section (" + lib.agent_slots.join(", ") + ") within " + lib.slot_words +
-        " words; it never appends."),
+        "replaces a section (" + lib.agent_slots.join(", ") + "); a section runs long past about " +
+        lib.slot_words + " words, which is a hint to trim, not a limit."),
       lib.broken.length
         ? h("p", { class: "err" }, "unreadable entries: " + lib.broken.join(" · "))
         : null,
@@ -421,8 +421,8 @@ function entryEditor(novelId, e) {
       "decided (agents read, never write): ",
       e.lockable.map((f) => h("label", { style: "margin-right:10px" }, keep[f], " " + f)),
       h("button", { class: "mini", onclick: save }, "Save"),
-      h("span", { class: e.over_budget ? "err small" : "muted small" },
-        ` ${e.words} words` + (e.over_budget ? ` (over the ${e.entry_words} an agent may reach)` : ""))));
+      h("span", { class: e.over_budget ? "warn small" : "muted small" },
+        ` ${e.words} words` + (e.over_budget ? ` (past the ${e.entry_words} a card usually needs)` : ""))));
 }
 
 const escapeRe = (t) => String(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

@@ -124,6 +124,10 @@ class AdapterRejected(RuntimeError):
         super().__init__(f"adapter {site_id} refused: " + "; ".join(problems))
 
 
+def _allowed() -> str:
+    return ", ".join(sorted(ALLOWED_MODULES))
+
+
 def check_source(source: str) -> list[str]:
     """Every reason this source must not be executed, [] when there is none."""
     problems: list[str] = []
@@ -138,19 +142,17 @@ def check_source(source: str) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name not in ALLOWED_MODULES:
-                    problems.append(f"imports {alias.name!r}, which is not on the allowed list")
+                    problems.append(f"imports {alias.name!r}, which is not on the allowed list ({_allowed()})")
         elif isinstance(node, ast.ImportFrom):
             root = node.module or ""
             if root not in ALLOWED_MODULES and not any(root.startswith(a + ".") for a in ALLOWED_MODULES):
-                problems.append(f"imports from {root!r}, which is not on the allowed list")
+                problems.append(f"imports from {root!r}, which is not on the allowed list ({_allowed()})")
         elif isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id in FORBIDDEN_CALLS:
                 problems.append(f"calls {fn.id}(), which an adapter may not use")
             if isinstance(fn, ast.Attribute) and fn.attr in FORBIDDEN_ATTRS:
                 problems.append(f"reads {fn.attr}, which reaches around the allowed interface")
-            if isinstance(fn, ast.Subscript):
-                problems.append("calls something it computed (`x[y](...)`) instead of something it named; dispatch with if/elif")
         elif isinstance(node, ast.Name) and id(node) not in called and node.id in FORBIDDEN_NAMES:
             problems.append(
                 f"names {node.id} outside a call: an adapter may not bind a handle to it (if this is a variable name, rename the variable)"

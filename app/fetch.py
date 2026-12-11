@@ -5,21 +5,16 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from typing import Protocol
-from urllib.parse import urlparse
 
 import httpx
 
-from adapters.base import Blocked, Fetched, FetchError
+from adapters.base import Blocked, Fetched, FetchError, host_of
 
 DEFAULT_TIMEOUT = 25.0
 
 
 class BrowserDriver(Protocol):
     def render(self, url: str, *, profile: str, wait_for: str | None = None) -> tuple[int, str, dict[str, str]]: ...
-
-
-def host_of(url: str) -> str:
-    return (urlparse(url).hostname or "").lower()
 
 
 @dataclass

@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DIRS = ("app", "adapters", "test", "deploy")
 NO_PRINT_IN = ("app/api", "app/pipeline", "app/text")
+SELF = "test/lint_python.py"  # this file spells out the markers it looks for
 
 
 def python_files() -> list[Path]:
@@ -51,9 +52,9 @@ def project_rules(files: list[Path]) -> list[str]:
                 and any(rel.startswith(p) for p in NO_PRINT_IN)
             ):
                 problems.append(f"{rel}:{node.lineno} print() in request-path code (use db.event)")
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and rel != SELF:
                 text = node.value
-                markers = ("TO" + "DO", "FIX" + "ME", "Not" + "Implemented")
+                markers = ("TODO", "FIXME", "NotImplemented")
                 if text.startswith(markers[0]) or markers[1] in text or text == markers[2]:
                     problems.append(f"{rel}:{node.lineno} unresolved marker: {text[:60]!r}")
     return problems

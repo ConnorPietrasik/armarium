@@ -38,6 +38,7 @@ GENDERS = ("male", "female", "neutral", "unknown")
 AGENT_SLOTS = ("who", "voice", "ties")
 HUMAN_SLOTS = ("note",)
 
+# Read by the UI to say a card is long, never enforced: an agent's write is not capped.
 SLOT_WORDS = 80
 ENTRY_WORDS = 200
 
@@ -196,8 +197,6 @@ def set_slot(body: str, name: str, text: str, *, agent: bool = False) -> str:
     if not key:
         raise EntryError("the preamble is a human's: name a section to write")
     text = str(text or "").strip()
-    if agent and text and word_count(text) > SLOT_WORDS:
-        raise EntryError(f"## {key} is {word_count(text)} words; an agent's write is capped at {SLOT_WORDS}")
     parts = body_slots(body)
     if key not in SLOT_ORDER:
         marks = list(SECTION.finditer(str(body or "")))
@@ -369,9 +368,4 @@ def patch(
         merged = replace(merged, body=body)
     if "locked" in wanted:
         merged.locked = lock_fields(wanted["locked"])
-    if not force and merged.words > ENTRY_WORDS:
-        raise EntryError(
-            f"{current.slug}: this write would make the entry {merged.words} words "
-            f"(ceiling {ENTRY_WORDS}); say less or ask in open-questions.md"
-        )
     return merged, write(path, merged)

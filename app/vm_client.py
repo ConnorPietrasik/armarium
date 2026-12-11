@@ -35,7 +35,7 @@ class VMClient:
 
     def _post(self, path: str, payload: dict, *, timeout: float | None = None, scrape_refused: bool = True) -> dict:
         if not self.host or not self.port:
-            raise VMError("ARMARIUM_VM_IP/ARMARIUM_PORT not configured")
+            raise VMError("ARMARIUM_VM_IP/ARMARIUM_GUEST_PORT not configured")
         try:
             r = httpx.post(
                 f"{self.base}{path}",

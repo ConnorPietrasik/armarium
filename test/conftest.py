@@ -28,6 +28,7 @@ from app.db import DB  # noqa: E402
 from app.fetch import HttpFetcher  # noqa: E402
 from app.llm import LLM, Provider  # noqa: E402
 from app.store import Store  # noqa: E402
+from app.text.normalize import word_count  # noqa: E402
 from test.mocks.llm_server import MOCK_KEY, MockRouter  # noqa: E402
 from test.mocks.site_server import BOOK_ID, MockSite  # noqa: E402
 from test.mocks.synthetic_site import chapter_titles, pilot_like  # noqa: E402
@@ -131,7 +132,7 @@ def chapter(db, store, novel) -> tuple[int, int]:
         fetch_metadata={"adapter": "shape_a@1.0.0"},
         adapter_version="1.0.0",
     )
-    repo.set_current_revision(db, chapter_id, rev, content_hash=digest, word_count=len(text))
+    repo.set_current_revision(db, chapter_id, rev, content_hash=digest, word_count=word_count(text))
     repo.set_chapter_state(db, chapter_id, "extracted")
     return novel, chapter_id
 

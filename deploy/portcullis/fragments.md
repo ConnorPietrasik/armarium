@@ -156,21 +156,7 @@ The section skips on no checkout/no libvirt/no defined domain. It won't re-deriv
 
 The actions are a single map in `panel-do/main.go` of `{Summary, Group, Args []*regexp.Regexp, Timeout time.Duration, Confirm bool, Run ...}` — `Group` is set in the real map even though servitor's illustrative `servitor_actions.go` omits it.
 
-The five Armarium actions are in **`panel-do/armarium_actions.go`**, same shape as the servitor ones. It has no `import` block, because the merge is that file concatenated onto `main.go`. Re-prove it compiles after any change to either repo:
-
-```sh
-sudo pacman -S --needed go            # if it is not here
-mkdir -p /tmp/pdbuild && cd /tmp/pdbuild
-cp /path/to/portcullis/panel-do/{main.go,go.mod} .
-python3 - <<'PY'
-main = open("main.go").read()
-art  = open("/path/to/Armarium/deploy/portcullis/panel-do/armarium_actions.go").read()
-open("main.go", "w").write(main + "\n" + art.split("package main\n", 1)[1])
-PY
-go build ./... && go vet ./...
-```
-
-That does not prove any of it has been *run*: there was no `armarium.service` on the build box. `setup/04-panel-do.sh` asserts the arity of every no-argument action during `make panel-do` — add the armarium pair beside the servitor ones in the same commit, or an action that silently begins accepting an argument will ignore it.
+The five Armarium actions are written in portcullis's own `panel-do/main.go`, beside the servitor ones — this repo keeps no copy of that code, so there is nothing here to drift out of step with it. What they have to do is the table below. `setup/04-panel-do.sh` asserts the arity of every no-argument action during `make panel-do` — add the armarium five beside the servitor ones in the same commit, or an action that silently begins accepting an argument will ignore it.
 
 | Action | What its Run runs | Refuses when |
 |---|---|---|

@@ -9,7 +9,7 @@ from app.env import Config
 from app.library import entries
 from app.library import index as lib_index
 from app.library.entries import (
-    AGENT_SLOTS,
+    ENTRY_WORDS,
     SLOT_WORDS,
     Entry,
     EntryError,
@@ -412,14 +412,15 @@ def test_a_note_the_preamble_and_an_unknown_heading_are_a_humans(lib):
 
 
 def test_an_agents_write_is_measured(lib):
+    """A long write is a fact about the card, not a refusal: nothing in the translation path is capped."""
     entry = cast(lib, term="吴敏", target="Wu Min", body="## who\nTall.")
     path = lib.entry_path(entry.slug)
-    with pytest.raises(EntryError, match=str(SLOT_WORDS)):
-        patch(path, slots={"who": " ".join("word" for _ in range(SLOT_WORDS + 1))})
-    assert "word" not in path.read_text(encoding="utf-8"), "a refused write writes nothing"
-    with pytest.raises(EntryError, match="ceiling"):
-        patch(path, slots={name: " ".join("x" for _ in range(SLOT_WORDS)) for name in AGENT_SLOTS})
+    long = " ".join("word" for _ in range(ENTRY_WORDS + 1))
+    merged, _ = patch(path, slots={"who": long})
+    assert merged.slot("who") == long, "an agent's long write lands instead of being refused"
+    assert merged.words > ENTRY_WORDS > SLOT_WORDS, "and the numbers the UI reports are the ones that say so"
     patch(path, force=True, slots={"note": " ".join("human" for _ in range(400))})
+    assert read(path)[0].slot("note")
 
 
 def test_only_a_human_changes_what_is_decided(lib):

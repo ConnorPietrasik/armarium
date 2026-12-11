@@ -75,7 +75,7 @@ The three keys:
 * app/library/ - the cast files and their half of the code: `entries.py` (a card, its `locked:` fields), `index.py` (the cache rebuilt from files), `ledger.py` (the create-only librarian), `rename.py` (a rename that reaches into stored chapters), `reconcile.py` (the operator CLI).
 * Chapter-number and title parsing (including Chinese numerals - 第123章, 第一千二百三十四章 -> int) is done by code, in `app/text/numerals.py`.
 * deploy/guest/ - build.sh, image.qcow2, sync.sh, doctor.sh, update.sh, nftables.conf (clone of servitor’s)
-* deploy/portcullis/ - RUNBOOK.md (the containerisation question), traefik-dynamic/, authelia-rule.yml, fragments.md, panel-do/armarium_actions.go
+* deploy/portcullis/ - RUNBOOK.md (the containerisation question), traefik-dynamic/, authelia-rule.yml, fragments.md
 * test/ - tests for everything else
 
 The guest build script will output its result (root disk + kernel and initrd - GBs) to /models/armarium/images/ (an argument to the script).

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
+from urllib.parse import urlparse
 
 from app.text.html_extract import ExtractedBody
 from app.text.normalize import Step
@@ -43,12 +44,13 @@ class Fetcher(Protocol):
 
 @dataclass(frozen=True)
 class Politeness:
+    """A named pace. `TIERS` is the authority: the pacer reads a tier by name, never these numbers."""
+
     tier: str = "safe"
     min_interval_s: int = 60
     max_interval_s: int = 180
     first_n: int = 20
     first_n_multiplier: float = 2.0
-    in_flight: int = 1
     backoff_s: tuple[int, ...] = (60, 300, 1800, 21600, 86400)
     block_after_backoff: bool = True
 
@@ -166,8 +168,6 @@ class Adapter(Protocol):
 
 def host_of(url: str) -> str:
     """The host a URL points at, without the port and without the credentials."""
-    from urllib.parse import urlparse
-
     return (urlparse(url or "").hostname or "").lower()
 
 

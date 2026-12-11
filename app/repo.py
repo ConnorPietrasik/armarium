@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import random
 import sqlite3
@@ -648,10 +647,6 @@ def set_novel_adapter(db: DB, novel_id: int, site_id: str) -> None:
 
 
 # --- misc ----------------------------------------------------------------
-
-
-def sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 @dataclass

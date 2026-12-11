@@ -9,11 +9,11 @@ import re
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import httpx
 
-from adapters.base import TIERS, Adapter, Blocked, Fetched, Fetcher, FetchError, Politeness, cross_check
+from adapters.base import TIERS, Adapter, Blocked, Fetched, Fetcher, FetchError, Politeness, cross_check, host_of
 from adapters.registry import Registry, check_source, sha256
 from app.pacing import Pacer
 from app.text.encoding import decode_bytes
@@ -107,10 +107,6 @@ def installed_router_sha(healthz: object) -> str:
         return ""
     egress = (healthz.get("firewall") or {}).get("egress") or {}
     return str(egress.get("router_sha256") or "").strip().lower()
-
-
-def host_of(url: str) -> str:
-    return (urlparse(url or "").hostname or "").lower()
 
 
 def chapter_json(ch: Any, *, raw: bool = False) -> dict:
@@ -506,18 +502,15 @@ def accept_adapter(
         findings.append(
             _finding(
                 "browser",
-                "needs_browser is set: this build fetches with plain http only, so every chapter "
-                "would come back empty. Say so in the report instead of setting the flag.",
+                "needs_browser is set and this build has no browser: the guest image installs no "
+                "chromium, so every chapter this adapter fetched would come back empty. Activate it "
+                "once the guest can drive one.",
             )
         )
 
     tier = str(getattr(adapter.politeness, "tier", "") or "")
     if tier not in TIERS:
         findings.append(_finding("politeness", f"tier {tier!r} is not one of {sorted(TIERS)}"))
-    if int(adapter.politeness.min_interval_s or 0) < 5:
-        findings.append(_finding("politeness", f"min_interval_s={adapter.politeness.min_interval_s} is a hammer, not a pace"))
-    if int(adapter.politeness.in_flight or 1) != 1:
-        findings.append(_finding("politeness", "in_flight must be 1: one request per site, always"))
 
     pr = None
     try:

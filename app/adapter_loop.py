@@ -6,8 +6,8 @@ import json
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
+from adapters.base import host_of
 from adapters.registry import sha256 as adapter_sha256
 from app import adapters_runtime, guest_evidence, repo, scrape_contract
 from app.db import DB
@@ -30,7 +30,7 @@ class Pipeline(Exception):
 
 def site_id_for(url: str) -> str:
     """A deterministic site id from a URL's host: `shape-a.example` -> `shape_a_example`."""
-    host = (urlparse(url).hostname or "").strip().lower()
+    host = host_of(url)
     if not host:
         raise Pipeline(f"{url!r} names no host")
     slug = re.sub(r"[^a-z0-9]+", "_", host).strip("_")
@@ -39,16 +39,12 @@ def site_id_for(url: str) -> str:
     return slug[:48]
 
 
-def host_of(url: str) -> str:
-    return (urlparse(url).hostname or "").strip().lower()
-
-
 # --- evidence --------------------------------------------------------------
 
 
 def _refused(url: str, detail: str) -> Pipeline:
     """Why the box would not fetch it, in the words an operator can act on."""
-    host = (urlparse(url or "").hostname or "").lower()
+    host = host_of(url)
     text = str(detail or "")
     if "allowlist" in text.lower():
         text = (

@@ -12,6 +12,7 @@ from app.db import DB
 from app.library import index as lib_index
 from app.pipeline import anomaly
 from app.store import Store
+from app.text.normalize import word_count
 
 
 def known_names(db: DB, novel_id: int) -> list[str]:
@@ -180,7 +181,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             fetch_metadata=meta,
             adapter_version=payload.adapter,
         )
-        repo.set_current_revision(db, chapter_id, rev_id, content_hash=tdigest, word_count=len(text))
+        repo.set_current_revision(db, chapter_id, rev_id, content_hash=tdigest, word_count=word_count(text))
         # The text is the same one this chapter already has, so there is nothing new to translate:
         # moving it back to 'extracted' would spend a run re-doing work that is already done.
         new_text = had["current_revision"] is None or had["content_hash"] != tdigest
@@ -193,7 +194,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         others = [(int(r["id"]), r["content_hash"]) for r in repo.chapters_in_order(db, novel_id) if r["content_hash"]]
         found = anomaly.check_chapter(
             text,
-            word_count=len(text),
+            word_count=word_count(text),
             content_hash=tdigest,
             chapter_id=chapter_id,
             history=history,

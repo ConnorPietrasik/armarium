@@ -34,8 +34,9 @@ class Anomaly:
 
 
 def check_word_count(word_count: int, history: Sequence[int]) -> list[Anomaly]:
+    """`word_count` is `app.text.normalize.word_count`, an estimate of English words, not a character count."""
     if word_count < MIN_WORDS:
-        return [Anomaly("empty_chapter", f"only {word_count} chars of text extracted")]
+        return [Anomaly("empty_chapter", f"only {word_count} words of text extracted")]
     if len(history) < 5:
         return []
     med = statistics.median(history[-10:])
@@ -45,14 +46,14 @@ def check_word_count(word_count: int, history: Sequence[int]) -> list[Anomaly]:
         return [
             Anomaly(
                 "short_chapter",
-                f"{word_count} chars vs median {int(med)} (< {WORD_FLOOR_RATIO:.0%}) — paywall truncation?",
+                f"{word_count} words vs median {int(med)} (< {WORD_FLOOR_RATIO:.0%}) — paywall truncation?",
             )
         ]
     if word_count > med * WORD_CEIL_RATIO:
         return [
             Anomaly(
                 "oversized_chapter",
-                f"{word_count} chars vs median {int(med)} (> {WORD_CEIL_RATIO}x) — several chapters merged?",
+                f"{word_count} words vs median {int(med)} (> {WORD_CEIL_RATIO}x) — several chapters merged?",
             )
         ]
     return []

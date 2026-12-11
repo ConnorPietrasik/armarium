@@ -207,18 +207,24 @@ def test_an_unsafe_draft_is_refused_before_it_is_loaded(evidence_a):
 
 
 def test_politeness_is_declared_not_assumed(evidence_a):
+    """The tier has to name one of the three the pacer knows; its intervals are not re-litigated here."""
     seed = evidence_a["pages"][0]["url"]
     for broken, why in (
         (_broken(SHAPE_A_SOURCE, 'Politeness(tier="safe")', 'Politeness(tier="zoom")'), "politeness"),
-        (
-            _broken(SHAPE_A_SOURCE, 'Politeness(tier="safe")', 'Politeness(tier="safe", min_interval_s=0)'),
-            "politeness",
-        ),
         (_broken(SHAPE_A_SOURCE, "needs_browser = False", "needs_browser = True"), "browser"),
     ):
         out = accept_adapter(broken, evidence_a["pages"], seed_url=seed, site_id="shape_a")
         assert not out["ok"], why
         assert any(f["kind"] == why and f["blocking"] for f in out["findings"]), (why, out["findings"])
+
+
+def test_an_invented_interval_is_accepted_because_nothing_reads_it(evidence_a):
+    """The pacer paces by tier name, so an adapter's own intervals are decoration, not a pace to police."""
+    seed = evidence_a["pages"][0]["url"]
+    source = _broken(SHAPE_A_SOURCE, 'Politeness(tier="safe")', 'Politeness(tier="safe", min_interval_s=0)')
+    out = accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a")
+    assert out["ok"], out["findings"]
+    assert not [f for f in out["findings"] if f["kind"] == "politeness"], out["findings"]
 
 
 def test_an_adapter_that_finds_no_novel_is_refused(evidence_a):

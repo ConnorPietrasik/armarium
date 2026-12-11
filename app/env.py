@@ -12,8 +12,9 @@ LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 DEFAULT_UI_PORT = 8790
 DEFAULT_SUBMIT_PORT = 8791
+DEFAULT_GUEST_PORT = 8790
 
-GUEST_REPO = "/opt" + "/armarium"
+GUEST_REPO = "/opt/armarium"
 GUEST_AGENT_CONFIG = GUEST_REPO + "/agent-config"
 
 
@@ -61,7 +62,7 @@ class Config:
     edge_key: str = ""
     submit_token: str = ""
     vm_ip: str = ""
-    vm_port: int = 8790
+    vm_port: int = DEFAULT_GUEST_PORT
     edge_subnet: str = "172.17.0.0/16"
     ops_subnet: str = ""
     store_prefix: str = "/models"
@@ -91,7 +92,7 @@ class Config:
             edge_key=(e.get("ARMARIUM_EDGE_KEY") or "").strip(),
             submit_token=(e.get("ARMARIUM_SUBMIT_TOKEN") or "").strip(),
             vm_ip=(e.get("ARMARIUM_VM_IP") or "").strip(),
-            vm_port=num("ARMARIUM_PORT", DEFAULT_UI_PORT),
+            vm_port=num("ARMARIUM_GUEST_PORT", DEFAULT_GUEST_PORT),
             edge_subnet=(e.get("ARMARIUM_EDGE_SUBNET") or "172.17.0.0/16").strip(),
             ops_subnet=(e.get("ARMARIUM_OPS_SUBNET") or "").strip(),
             store_prefix=(e.get("ARMARIUM_STORE_PREFIX") or "/models").strip(),
