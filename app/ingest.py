@@ -154,7 +154,10 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         )
         created += int(is_new)
         updated += int(not is_new)
-        had = db.conn.execute("select current_revision, content_hash from chapters where id = ?", (chapter_id,)).fetchone()
+        had = db.conn.execute(
+            "select current_revision, content_hash, current_translation from chapters where id = ?",
+            (chapter_id,),
+        ).fetchone()
 
         raw = _b64(entry.get("raw_b64"), "raw_b64")
         raw_path = None
@@ -178,8 +181,13 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             adapter_version=payload.adapter,
         )
         repo.set_current_revision(db, chapter_id, rev_id, content_hash=tdigest, word_count=len(text))
-        repo.set_chapter_state(db, chapter_id, "extracted")
-        stored += int(had["current_revision"] is None or had["content_hash"] != tdigest)
+        # The text is the same one this chapter already has, so there is nothing new to translate:
+        # moving it back to 'extracted' would spend a run re-doing work that is already done.
+        new_text = had["current_revision"] is None or had["content_hash"] != tdigest
+        translated = bool(had["current_translation"])
+        stored += int(new_text)
+        if new_text or not translated:
+            repo.set_chapter_state(db, chapter_id, "extracted")
 
         history = [r["word_count"] or 0 for r in repo.chapters_in_order(db, novel_id) if r["id"] != chapter_id and r["word_count"]]
         others = [(int(r["id"]), r["content_hash"]) for r in repo.chapters_in_order(db, novel_id) if r["content_hash"]]
@@ -196,7 +204,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             anomaly.park(db, chapter_id, novel_id, found)
             parked += 1
             anomalies_seen += [a.as_dict() for a in found]
-        else:
+        elif new_text or not translated:
             jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id, payload={"revision": rev_id})
 
     if payload.meta.get("chapters_list"):

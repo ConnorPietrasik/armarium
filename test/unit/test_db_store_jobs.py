@@ -127,6 +127,20 @@ def test_enqueue_is_idempotent_per_chapter(db, novel, chapter):
     assert jobs.enqueue(db, "review", novel_id=novel, chapter_id=chapter_id) is not None
 
 
+def test_a_novel_level_job_is_idempotent_too(db, novel):
+    """The dedup used to need a chapter_id, so a re-added novel queued a second bulk scrape."""
+    assert jobs.enqueue(db, "scrape", novel_id=novel, payload={"url": "u", "mode": "bulk"}) is not None
+    assert jobs.enqueue(db, "scrape", novel_id=novel, payload={"url": "u", "mode": "bulk"}) is None
+    assert jobs.counts(db)["ready"] == 1
+
+
+def test_a_claimed_novel_level_job_does_not_block_the_follow_up(db, novel, chapter):
+    """A visit that only got part of the book queues the rest while its own job is still claimed."""
+    assert jobs.enqueue(db, "scrape", novel_id=novel, payload={"url": "u", "mode": "bulk"}) is not None
+    jobs.claim(db, "w1", ("scrape",))
+    assert jobs.enqueue(db, "scrape", novel_id=novel, payload={"mode": "chapters", "chapters": [7]}) is not None
+
+
 def test_unknown_job_type_is_rejected(db):
     with pytest.raises(ValueError):
         jobs.enqueue(db, "translate_to_mars")

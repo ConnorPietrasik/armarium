@@ -199,6 +199,9 @@ def create_ui_app(
                 "allowlist": allowlist_note,
             }
         novel_id = repo.create_novel(db, url, state="probing", adapter_id=adapter_id)
+        # Before the probe upserts anything: a re-added URL is the same novel, and re-scraping it
+        # would re-translate a book that is already done.
+        had_chapters = repo.novel_progress(db, novel_id)["total"] > 0
         if vm is not None and body.get("dispatch", True):
             try:
                 probe = vm.probe(url, adapter_id)
@@ -231,7 +234,10 @@ def create_ui_app(
                     url=c.get("url"),
                     kind=c.get("kind") or "chapter",
                 )
-            jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "mode": "bulk"})
+            if had_chapters:
+                db.event("scrape", f"{url}: already has chapters, so no bulk scrape was queued", novel_id)
+            else:
+                jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "mode": "bulk"})
             repo.set_novel_state(db, novel_id, "queued", progress="probed")
             return {
                 "novel_id": novel_id,

@@ -125,6 +125,80 @@ def test_rescrape_is_idempotent_and_adds_a_revision(db, store, vm, vm_client, su
     assert len(repo.chapters_in_order(db, novel_id)) == len(first) == 1
 
 
+def _make_final(db, store, novel_id: int, chapter_id: int) -> int:
+    """The state a chapter is in once the agent path has accepted it."""
+    rev = db.conn.execute("select id from chapter_revisions where chapter_id = ?", (chapter_id,)).fetchone()
+    _, path = store.put_text("translations", novel_id, "once upon a time")
+    tid = repo.add_translation(
+        db, chapter_id, int(rev["id"]), model="m", prompt_version="p", target_path=path, status="final"
+    )
+    repo.set_current_translation(db, chapter_id, tid)
+    repo.set_chapter_state(db, chapter_id, "final")
+    return tid
+
+
+def test_rescraping_a_translated_chapter_does_not_re_queue_it(db, store, vm, vm_client, submit_server, site):
+    """Identical text is not new work: the chapter keeps its state and pays for no second run."""
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapter",
+        chapters=[1],
+        submit_to=submit_server.base_url,
+    )
+    cid = int(repo.chapters_in_order(db, novel_id)[0]["id"])
+    row = db.conn.execute("select id from jobs where chapter_id = ? and type = 'translate'", (cid,)).fetchone()
+    jobs.finish(db, int(row["id"]), ok=True)
+    _make_final(db, store, novel_id, cid)
+
+    vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapter",
+        chapters=[1],
+        submit_to=submit_server.base_url,
+    )
+
+    state = db.conn.execute("select state from chapters where id = ?", (cid,)).fetchone()["state"]
+    queued = db.conn.execute(
+        "select count(*) n from jobs where chapter_id = ? and state in ('ready','claimed')", (cid,)
+    ).fetchone()["n"]
+    assert state == "final", f"a final chapter was moved back to {state!r} by a no-op rescrape"
+    assert queued == 0, "a chapter that is already translated was queued for translation again"
+
+
+def test_changed_text_still_requeues_the_chapter(db, store, vm, vm_client, submit_server, site):
+    """The guard is on the text, not on the chapter: a real edit is new work."""
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapter",
+        chapters=[1],
+        submit_to=submit_server.base_url,
+    )
+    cid = int(repo.chapters_in_order(db, novel_id)[0]["id"])
+    row = db.conn.execute("select id from jobs where chapter_id = ? and type = 'translate'", (cid,)).fetchone()
+    jobs.finish(db, int(row["id"]), ok=True)
+    _make_final(db, store, novel_id, cid)
+    db.write("update chapters set content_hash = 'stale' where id = ?", (cid,))
+
+    vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapter",
+        chapters=[1],
+        submit_to=submit_server.base_url,
+    )
+
+    state = db.conn.execute("select state from chapters where id = ?", (cid,)).fetchone()["state"]
+    assert state == "extracted", state
+    assert db.conn.execute(
+        "select count(*) n from jobs where chapter_id = ? and type = 'translate' and state = 'ready'", (cid,)
+    ).fetchone()["n"] == 1
+
+
 def test_a_partial_visit_queues_the_rest_of_the_book(db, store, vm, vm_client, submit_server, site):
     """One visit is not a book."""
     novel_id = repo.create_novel(db, site.url("/read/27965/"))

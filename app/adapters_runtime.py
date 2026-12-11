@@ -206,14 +206,5 @@ def _cli(argv: list[str] | None = None) -> int:
     return 0
 
 
-def digest_map(db: DB, store: Store, registry: Registry = REGISTRY) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for site_id in registry:
-        path = active(db, site_id)
-        if path:
-            out[site_id] = sha256(store.read_text(path))
-    return out
-
-
 if __name__ == "__main__":
     raise SystemExit(_cli())

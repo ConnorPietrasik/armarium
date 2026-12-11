@@ -70,13 +70,22 @@ def enqueue(
     payload: dict | None = None,
     priority: int | None = None,
 ) -> int | None:
-    """Idempotent per (type, chapter): a re-probe or a retried poll never doubles the queue."""
+    """Idempotent per (type, chapter), or per (type, novel) for a job that has no chapter."""
     if type_ not in TYPES:
         raise ValueError(f"unknown job type {type_!r}")
     if chapter_id is not None:
         dup = db.conn.execute(
             "select id from jobs where type = ? and chapter_id = ? and state in ('ready','claimed')",
             (type_, chapter_id),
+        ).fetchone()
+        if dup:
+            return None
+    elif novel_id is not None:
+        # 'ready' only: a claimed job is mid-flight, and the follow-up a visit queues has to be
+        # allowed past the job that is producing it.
+        dup = db.conn.execute(
+            "select id from jobs where type = ? and novel_id = ? and chapter_id is null and state = 'ready'",
+            (type_, novel_id),
         ).fetchone()
         if dup:
             return None

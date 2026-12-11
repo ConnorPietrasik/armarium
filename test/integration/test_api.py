@@ -365,6 +365,21 @@ def test_adding_a_novel_probes_through_the_vm_and_queues_bulk(ui_client_with_vm,
     assert [j["type"] for j in q] == ["scrape"] and q[0]["payload"]["mode"] == "bulk"
 
 
+def test_re_adding_a_novel_you_already_have_does_not_re_scrape_it(ui_client_with_vm, db, store, site):
+    """A mistyped URL is the same novel, and re-scraping it would re-translate the whole book."""
+    url = site.url("/read/27965/2.html")
+    first = ui_client_with_vm.post("/api/novels", json={"url": url, "adapter_id": "shape_a"})
+    novel_id = int(first.json()["novel_id"])
+    assert [j["type"] for j in jobs.queue(db, 5)] == ["scrape"], "the first add queues the bulk scrape"
+
+    db.write("delete from jobs where novel_id = ?", (novel_id,))
+    second = ui_client_with_vm.post("/api/novels", json={"url": url, "adapter_id": "shape_a"})
+
+    assert int(second.json()["novel_id"]) == novel_id, "a second novel row for one url"
+    assert jobs.queue(db, 5) == [], "re-adding queued a bulk scrape for a book already scraped"
+    assert any("no bulk scrape" in str(e["message"]) for e in db.recent_events(20, novel_id))
+
+
 def test_a_failed_probe_is_reported_not_swallowed(ui_client_with_vm, db, site):
     r = ui_client_with_vm.post("/api/novels", json={"url": "https://shape-a.example/read/99999/"})
     assert r.status_code == 502 and "probe_error" in r.json()

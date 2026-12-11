@@ -46,7 +46,6 @@ class Politeness:
     tier: str = "safe"
     min_interval_s: int = 60
     max_interval_s: int = 180
-    jitter_s: int = 15
     first_n: int = 20
     first_n_multiplier: float = 2.0
     in_flight: int = 1
@@ -142,10 +141,6 @@ class ProbeResult:
     @property
     def numbered(self) -> list[ChapterRef]:
         return [c for c in self.chapters if c.number is not None]
-
-    @property
-    def extras(self) -> list[ChapterRef]:
-        return [c for c in self.chapters if c.number is None and c.kind != "synopsis"]
 
     @property
     def synopsis_ref(self) -> ChapterRef | None:
