@@ -70,10 +70,9 @@ missing, write the adapter without it and put the request in the report.
 4. **Author's notes are content.** Blocks like `作者有话要说` belong to the book. Keep them, and
    keep them distinct from the body — `app.text.html_extract` already marks them, and dropping
    that mark loses the difference between the story and the author's shopping list.
-5. **Declare `politeness` and `hosts`.** `hosts` is every host your code will fetch, including a
+5. **Declare `hosts`.** `hosts` is every host your code will fetch, including a
    download host; the guest refuses anything not on its allowlist, so an undeclared host is a
-   scrape that fails three layers away from its cause. The tier is a real decision: a site that
-   ships one page per chapter costs one request per chapter, so say what it should wait.
+   scrape that fails three layers away from its cause.
 6. **`bulk_links()` returns nothing when there is no file.** An empty tuple is a correct answer.
    A constructed URL is not: download links carry per-novel tokens and must be read off the page.
 7. **Deterministic and self-contained.** No clock, no randomness, no environment variables, no

@@ -11,7 +11,6 @@ from adapters.base import host_of
 from adapters.registry import sha256 as adapter_sha256
 from app import adapters_runtime, guest_evidence, repo, scrape_contract
 from app.db import DB
-from app.pacing import TIERS
 from app.store import Store
 from app.translate_contract import Job
 from app.vm_client import VMClient, VMError
@@ -74,11 +73,8 @@ def gather(
     settings = dict(db.setting("provider") or {})
     limit = int(settings.get("adapter_evidence_pages") or scrape_contract.EVIDENCE_PAGES)
     budget = float(settings.get("adapter_evidence_budget_s") or 0) or None
-    tier = str(settings.get("adapter_evidence_tier") or "normal").strip().lower()
-    if tier not in TIERS:
-        tier = "normal"
     try:
-        out = vm.fetch_pages(url, limit=limit, budget_s=budget, tier=tier)
+        out = vm.fetch_pages(url, limit=limit, budget_s=budget)
     except VMError as e:
         raise _refused(url, e.detail) from e
     pages = [p for p in (out.get("pages") or []) if isinstance(p, dict)]
@@ -93,11 +89,11 @@ def gather(
     _, path = store.put_text(
         EVIDENCE_KIND,
         novel_id,
-        json.dumps({"url": url, "pages": pages, "pacing": out.get("pacing"), "tier": tier}),
+        json.dumps({"url": url, "pages": pages, "pacing": out.get("pacing")}),
     )
     db.event(
         "adapter",
-        f"evidence gathered from {url} on the {tier} tier: {len(pages)} page(s)",
+        f"evidence gathered from {url}: {len(pages)} page(s)",
         novel_id=novel_id,
     )
     return {"url": url, "pages": pages}, path
@@ -300,7 +296,6 @@ def check(
     """Run the draft over the pages it came from — here *and* in the guest — and merge what they say."""
     pages = [p for p in (evidence.get("pages") or []) if p.get("raw_b64")]
     graded = len(pages) >= MIN_GRADED_PAGES
-    tier = str(evidence.get("tier") or "") or "named"
     here = guest_evidence.run_check(
         source,
         pages,
@@ -330,7 +325,7 @@ def check(
             {
                 "kind": "coverage",
                 "detail": (
-                    f"the evidence pass brought {len(pages)} page(s) (tier {tier}); this draft was not "
+                    f"the evidence pass brought {len(pages)} page(s); this draft was not "
                     "graded — a battery run over one page reports the page's shape, not the model's work"
                 ),
                 "blocking": False,
@@ -340,7 +335,6 @@ def check(
         "ok": ok,
         "graded": graded,
         "evidence_pages": len(pages),
-        "evidence_tier": tier,
         "loaded": bool(here.get("loaded")),
         "site_id": site_id,
         "digest": adapter_sha256(source),

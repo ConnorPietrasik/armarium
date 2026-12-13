@@ -4,11 +4,12 @@ Before you claim that a change is "done", make sure it works. `make check` `make
 # Commands
 `make venv` - create .venv virtual env and install Armarium + dev dependencies
 `make check` - run contract gates
-`make test` - run unit, pipeline and mock tests - no network, VM, model or server needed
+`make test` - run unit and mock tests - no network, VM, model or server needed
 `make integration` - run integration tests - no network, VM, model or server needed
 `make lint` - lint the code
 `make format` - autoformat the code
 `make doctor-local` - run doctor in local mode (the dev-box subset: no unit, no libvirt, no firewall)
+`python -m app.main --role ui|submit|worker` - one process per role; the worker runs the queue loops (`--purpose scrape|agent` narrows it to one half, and `ARMARIUM_SCRAPE_LOOPS`/`ARMARIUM_AGENT_LOOPS` say how many loops each half gets).
 `python -m app.doctor [--host] [--unit armarium] [--domain armarium-guest]` - the doctor. Without `--local` it also runs `app/doctor_host.py`: the systemd unit, the libvirt domain and network, the two host firewall rules the guest needs, and who owns the state directories. `--host` forces those on a dev box.
 `python -m app.library.reconcile --all | --novel N` - rebuild `library_index` from the cast files.
 `python -m app.adapters_runtime install --site <id> --source <file> | list | quarantine --site <id>` - the operator's door to the run-time adapter registry: an adapter is stored, checked against the safety rules and materialised, or taken out of service. It is the same door the agent pipeline will use, so there is no way in that skips the checks.
@@ -22,6 +23,7 @@ Before you claim that a change is "done", make sure it works. `make check` `make
 4. A novel marked as completed by the site (for example 已完结, 完结, 完本, 已完成, completed, finished) should be scraped only once (in bulk) and then never be polled again. A "polling" operation should consist of a single probe and then fetching any chapters which appear after the most recent chapter fetched in the database. If the site blocks a scrape operation the novel must be marked "blocked" and the job parked for human intervention.
 5. All tests in this repo are offline by default: none of them except for the ones in test/live should access network (and even those will be skipped if not ARMARIUM_LIVE=1 is set). The mocks (test/mocks) are used to test both the mocks themselves and to run the app with mock data. If a mock is lying fix it (there is a test for the mocks themselves in test/mocks_test).
 6. No capability caps in the translation path.
+7. This is not deployed yet; no backwards compatibility as that's pure dead code.
 
 # Comments / Docs 
 - Comments / docs must be brief and only where necessary. 

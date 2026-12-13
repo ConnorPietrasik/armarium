@@ -41,17 +41,14 @@ def gather(
     limit: int | None = None,
     budget_s: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
-    tier: str = "normal",
 ) -> dict:
     """The pages an adapter is to be written from, fetched politely and bounded."""
-    if str(tier or "").strip().lower() not in scrape_contract.TIERS:
-        raise Refused(f"no politeness tier {tier!r}; the tiers are {'/'.join(sorted(scrape_contract.TIERS))}")
     target = str(url or "").strip()
     if not target:
         raise ValueError("evidence request names no url")
     pages = int(limit or scrape_contract.EVIDENCE_PAGES)
     try:
-        return scrape_contract.collect_evidence(fetch, target, limit=pages, pacer=pacer, budget_s=budget_s, sleep=sleep, tier=tier)
+        return scrape_contract.collect_evidence(fetch, target, limit=pages, pacer=pacer, budget_s=budget_s, sleep=sleep)
     except Blocked as e:
         raise Refused(str(e), status=e.status) from e
     except FetchError as e:

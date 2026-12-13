@@ -84,6 +84,7 @@ def live(tmp_path_factory):
         submit_url=f"http://{host_addr}:{submit_port}",
         name="live-site",
         types=("scrape",),
+        purpose="scrape",
         log=lambda m: db.event("worker", m),
     )
     for _ in range(20):
@@ -131,7 +132,7 @@ def test_one_bounded_visit_to_a_real_paginated_site(live):
         payload={"url": SITE, "adapter": ADAPTER, "mode": "chapters", "chapters": PAGES},
     )
 
-    # --- the visit: bounded in pages and in seconds, paced by the tier ----------------------------
+    # --- the visit: bounded in pages and in seconds, paced by the pacer ----------------------------
     started = time.time()
     try:
         out = worker.tick(max_jobs=1)
@@ -143,9 +144,9 @@ def test_one_bounded_visit_to_a_real_paginated_site(live):
     assert all(c["current_revision"] for c in chapters), "text and raw bytes landed beside the rows"
     assert len(chapters) <= len(PAGES), f"the visit fetched {len(chapters)} pages, asked for {len(PAGES)}"
     pace = (live["vm"].healthz().get("pacer") or {}).get(live["host"]) or {}
-    assert int(pace.get("requests") or 0) >= len(chapters), f"the tier counted the fetches: {pace}"
+    assert int(pace.get("requests") or 0) >= len(chapters), f"the pacer counted the fetches: {pace}"
     assert float(pace.get("next_allowed_at") or 0) > float(pace.get("last_request_at") or 0), (
-        f"the tier scheduled no wait after a page: {pace}"
+        f"the pacer scheduled no wait after a page: {pace}"
     )
     if len(chapters) > 1:
         assert time.time() - started > 60, f"two pages in {time.time() - started:.0f}s: nothing paced them"

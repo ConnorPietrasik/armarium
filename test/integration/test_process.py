@@ -9,9 +9,11 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent.parent
 
@@ -50,22 +52,32 @@ def env_for(tmp_path: Path, port: int, submit_port: int | None = None, **over: s
     return env
 
 
-def spawn(tmp_path: Path, role: str, port: int, submit_port: int | None = None, **over: str) -> subprocess.Popen:
+def spawn(tmp_path: Path, role: str, port: int, submit_port: int | None = None, *, extra=(), **over: str) -> subprocess.Popen:
     return subprocess.Popen(
-        [sys.executable, "-m", "app.main", "--role", role],
+        [sys.executable, "-m", "app.main", "--role", role, *extra],
         cwd=str(tmp_path),
         env=env_for(tmp_path, port, submit_port, **over),
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
     )
+
+
+def drain(proc: subprocess.Popen) -> str:
+    """Everything the process wrote, both streams.
+
+    Kept apart until read, so a failure that quotes `out` quotes the traceback too: an exit code
+    with nothing written to it is only diagnosable after the fact if both streams were kept.
+    """
+    out, err = proc.stdout.read(), proc.stderr.read()
+    return f"{out}{err}" if err else out
 
 
 def wait_http(url: str, proc: subprocess.Popen, deadline: float = 40.0) -> None:
     end = time.monotonic() + deadline
     while time.monotonic() < end:
         if proc.poll() is not None:
-            raise AssertionError(f"process exited early ({proc.returncode}):\n{proc.stdout.read()}")
+            raise AssertionError(f"process exited early ({proc.returncode}):\n{drain(proc)}")
         try:
             if httpx.get(url, timeout=1.0).status_code == 200:
                 return
@@ -79,7 +91,7 @@ def wait_machine(url: str, proc: subprocess.Popen, token: str, deadline: float =
     end = time.monotonic() + deadline
     while time.monotonic() < end:
         if proc.poll() is not None:
-            raise AssertionError(f"process exited early ({proc.returncode}):\n{proc.stdout.read()}")
+            raise AssertionError(f"process exited early ({proc.returncode}):\n{drain(proc)}")
         try:
             r = httpx.get(url, headers={"authorization": f"Bearer {token}"}, timeout=1.0)
             if r.status_code == 200:
@@ -98,7 +110,7 @@ def stop(proc: subprocess.Popen, sig=signal.SIGTERM) -> tuple[int, str]:
         proc.kill()
         proc.wait(timeout=5)
         raise AssertionError("process ignored the stop signal") from None
-    return code, proc.stdout.read()
+    return code, drain(proc)
 
 
 def clean(code: int, out: str) -> None:
@@ -106,19 +118,21 @@ def clean(code: int, out: str) -> None:
     assert "Traceback" not in out, out
 
 
-# --- the container's actual command -----------------------------------------
+# --- the listeners ------------------------------------------------------------
 
 
-def test_all_role_serves_ui_and_submit_on_two_ports(tmp_path):
+def test_ui_and_submit_are_two_listeners_on_two_ports(tmp_path):
+    """One process per port: nothing but a loop lives beside the loops."""
     port, submit = two_ports()
-    proc = spawn(tmp_path, "all", port, submit)
+    ui = spawn(tmp_path, "ui", port)
+    machine = spawn(tmp_path, "submit", port, submit)
     try:
-        wait_http(f"http://127.0.0.1:{port}/healthz", proc)
-        machine = wait_machine(f"http://127.0.0.1:{submit}/machine/healthz", proc, "process-token")
-        assert machine["ok"] is True and machine["queue"] == 0
+        wait_http(f"http://127.0.0.1:{port}/healthz", ui)
+        body = wait_machine(f"http://127.0.0.1:{submit}/machine/healthz", machine, "process-token")
+        assert body["ok"] is True and body["queue"] == 0
 
-        ui = httpx.get(f"http://127.0.0.1:{port}/", timeout=5)
-        assert ui.status_code == 200 and "Armarium" in ui.text
+        page = httpx.get(f"http://127.0.0.1:{port}/", timeout=5)
+        assert page.status_code == 200 and "Armarium" in page.text
         assert httpx.get(f"http://127.0.0.1:{port}/api/novels", timeout=5).json() == []
         assert httpx.get(f"http://127.0.0.1:{port}/static/style.css", timeout=5).status_code == 200
 
@@ -129,7 +143,8 @@ def test_all_role_serves_ui_and_submit_on_two_ports(tmp_path):
             "the internal listener serves no UI: the internal namespace stays unrouted"
         )
     finally:
-        clean(*stop(proc))
+        clean(*stop(machine))
+        clean(*stop(ui))
 
 
 def test_dev_mode_still_answers_and_is_loopback_only(tmp_path):
@@ -148,7 +163,7 @@ def test_refuses_a_public_bind_without_the_edge_key(tmp_path):
     port = free_port()
     proc = spawn(tmp_path, "ui", port, ARMARIUM_BIND="0.0.0.0")
     code = proc.wait(timeout=30)
-    out = proc.stdout.read()
+    out = drain(proc)
     assert code != 0 and "loopback" in out.lower(), out
 
 
@@ -165,7 +180,7 @@ def test_refuses_a_wildcard_bind_when_a_guest_is_configured(tmp_path):
         ARMARIUM_VM_IP="192.168.122.91",
     )
     code = proc.wait(timeout=30)
-    out = proc.stdout.read()
+    out = drain(proc)
     assert code != 0 and "ARMARIUM_SUBMIT_HOST" in out, out
     assert "submit" in out.lower(), out
 
@@ -178,11 +193,11 @@ def test_refuses_to_start_without_db_and_store(tmp_path):
         cwd=str(tmp_path),
         env=env,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
     )
     code = proc.wait(timeout=30)
-    out = proc.stdout.read()
+    out = drain(proc)
     assert code != 0 and "ARMARIUM_DB" in out and "ARMARIUM_STORE" in out, out
 
 
@@ -208,20 +223,82 @@ def test_worker_finishes_the_job_in_hand_then_leaves(tmp_path):
     assert any("stopped on request" in m for m in messages), messages
 
 
-def test_all_role_runs_the_queue_loop_too(tmp_path):
-    """The container's command has to *work*, not merely serve."""
+def test_the_panel_sees_the_loops_of_another_process(tmp_path):
+    """The loops are their own process, and the panel still says whether they are running."""
     port, submit = two_ports()
-    proc = spawn(tmp_path, "all", port, submit)
+    ui = spawn(tmp_path, "ui", port, submit)
     try:
-        wait_http(f"http://127.0.0.1:{port}/healthz", proc)
-        health = wait_worker_heartbeat(f"http://127.0.0.1:{port}/healthz", proc)
-        assert health["worker_age_s"] is not None and health["worker_age_s"] < 60, health
-
-        db_path = tmp_path / "armarium.sqlite3"
-        enqueue_from_outside(db_path, "translate")
-        assert wait_job_closed(db_path, proc), "the queue loop never claimed the job it was given"
+        wait_http(f"http://127.0.0.1:{port}/healthz", ui)
+        assert httpx.get(f"http://127.0.0.1:{port}/api/queue", timeout=5).json()["worker_age_s"] is None, (
+            "a panel with no loops beside it must not claim one is beating"
+        )
+        worker = spawn(tmp_path, "worker", port, submit)
+        try:
+            # Every loop's beat is written by its own thread: waiting for the first one alone would
+            # compare a count that is still on its way.
+            health = wait_worker_heartbeat(
+                f"http://127.0.0.1:{port}/healthz",
+                worker,
+                ready=lambda b: b.get("worker_age_s") is not None
+                and b["worker_age_s"] < 60
+                and b["worker_loops"] == b["worker_expected"],
+            )
+            assert health["worker_loops"] == health["worker_expected"], health
+            db_path = tmp_path / "armarium.sqlite3"
+            enqueue_from_outside(db_path, "translate")
+            assert wait_job_closed(db_path, worker), "the queue loop never claimed the job it was given"
+        finally:
+            clean(*stop(worker))
     finally:
-        clean(*stop(proc))
+        clean(*stop(ui))
+
+
+def beat_slots(db_path: Path) -> set[str]:
+    """The `<purpose>:<slot>` tail of every heartbeat: the beat name carries the process, which
+    changes with every run; the slots do not."""
+    conn = sqlite3.connect(db_path)
+    try:
+        return {":".join(r[0].split(":")[-2:]) for r in conn.execute("select key from settings where key like 'worker_heartbeat:%'")}
+    finally:
+        conn.close()
+
+
+def wait_beats(db_path: Path, wanted: set[str], deadline: float = 40.0) -> set[str]:
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        seen = beat_slots(db_path) if db_path.exists() else set()
+        if wanted <= seen:
+            return seen
+        time.sleep(0.2)
+    raise AssertionError(f"{sorted(wanted)} never beat; saw {sorted(beat_slots(db_path))}")
+
+
+def test_the_worker_runs_the_loops_it_was_configured(tmp_path):
+    """`ARMARIUM_SCRAPE_LOOPS`/`ARMARIUM_AGENT_LOOPS` are the loops that exist, and `--purpose` is
+    the half of them this process takes. Nothing else about the process says so."""
+    port, submit = two_ports()
+    db_path = tmp_path / "armarium.sqlite3"
+    both = spawn(tmp_path, "worker", port, submit, ARMARIUM_SCRAPE_LOOPS="1", ARMARIUM_AGENT_LOOPS="2")
+    try:
+        seen = wait_beats(db_path, {"scrape:1", "agent:1", "agent:2"})
+        assert seen == {"scrape:1", "agent:1", "agent:2"}, seen
+    finally:
+        clean(*stop(both))
+
+    only = spawn(
+        tmp_path,
+        "worker",
+        port,
+        submit,
+        extra=["--purpose", "agent"],
+        ARMARIUM_SCRAPE_LOOPS="1",
+        ARMARIUM_AGENT_LOOPS="1",
+    )
+    try:
+        wait_beats(db_path, {"agent:1"})
+        assert "scrape:1" not in beat_slots(db_path), "--purpose scrape was asked for and ran anyway"
+    finally:
+        clean(*stop(only))
 
 
 def enqueue_from_outside(db_path: Path, type_: str) -> None:
@@ -238,7 +315,7 @@ def wait_job_closed(db_path: Path, proc: subprocess.Popen, deadline: float = 40.
     end = time.monotonic() + deadline
     while time.monotonic() < end:
         if proc.poll() is not None:
-            raise AssertionError(f"process exited early ({proc.returncode}):\n{proc.stdout.read()}")
+            raise AssertionError(f"process exited early ({proc.returncode}):\n{drain(proc)}")
         with sqlite3.connect(db_path, timeout=30) as conn:
             row = conn.execute("select state from jobs where type = 'translate' order by id desc limit 1").fetchone()
         if row and row[0] in ("done", "failed", "parked"):
@@ -247,17 +324,19 @@ def wait_job_closed(db_path: Path, proc: subprocess.Popen, deadline: float = 40.
     return False
 
 
-def wait_worker_heartbeat(url: str, proc: subprocess.Popen, deadline: float = 40.0) -> dict:
+def wait_worker_heartbeat(
+    url: str, proc: subprocess.Popen, deadline: float = 40.0, ready: Callable[[dict], bool] | None = None
+) -> dict:
     end = time.monotonic() + deadline
     while time.monotonic() < end:
         if proc.poll() is not None:
-            raise AssertionError(f"process exited early ({proc.returncode}):\n{proc.stdout.read()}")
+            raise AssertionError(f"process exited early ({proc.returncode}):\n{drain(proc)}")
         try:
             body = httpx.get(url, timeout=1.0).json()
         except httpx.HTTPError:
             time.sleep(0.2)
             continue
-        if body.get("worker_age_s") is not None:
+        if ready is None or ready(body):
             return body
         time.sleep(0.2)
     raise AssertionError(f"{url} never reported a worker heartbeat")
@@ -268,9 +347,9 @@ def test_a_listener_that_cannot_bind_takes_the_process_down(tmp_path):
     with socket.socket() as hog:
         hog.bind(("127.0.0.1", submit))
         hog.listen()
-        proc = spawn(tmp_path, "all", port, submit)
+        proc = spawn(tmp_path, "submit", port, submit)
         code = proc.wait(timeout=40)
-        out = proc.stdout.read()
+        out = drain(proc)
     assert code != 0, out
     assert "address already in use" in out.lower() or "bind" in out.lower(), out
 
@@ -339,3 +418,19 @@ def test_a_slow_vm_call_does_not_stop_the_ui(tmp_path):
         vm.shutdown()
         vm.server_close()
         stop(proc)
+
+
+@pytest.mark.parametrize(
+    "role,extra",
+    [
+        ("ui", ["--purpose", "scrape"]),
+        ("submit", ["--purpose", "agent"]),
+    ],
+)
+def test_a_purpose_beside_the_listeners_is_refused(tmp_path, role, extra):
+    """`--purpose` says which half of the queue *this worker* takes, and only a worker has one."""
+    port, submit = two_ports()
+    proc = spawn(tmp_path, role, port, submit, extra=extra)
+    out, err = proc.communicate(timeout=40)
+    assert proc.returncode != 0, out + err
+    assert "--purpose" in out + err, out + err

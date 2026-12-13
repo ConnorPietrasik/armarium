@@ -9,15 +9,11 @@ from app import adapters_runtime, repo
 from app.env import Config
 
 GOOD = """
-from adapters.base import Politeness
-
-
 class adapter:
     site_id = "goodsite"
     adapter_version = "1.0.0"
     hosts = ("good.example",)
     user_agent = "Mozilla/5.0 ArmariumTest/1.0"
-    politeness = Politeness(tier="safe")
     transforms = ()
     body_tag = "div"
     body_attrs = (("id", "Content"),)
@@ -69,10 +65,10 @@ def test_the_indirect_routes_are_refused_too():
 def test_the_shape_a_real_adapter_needs_is_allowed():
     honest = _mutate(
         GOOD,
-        "from adapters.base import Politeness",
+        "class adapter:",
         "import re\nfrom dataclasses import dataclass\nfrom urllib.parse import urljoin\n\n"
         "from adapters.base import Politeness\nfrom app.text.html_extract import extract_blocks\n"
-        "from app.text.split import split_bulk",
+        "from app.text.split import split_bulk\n\n\nclass adapter:",
     )
     assert check_source(honest) == []
 

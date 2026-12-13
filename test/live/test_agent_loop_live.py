@@ -132,7 +132,7 @@ def live(tmp_path_factory):
         vm=vm,
         submit_url=f"http://{host_addr}:{submit_port}",
         name="live-worker",
-        types=tuple(t for t in Worker.types if t != "scrape"),
+        purpose="agent",
         log=lambda m: db.event("worker", m),
     )
 

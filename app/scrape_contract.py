@@ -13,10 +13,11 @@ from urllib.parse import urljoin
 
 import httpx
 
-from adapters.base import TIERS, Adapter, Blocked, Fetched, Fetcher, FetchError, Politeness, cross_check, host_of
+from adapters.base import Adapter, Blocked, Fetched, Fetcher, FetchError, cross_check, host_of
 from adapters.registry import Registry, check_source, sha256
 from app.pacing import Pacer
 from app.text.encoding import decode_bytes
+from app.text.normalize import word_count
 
 DEFAULT_LIMIT = 10_000
 
@@ -146,7 +147,6 @@ def run_scrape(
     payload: dict,
     *,
     pacer: Pacer | None = None,
-    politeness: Politeness | None = None,
     limit: int | None = None,
     budget_s: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -155,12 +155,22 @@ def run_scrape(
     url = str(payload.get("url") or "")
     cap = int(payload.get("limit") or limit or DEFAULT_LIMIT)
     budget = float(payload.get("budget_s") or budget_s or 0) or None
-    asked_tier = str(payload.get("politeness") or "") or getattr(politeness, "tier", "") or None
-    if asked_tier is not None and asked_tier not in TIERS:
-        raise ValueError(f"no politeness tier {asked_tier!r}; the tiers are {'/'.join(sorted(TIERS))}")
     walked: set[str] = set()
-    started = time.monotonic()
+    pace = pacer or Pacer()
+    started = float(pace.clock())
+
+    def polite(host: str) -> None:
+        if not host:
+            return  # a url with no host is the probe's problem, not a site the ledger knows
+        polite_request(pace, host, sleep)
+
+    # The chapter list is a request to the site like any other, and the one that used to slip
+    # past the pacer: it landed with no gap at all after the previous chapter.
+    probe_host = host_of(url)
+    polite(probe_host)
     pr = adapter.probe(fetch, url)
+    if probe_host:
+        walked.add(probe_host)
     body: dict[str, Any] = {
         "novel_id": payload.get("novel_id"),
         "source_url": pr.meta.source_url,
@@ -176,42 +186,52 @@ def run_scrape(
         },
         "chapters": [],
     }
-    pace = pacer or Pacer(politeness or TIERS[asked_tier or "safe"])
-
-    def polite(host: str) -> None:
-        pace.floor(host, asked_tier)
-        walked.add(host)
-        polite_request(pace, host, sleep)
 
     if pr.bulk_links and str(payload.get("mode", "bulk")) == "bulk":
         body["mode"] = "bulk"
-        for host in sorted({host_of(link.url) for link in pr.bulk_links}):
-            polite(host)
+        # The file comes from one of these hosts and nobody knows which until it arrives, so the
+        # visit waits the longest debt among them and then charges only the host that answered.
+        hosts = {host_of(url), *(host_of(link.url) for link in pr.bulk_links)}
+        wait = max((pace.owed(host) for host in hosts), default=0.0)
+        if wait > 0:
+            sleep(wait)
         bulk = adapter.bulk(fetch, pr.meta)
+        served = host_of(str(bulk.url))
+        if served:
+            pace.settle(served)
+            walked.add(served)
         body["bulk_b64"] = base64.b64encode(bulk.raw).decode()
-        for ch in adapter.bulk_chapters(bulk):
+        chs = adapter.bulk_chapters(bulk)
+        for ch in chs:
             body["chapters"].append(chapter_json(ch))
+        if chs:
+            # The next ask to any of these hosts should be shaped by the chapters this book
+            # actually weighs, not by the nominal chapter — whichever host served the file.
+            average = sum(word_count(ch.text) for ch in chs) // len(chs)
+            for host in sorted(walked):
+                pace.note_words(host, average)
     else:
         body["mode"] = "chapters"
         wanted = payload.get("chapters")
         refs = [r for r in pr.numbered if wanted is None or r.number in wanted]
         for ref in refs[:cap]:
             host = host_of(ref.url)
-            pace.floor(host, asked_tier)
-            walked.add(host)
-            wait = pace.wait_seconds(host)
-            if (
-                budget is not None
-                and body["chapters"]
-                and wait != float("inf")
-                and time.monotonic() - started + wait + FETCH_GRACE_S > budget
-            ):
+            room = None
+            if budget is not None and body["chapters"]:
+                room = budget - (float(pace.clock()) - started) - FETCH_GRACE_S
+            wait = pace.reserve_if(host, by=room) if room is not None else pace.reserve(host)
+            if wait < 0:
                 body["meta"]["visit_stopped"] = (
                     f"time budget {budget:.0f}s: fetched {len(body['chapters'])} of {min(cap, len(refs))} pages this visit"
                 )
                 break
-            polite(host)
-            body["chapters"].append(chapter_json(adapter.chapter(fetch, ref), raw=True))
+            if wait > 0:
+                sleep(wait)
+            pace.record_sent(host)
+            walked.add(host)
+            ch = adapter.chapter(fetch, ref)
+            pace.note_words(host, word_count(ch.text))
+            body["chapters"].append(chapter_json(ch, raw=True))
     body["pacing"] = pacing_for(pace, url, walked)
     return body
 
@@ -249,14 +269,11 @@ _SKIP_EXT = (
 
 
 def polite_request(pace: Pacer, host: str, sleep: Callable[[float], None] = time.sleep) -> None:
-    """Wait the tier's interval, then count the request."""
-    if pace.domain(host).seen_before:
-        wait = pace.wait_seconds(host)
-        if wait == float("inf"):
-            raise Blocked(f"https://{host}/", None, f"{host} is paced out (blocked tier)")
-        if wait > 0:
-            sleep(wait)
-    pace.record_request(host)
+    """Claim this host's slot, wait for it, and go."""
+    wait = pace.reserve(host)
+    if wait > 0:
+        sleep(wait)
+    pace.record_sent(host)
 
 
 def page_links(html: str, base: str) -> list[str]:
@@ -303,19 +320,14 @@ def collect_evidence(
     *,
     limit: int = EVIDENCE_PAGES,
     pacer: Pacer | None = None,
-    politeness: Politeness | None = None,
-    tier: str | None = None,
     budget_s: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
     """Fetch the handful of pages an adapter has to be written against, without an adapter."""
     if not seed_url:
         raise ValueError("collect_evidence needs a url")
-    wanted = str(tier or "").strip().lower() or None
-    if wanted and wanted not in TIERS:
-        raise ValueError(f"no politeness tier {wanted!r}; the tiers are {'/'.join(sorted(TIERS))}")
-    pace = pacer or Pacer(politeness or TIERS[wanted or "safe"])
-    started = time.monotonic()
+    pace = pacer or Pacer()
+    started = float(pace.clock())
     prefix_q: list[tuple[str, int]] = []
     other_q: list[tuple[str, int]] = []
     prefix_q.append((seed_url, 0))
@@ -340,17 +352,17 @@ def collect_evidence(
         tried.add(url)
         attempts += 1
         host = host_of(url)
-        if wanted and host not in pace.state:
-            pace.domain(host, wanted)
-        if pace.domain(host).blocked:
-            stopped = f"{host} is paced out (blocked tier): fetched {len(pages)} page(s)"
-            break
-        wait = pace.wait_seconds(host)
-        owed = 0.0 if not pace.domain(host).seen_before else wait
-        if budget_s and pages and wait != float("inf") and time.monotonic() - started + owed + FETCH_GRACE_S > budget_s:
-            stopped = f"time budget {budget_s:.0f}s: fetched {len(pages)} page(s)"
-            break
-        polite_request(pace, host, sleep)
+        if host:
+            room = None
+            if budget_s and pages:
+                room = budget_s - (float(pace.clock()) - started) - FETCH_GRACE_S
+            wait = pace.reserve_if(host, by=room) if room is not None else pace.reserve(host)
+            if wait < 0:
+                stopped = f"time budget {budget_s:.0f}s: fetched {len(pages)} page(s)"
+                break
+            if wait > 0:
+                sleep(wait)
+            pace.record_sent(host)
         try:
             got = fetch.fetch(url)
         except Blocked as e:
@@ -398,6 +410,8 @@ def collect_evidence(
                 "raw_b64": base64.b64encode(got.body).decode(),
             }
         )
+        if host:
+            pace.note_words(host, word_count(text))
         if depth < 2:
             for link in page_links(text, url):
                 if _same_prefix(link, seed_url):
@@ -416,7 +430,6 @@ def collect_evidence(
             "collected_utc": time.time(),
         },
         "pacing": pacing_for(pace, url, {host_of(str(p.get("url") or "")) for p in pages if p.get("url")}),
-        "tier": wanted or pace.politeness.tier,
         "pacing_all": pace.to_dict(),
     }
 
@@ -507,10 +520,6 @@ def accept_adapter(
                 "once the guest can drive one.",
             )
         )
-
-    tier = str(getattr(adapter.politeness, "tier", "") or "")
-    if tier not in TIERS:
-        findings.append(_finding("politeness", f"tier {tier!r} is not one of {sorted(TIERS)}"))
 
     pr = None
     try:
@@ -641,7 +650,6 @@ def accept_adapter(
         "site_id": adapter.site_id,
         "adapter_version": adapter.adapter_version,
         "hosts": list(adapter.hosts),
-        "politeness": tier,
         "digest": sha256(source),
         "probe": None if pr is None else probe_summary(pr, adapter),
         "samples": samples,

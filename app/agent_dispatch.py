@@ -25,6 +25,7 @@ ROUTER_SETTLE_S = 20.0
 ROUTER_POLL_S = 0.4
 
 ROUTER_RETRY_S = 60.0
+BOX_FULL_RETRY_S = 60.0
 
 NO_ROUTER_INSTALLED = ("", "none", "invalid")
 
@@ -87,21 +88,42 @@ def dispatch(
         tools=tools,
     )
 
-    _, path = store.put_text("agent_jobs", int(job.novel_id or 0), json.dumps(payload, ensure_ascii=False, indent=1))
-    repo.record_agent_dispatch(
-        db,
-        job_id=payload["job_id"],
-        role=role,
-        novel_id=job.novel_id,
-        chapter_id=job.chapter_id,
-        revision_id=job.revision_id,
-        library_digest=job.library_digest,
-        job_path=path,
-        queue_job_id=queue_job_id,
-    )
+    text = json.dumps(payload, ensure_ascii=False, indent=1)
+    # The path is known before the file is written, so the slot can be claimed first and the
+    # file stored only once the claim exists: a full box must not litter the store on every retry.
+    digest = store.digest(text.encode("utf-8"))
+    path = str(store.path_for("agent_jobs", int(job.novel_id or 0), digest, "md"))
+    limit = float(provider.get("agent_timeout_s") or 0) or translate_contract.DEFAULT_TIMEOUT_S
+    room = int(provider.get("agent_concurrency") or translate_contract.DEFAULT_CONCURRENCY)
+    # The count and the record are one transaction, so two loops never both see the last free slot.
+    with db.write_transaction():
+        busy = len(repo.runs_in_flight(db, limit))
+        if busy >= max(1, room):
+            return {
+                "ok": True,
+                "wait_s": BOX_FULL_RETRY_S,
+                "waiting": f"the box is running {busy} agent run(s) of {room} allowed",
+            }
+        repo.record_agent_dispatch(
+            db,
+            job_id=payload["job_id"],
+            role=role,
+            novel_id=job.novel_id,
+            chapter_id=job.chapter_id,
+            revision_id=job.revision_id,
+            library_digest=job.library_digest,
+            job_path=path,
+            queue_job_id=queue_job_id,
+        )
+    try:
+        store.put_text("agent_jobs", int(job.novel_id or 0), text)
+    except OSError as e:
+        repo.finish_agent_run(db, payload["job_id"], state="refused", reason=str(e)[:400])
+        db.event("agent", f"{role} job file was not stored: {e}", job.novel_id, job.chapter_id)
+        return {"ok": False, "park": True, "reason": f"agent job file: {e}"[:400]}
     try:
         push_router(db, vm, provider, resolver=resolver)
-        out = vm.dispatch_translate(payload, timeout_s=float(payload["timeout_s"]))
+        out = vm.dispatch_translate(payload)
     except NoRouter as e:
         repo.finish_agent_run(db, payload["job_id"], state="refused", reason=str(e))
         db.event("agent", f"{role}: {e}", job.novel_id, job.chapter_id)
@@ -134,7 +156,7 @@ def dispatch(
     silent = state in ("unsubmitted", "failed") or out.get("submitted") is False
     return {
         "ok": True,
-        "requeue": silent,
+        "wait_s": BOX_FULL_RETRY_S if silent else None,
         "waiting": f"{role} run {payload['job_id'][:12]} came back {state or 'without a state'}" if silent else None,
         "status": f"{role}: dispatched ({payload['job_id'][:12]})" + (", no answer promised" if silent else ""),
         "job_id": payload["job_id"],

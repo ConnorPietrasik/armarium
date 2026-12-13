@@ -163,7 +163,7 @@ async function purgeNovel(id, title) {
     `${mb} MB gone: ${s.chapters} chapter(s), ${s.store_files} stored object(s) (${byKind || "nothing in the store"}),`,
     `plus ${s.library_files} library file(s) — the cast cards, which are hand-written and exist nowhere else.`,
     "",
-    "Kept: the site's adapter and the site's politeness wait. Un-archiving cannot bring this back.",
+    "Kept: the site's adapter and the site's pacing ledger. Un-archiving cannot bring this back.",
     "",
     "Type the novel's id to confirm.",
   ].join("\n");
@@ -661,10 +661,12 @@ async function ops() {
   const [q, allow, settings] = await Promise.all([api("/api/queue"), api("/api/allowlist"), api("/api/settings")]);
   const counts = q.counts || {};
   const beat = q.worker_age_s === null || q.worker_age_s === undefined
-    ? h("span", { class: "err" }, "no queue loop has reported a heartbeat")
-    : q.worker_age_s > 120
-      ? h("span", { class: "err" }, `queue loop last passed ${Math.round(q.worker_age_s)}s ago — it is stopped`)
-      : h("span", { class: "muted small" }, `queue loop last passed ${Math.round(q.worker_age_s)}s ago`);
+    ? h("span", { class: "muted small" }, "no queue loop has reported a heartbeat")
+    : q.worker_loops < q.worker_expected
+      ? h("span", { class: "err" }, `${q.worker_loops} of ${q.worker_expected} queue loops are reporting`)
+      : q.worker_age_s > q.worker_stale_s
+        ? h("span", { class: "err" }, `queue loop last passed ${Math.round(q.worker_age_s)}s ago — it is stopped`)
+        : h("span", { class: "muted small" }, `queue loop last passed ${Math.round(q.worker_age_s)}s ago`);
 
   const prov = settings.provider || {};
   const f = {
@@ -672,11 +674,6 @@ async function ops() {
     model: h("input", { value: prov.model || "", size: 18 }),
     api_key_env: h("input", { value: prov.api_key_env || "ARMARIUM_LLM_API_KEY", size: 22 }),
     fix_rounds: h("input", { value: settings.fix_rounds ?? 4, size: 4, type: "number" }),
-    politeness_tier: h("select", {}, ["safe", "grey", "black"].map((t) => {
-      const o = h("option", { value: t }, t);
-      if ((settings.politeness_tier || "safe") === t) o.selected = true;
-      return o;
-    })),
     site_gap: h("input", { value: settings.site_request_gap_s ?? 240, size: 6, type: "number" }),
     scrape_batch: h("input", { value: settings.scrape_batch ?? 25, size: 6, type: "number" }),
     visit_budget: h("input", { value: settings.scrape_visit_budget_s ?? 420, size: 6, type: "number" }),
@@ -733,7 +730,6 @@ async function ops() {
         h("div", {}, "timeout s (0 = none)"), f.timeout_s,
         h("div", {}, "role models"), h("div", { class: "row" }, f.role_models),
         h("div", {}, "fix rounds"), f.fix_rounds,
-        h("div", {}, "politeness"), f.politeness_tier,
         h("div", {}, "site gap s"), f.site_gap,
         h("div", {}, "pages per visit"), f.scrape_batch,
         h("div", {}, "visit budget s"), f.visit_budget),
@@ -746,7 +742,7 @@ async function ops() {
                           max_output_tokens: Number(f.max_output.value) || null,
                           roles: roleModels(f),
                           timeout_s: Number(f.timeout_s.value) || 0 },
-              fix_rounds: Number(f.fix_rounds.value), politeness_tier: f.politeness_tier.value,
+              fix_rounds: Number(f.fix_rounds.value),
               site_request_gap_s: Number(f.site_gap.value) || 0,
               scrape_batch: Number(f.scrape_batch.value) || 0,
               scrape_visit_budget_s: Number(f.visit_budget.value) || 0 } });

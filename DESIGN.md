@@ -12,7 +12,7 @@ The app doesn’t require any authentication - it’s fronted with authelia.
 
 The key decision here is to separate it into a scraper VM and the app process doing everything else. The agents run in the VM - the app dispatches work to it and ingests what comes back.
 
-The app is a host process under systemd (`deploy/systemd/armarium.service`, `User=armarium`, running out of `/opt/armarium-repo`), not a container — the shape Servitor deploys in. Whether that should change is open; `deploy/portcullis/RUNBOOK.md` is the note arguing for it.
+The app is three host processes under systemd (`deploy/systemd/armarium@.service` instantiated as `ui`, `submit` and `worker`; `User=armarium`, running out of `/opt/armarium-repo`), not a container — the shape Servitor deploys in. Whether that should change is open; `deploy/portcullis/RUNBOOK.md` is the note arguing for it.
 
 ```
 
@@ -51,7 +51,7 @@ The three keys:
 
 * ARMARIUM_EDGE_KEY for the browser-facing UI endpoints. Traefik-injected into the armarium-edge middleware header X-Armarium-Edge-Key and re-verified in the app on every route including SSE streams.
 * ARMARIUM_SUBMIT_TOKEN authenticates both machine directions: the VM verifies it on its dispatch endpoint (app → VM), the app verifies it on its submit endpoint (VM → app), constant-time compare, and it grants neither model nor panel access.
-* OMNISSIAH_API_KEY (== LLM_API_KEY value) authenticates LLM calls from both the app and the scraper VM, via the llm.pietrasik.top fallback router.
+* ARMARIUM_LLM_API_KEY (the panel's LLM_API_KEY value) authenticates LLM calls from both the app and the scraper VM, via the llm.pietrasik.top fallback router.
 
 ## Trust boundaries
 
@@ -68,7 +68,7 @@ The three keys:
 
 ## Components
 
-* app/ - one unprivileged process (`python -m app.main --role all`): the UI/API listener, the machine submit listener and the queue loop, plus every worker handler (scrape dispatch, translate, review, fix, library, poll), the annotation store and the doctor. The chapter roles are not code paths in here - they are `pi` runs in the guest; what runs in the app is the dispatch, the byte checks on what comes back, and the only writer of the database, the store and the library files.
+* app/ - unprivileged processes (`python -m app.main --role ui|submit|worker`): the UI/API listener, the machine submit listener, and the queue loops with every worker handler (scrape dispatch, translate, review, fix, library, poll), the annotation store and the doctor. The chapter roles are not code paths in here - they are `pi` runs in the guest; what runs in the app is the dispatch, the byte checks on what comes back, and the only writer of the database, the store and the library files.
 * static/ - the SPA. Vanilla JS, no build step, served by the app on the same port.
 * adapters/ - only the contract (`base.py`), the run-time loader and its safety boundary (`registry.py`), and the two reference shapes shipped to the drafter. **No site adapter lives in git** (`app/adapters_runtime.py`): adapters are stored objects + table rows + a materialised directory, pushed to the guest by digest.
 * agent-config/ - the role table (`roles.json`) and the role briefs (`roles/*.md`) shipped read-only into the image at `/opt/armarium/agent-config`. These are the prompt contracts: translator, reviewer, fixer, librarian, adapter_drafter, adapter_reviewer. A brief change reaches a running guest only through an image rebuild.
@@ -85,7 +85,7 @@ The guest build script will output its result (root disk + kernel and initrd - G
 SQLite:
 
 ```sql
-create table novels (id, url, title, author, synopsis, status, complete, state, progress, created_at, last_poll, error, source_lang, target_lang, politeness_tier, fix_rounds, tokens_in, tokens_out, adapter_id, bulk_path, bulk_sha256, bulk_bytes, last_read_number);
+create table novels (id, url, title, author, synopsis, status, complete, state, progress, created_at, last_poll, error, source_lang, target_lang, fix_rounds, tokens_in, tokens_out, adapter_id, bulk_path, bulk_sha256, bulk_bytes, last_read_number, library_path, archived);
 create table chapters (id, novel_id, number, kind, title, state, failure_reason, current_translation, current_revision, url, adapter_id, content_hash, word_count);
 create table chapter_revisions (id, chapter_id, created_at, raw_html_path, extracted_text_path, content_hash, fetch_metadata_json, adapter_version);
 create table translations (id, chapter_id, revision_id, created_at, model, prompt_version, target_path, completeness_ratio, reviewer_verdict_json, fix_rounds_used, tokens_in, tokens_out, status);
@@ -123,12 +123,14 @@ Text is small: a few thousand chapters will be a few hundred megabytes. The fat 
 
 ## Sizing
 
-Armarium's guest is sized by `ARMARIUM_GUEST_RAM_MB`. The agent's own cgroup ceiling is a
+Armarium's guest is sized by `deploy/guest/pins.json` — one profile. The agent's own cgroup ceiling is a
 build-time drop-in, `/etc/systemd/system/armarium-agent.service.d/30-memory.conf`, sized as the guest's RAM
-minus about a gigabyte - so `agent_concurrency` in the UI, `ARMARIUM_GUEST_CONCURRENCY` in the image, and the
-memory that actually backs them are three numbers that all have to move together.
+minus about a gigabyte. That ceiling covers the whole `armarium-agent.service`, so it is shared: with
+`agent_concurrency` at 2 each `pi` run gets half of it. `agent_concurrency` in the UI, `ARMARIUM_GUEST_CONCURRENCY`
+in the image and that ceiling are three numbers that all have to move together — raising the concurrency
+without the memory is a run the OOM killer takes, which is a chapter that costs money twice.
 
-Armarium guest sizing recommendation: 8 vCPU, 8 GB initial memory with a 32 GB ceiling, 40 GB root qcow2 image and a 100 GB state disk at /models/armarium/disks/armarium-state.raw.
+Armarium guest sizing recommendation: 8 vCPU, 16 GB memory, 32 GB root qcow2 image and a 100 GB state disk at /models/armarium/disks/armarium-state.raw — the pins.json profile.
 
 ## Pipeline
 
@@ -138,15 +140,21 @@ Chapter states: discovered -> fetched -> extracted -> queued -> translating -> r
 
 The DB is the job queue: workers poll the jobs table and claim a row atomically. This is crash-safe.
 
+Fetching and translating are separate *purposes* (`--purpose scrape|agent`), because they block on different things: a fetch waits on a novel site for the length of a visit, and an agent role waits on a `pi` run. `--role worker` runs several of each side by side (`ARMARIUM_SCRAPE_LOOPS`, `ARMARIUM_AGENT_LOOPS`, two apiece), each on its own connection, so a scrape no longer holds a translation and two novels on two sites are in flight at once. Two novels on the *same* site do not fetch at once: the app's site ledger (`site_request_gap_s`) puts a job back when its site was asked recently — in every worker, this process or another — and within one process the loops additionally gate a site between themselves, so a loop never waits with a job it could have put back. They are also separate processes when you want them so - one `--role worker --purpose scrape` per loop - and then the database and the site ledger are what they share; the in-process site gate does not cross processes, the ledger does. A loop renews its own claims while it works, so a second loop's stale sweep cannot hand out a job that is still running. A loop that starts only takes back the claims whose owner process is provably gone, so two worker processes on one host never hand each other's in-flight job back either. Each worker process also registers the loops it is about to run, and the doctor and the panel expect exactly those halves — a box split into per-purpose processes is never reported as missing the half it does not run.
+
 Throughput target: Armarium must keep ahead of the reader’s consumption rate. Being blocked by a site is worse than being slow.
 
-A 3k word chapter = 8-10 minutes of reading => 6 chapters/hour of translation throughput is enough. Scraping at 30-90 seconds per chapter serially will yield 40-120 chapters/hour per site. So translation will never be the bottleneck but scraping is.
+A 3k word chapter = 8-10 minutes of reading => 6 chapters/hour of translation throughput is enough. Scraping at 30-90 seconds per chapter serially would yield 40-120 chapters/hour per site, but the pace below is deliberately slower than that — a gap shaped like a reader's is what keeps a site from blocking us, and being blocked costs more than the hours it saves. At roughly 30 chapters/hour scraping still outruns the reader several times over. So translation will never be the bottleneck but scraping is.
 
-Politeness defaults per domain: serial, exactly one in-flight request at a time, one cookie jar per site, one fixed UA and headers fingerprint per site.
+There is one pace, not three to choose from. Once the gap is the reading time of the chapter that was just fetched there is nothing left to pick between, only how long someone takes over it — so `Politeness` is a single value at 300 WPM.
 
-* safe is the default tier: 60-180 seconds between requests per domain + jitter, and the first ~20 chapters of any never-before-used domain are fetched with twice the interval; exponential backoff on 403/429/timeouts to 6 hours and then 24 hours (after which the novel is blocked); resuming is a human button.
-* normal: 30-90 seconds between requests per domain
-* aggressive: 10-25 seconds between requests per domain
+The gap is not a fixed timer: it is that reading time scaled and drawn from a log-normal, so a long chapter earns a longer gap and the spacing looks like a person rather than a metronome. `WAIT_SHARE` in `adapters/base.py` is how much of the reading time to wait — a fifth, because waiting the whole reading time per fetch means scraping at reading pace and the library never fills ahead of a binge. `spread` is the log-normal sigma: most gaps land near the scaled reading time and a few run two or three times longer.
+
+The spread matters more than the average. Detection weights regularity over rate — a tight band around the same mean is the tell, and a low coefficient of variation reads as automation whatever the interval. The draw is held inside `band_low`/`band_high` times the base because an unbounded tail can outlast `scrape_visit_budget_s` on its own and end a visit after one chapter.
+
+So a 3k chapter is read in ten minutes and the gap is drawn around two minutes. A site that refuses us (403/429) has the novel marked blocked and its job parked; resuming is a human button.
+
+At that gap a visit fits a couple of chapters inside the 420-second visit budget, and a site may be asked once per `site_request_gap_s`; together that is roughly 30 chapters an hour, against a reading pace of 6. Beating the reader is the only thing the rate has to do.
 
 This is per-domain - different domains on the allowlist are independent and crawling 5 of them simultaneously costs nobody any reputation.
 
@@ -165,7 +173,6 @@ Scrape queue ordering must be in reading order: always lowest unfinished chapter
 * probe(first_chapter_url) -> NovelMeta + chapter links in order
 * chapter(url) -> Chapter(title, number, html|browser_flag)
 * bulk(novel) -> bytes? - the whole novel as a file when the site offers it
-* Politeness settings (intervals, retries)
 * needs_browser flag - JS/bot wall, then the VM will drive a chromium (with uBlock Origin) with a profile which is per-SITE not per-slot
 * extractor tests against generated pages (`test/mocks/synthetic_site.py`), no site and no capture needed
 
@@ -173,9 +180,9 @@ There will be three types of fetch: “plain python http”, “use the scraper 
 
 ### Where an adapter comes from
 
-The door is the agent pipeline, and it has two agents in it: gather the evidence (the pasted URL, the directory it sits in, same-path links — fetched by the guest, under a politeness tier, once per novel) -> draft the module -> automated checks -> **review by a second agent** -> activate, with a bounded revise loop and a park when the rounds run out. The drafter has no fetch tool: it writes selectors against pages the pipeline brought back, which is the only version of this where step three means anything. The reviewer is not ceremony. "The adapter ran" says nothing about whether it parsed: a scraper that quietly keeps page furniture in the body, or treats a chapter title as the first paragraph, produces *plausible text* and every downstream stage will translate it happily. The reviewer is shown the draft and the evidence (probe output, extracted chapters against the pages, the invariants) and answers for the mis-parses that look like prose.
+The door is the agent pipeline, and it has two agents in it: gather the evidence (the pasted URL, the directory it sits in, same-path links — fetched by the guest, once per novel) -> draft the module -> automated checks -> **review by a second agent** -> activate, with a bounded revise loop and a park when the rounds run out. The drafter has no fetch tool: it writes selectors against pages the pipeline brought back, which is the only version of this where step three means anything. The reviewer is not ceremony. "The adapter ran" says nothing about whether it parsed: a scraper that quietly keeps page furniture in the body, or treats a chapter title as the first paragraph, produces *plausible text* and every downstream stage will translate it happily. The reviewer is shown the draft and the evidence (probe output, extracted chapters against the pages, the invariants) and answers for the mis-parses that look like prose.
 
-Automated checks, all required before an adapter becomes active: the contract is satisfied; `adapters/registry.check_source` passes **in the guest as well as in the app**; probe finds the novel the operator named; extraction round-trips through `app.text.split` with monotonic chapter numbers; the page path and the bulk path, if the site has one, agree byte for byte; output sizes are within bounds; the politeness tier is declared rather than defaulted.
+Automated checks, all required before an adapter becomes active: the contract is satisfied; `adapters/registry.check_source` passes **in the guest as well as in the app**; probe finds the novel the operator named; extraction round-trips through `app.text.split` with monotonic chapter numbers; the page path and the bulk path, if the site has one, agree byte for byte; output sizes are within bounds.
 
 The adapter is imported and executed only inside the scraper VM as the agent uid — never in the app's process, and it has no path to the database, the store or the panel. When its chapters start producing anomalies the adapter is quarantined (`state='quarantined'`), which drops it from a running process and from the guest, and the UI shows the provenance (session id, model, timestamp) beside a button to go back to the last good version.
 
@@ -250,7 +257,7 @@ Both kinds are blocking findings.
 * Add novel: user pastes URL and clicks “start scraping”. UI will show a probe: first 5 chapters discovered then a dry-run translation of the first few paragraphs. Only then start a real run.
 * Queue: list of all jobs
 * Status (doctor page): app, VM, firewall state, model router connectivity
-* Settings: pinned translation target (base URL, model, parallelism, run window) with preflight verdict and last probe latency visible; politeness tier per novel
+* Settings: pinned translation target (base URL, model, parallelism, run window) with preflight verdict and last probe latency visible
 * Adapters: list, provenance (Pi session id, model version, timestamp), diff view, pin-to-last-good button
 * Per-novel token counter (input/output tokens)
 

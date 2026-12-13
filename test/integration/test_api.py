@@ -118,6 +118,8 @@ def test_healthz_is_the_one_open_route_because_it_answers_nothing(ui_client):
     r = ui_client.get("/healthz", headers={"x-armarium-edge-key": "", "remote-groups": ""})
     assert r.status_code == 200 and r.json()["ok"] is True
     assert "store_free_gb" in r.json()
+    # update.sh reads the staleness bound from here rather than keeping its own copy of it
+    assert r.json()["worker_stale_s"] > 0
 
 
 def test_sse_stream_is_guarded_and_streams(seeded, ui_client):
@@ -222,7 +224,8 @@ def test_queue_and_reading_position_drive_priority(ui_client, db, seeded):
     assert q["counts"]["ready"] == 1 and len(q["jobs"]) == 1
     assert q["jobs"][0]["chapter_number"] == 1
     assert q["worker_age_s"] is None
-    db.set_setting("worker_heartbeat", {"at": repo.now(), "worker": "host:1:2"})
+    assert q["worker_stale_s"] > 0, "the panel must not keep its own copy of the staleness bound"
+    db.set_setting("worker_heartbeat:agent:1", {"at": repo.now(), "worker": "host:1:2:agent:1", "purpose": "agent"})
     assert float(ui_client.get("/api/queue").json()["worker_age_s"]) < 5
 
     other = ui_client.post("/api/novels", json={"url": "https://shape-a.example/read/42424/", "dispatch": False})
@@ -290,7 +293,7 @@ def test_an_archived_novel_gets_no_new_work(ui_client, seeded, db, store):
     ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": True})
     jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id)
 
-    worker = Worker(db, store, name="archive-gate")
+    worker = Worker(db, store, name="archive-gate", purpose="agent")
     out = worker.tick(max_jobs=1)
     assert out and "archived" in out[0][1], out
     assert jobs.counts(db)["parked"] >= 1, "parked, not failed: un-archiving is meant to be enough"
@@ -312,8 +315,8 @@ def test_settings_never_echo_the_key_and_preflight_reports_the_router(ui_client,
 
 
 def test_settings_put_is_recorded_as_an_event(ui_client, seeded, db):
-    ui_client.put("/api/settings", json={"fix_rounds": 2, "politeness_tier": "normal"})
-    assert db.setting("fix_rounds") == 2 and db.setting("politeness_tier") == "normal"
+    ui_client.put("/api/settings", json={"fix_rounds": 2, "site_request_gap_s": 300})
+    assert db.setting("fix_rounds") == 2 and db.setting("site_request_gap_s") == 300
     assert any(e["type"] == "settings" for e in db.recent_events(10))
 
 

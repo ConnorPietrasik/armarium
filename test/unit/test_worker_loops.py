@@ -1,0 +1,340 @@
+"""The machinery that makes several loops in one queue safe: leases, heartbeats, site gates."""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+from app import jobs, repo
+from app.worker import (
+    HEARTBEAT_KEEP_S,
+    HEARTBEAT_PREFIX,
+    PLAN_PREFIX,
+    PRUNE_AFTER_S,
+    Sites,
+    Worker,
+    _started,
+    drop_plan,
+    expected_beats,
+    expected_loops,
+    heartbeats,
+    owner_alive,
+    prune_heartbeats,
+    record_plan,
+)
+
+
+def _job(db, *, state: str, claimed_by: str | None = None, claimed_at: float | None = None) -> int:
+    return db.insert(
+        "insert into jobs(type, payload_json, state, claimed_by, claimed_at, created_at) values(?,?,?,?,?,?)",
+        ("translate", "{}", state, claimed_by, claimed_at, 0.0),
+    )
+
+
+def _claimed_at(db, job_id: int) -> float:
+    row = db.conn.execute("select claimed_at from jobs where id = ?", (job_id,)).fetchone()
+    return float(row["claimed_at"] or 0.0)
+
+
+def test_renew_claims_only_touches_this_workers_live_claims(db):
+    mine = _job(db, state="claimed", claimed_by="w1", claimed_at=1.0)
+    theirs = _job(db, state="claimed", claimed_by="w2", claimed_at=1.0)
+    done = _job(db, state="done", claimed_by="w1", claimed_at=1.0)
+
+    assert jobs.renew_claims(db, "w1", ts=500.0) == 1
+
+    assert _claimed_at(db, mine) == 500.0
+    assert _claimed_at(db, theirs) == 1.0, "another worker's claim is not this worker's to renew"
+    assert _claimed_at(db, done) == 1.0, "a finished job is not claimed at all"
+
+
+def test_a_lease_renewal_refreshes_the_claim_and_beats_only_while_busy(db, store):
+    """An idle loop is beaten by the loop itself; the keeper's beat is for the job in hand."""
+    worker = Worker(db=db, store=store, name="host:1:2:agent:1", purpose="agent")
+    jid = _job(db, state="claimed", claimed_by="host:1:2:agent:1", claimed_at=1.0)
+
+    worker._renew_lease()
+
+    assert _claimed_at(db, jid) > 1.0
+    assert db.setting(worker.beat_key) is None
+
+    worker._busy = {"job": jid, "type": "translate", "started_at": repo.now()}
+    worker._renew_lease()
+
+    beat = db.setting(worker.beat_key)
+    assert beat and beat["purpose"] == "agent" and beat["worker"] == "host:1:2:agent:1"
+    assert beat["job"] == jid and beat["busy_s"] >= 0, "a beat during a job says which job and how long"
+
+
+def test_the_busy_beat_carries_the_job(db, store):
+    worker = Worker(db=db, store=store, name="host:9:9:scrape:2", purpose="scrape", slot=2)
+    worker._busy = {"job": 7, "type": "scrape", "started_at": repo.now() - 30.0}
+
+    worker.heartbeat()
+
+    beat = db.setting(worker.beat_key)
+    assert beat["job"] == 7 and 29 <= beat["busy_s"] <= 31, beat
+
+
+def test_two_processes_on_one_slot_are_two_beats(db, store):
+    """Keyed by slot alone, a second process on the same slot would write over the first's beat:
+    a dead process stops being reported the moment a sibling beats under its name. The process is
+    part of the key."""
+    a = Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape", owner="host:1")
+    b = Worker(db=db, store=store, name="host:2:2:scrape:1", purpose="scrape", owner="host:2")
+    a.heartbeat()
+    b.heartbeat()
+
+    beats = heartbeats(db)
+    assert set(beats) == {"host:1:scrape:1", "host:2:scrape:1"}, beats
+    assert beats["host:2:scrape:1"]["worker"] == "host:2:2:scrape:1"
+
+
+def test_a_clean_stop_takes_its_beat_with_it(db, store):
+    """A restart is not a death: the leaving process removes its own beat, so the doctor does not
+    spend two minutes reporting a process that left on purpose."""
+    Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape", owner="host:1").run(once=True)
+    assert heartbeats(db) == {}
+
+
+def test_beats_of_slots_that_stopped_being_run_are_pruned(db, store):
+    db.set_setting(HEARTBEAT_PREFIX + "scrape:2", {"at": repo.now() - PRUNE_AFTER_S - 10, "purpose": "scrape"})
+    db.set_setting(HEARTBEAT_PREFIX + "scrape:1", {"at": repo.now(), "purpose": "scrape"})
+
+    assert prune_heartbeats(db) == 1
+
+    beats = heartbeats(db)
+    assert set(beats) == {"scrape:1"}, "a live loop's beat is never pruned"
+
+
+def test_a_dead_loop_is_still_reported_after_it_goes_stale(db, store):
+    """Pruning must wait well past the stale bound. At the same age the dead loop is deleted at the
+    moment it would have been reported, so the doctor's verdict clears itself and nobody is told."""
+    assert PRUNE_AFTER_S > HEARTBEAT_KEEP_S * 4
+    db.set_setting(HEARTBEAT_PREFIX + "scrape:2", {"at": repo.now() - HEARTBEAT_KEEP_S - 10, "purpose": "scrape"})
+
+    assert prune_heartbeats(db) == 0, "stale is not gone: the doctor still has something to say"
+    assert "scrape:2" in heartbeats(db)
+
+
+def test_a_split_box_is_expected_to_have_only_the_halves_it_runs(db, store):
+    """The doctor and the panel read the expectation from what the worker processes registered, not
+    from the environment: a box split into `--purpose` processes must not be reported as missing
+    the half it deliberately does not run."""
+    record_plan(db, "host:1:1", {"scrape": 2})
+    record_plan(db, "host:1:2", {"agent": 3})
+    assert expected_loops(db) == {"scrape": 2, "agent": 3}
+
+    record_plan(db, "host:3:3", {"scrape": 1})
+    assert expected_loops(db) == {"scrape": 3, "agent": 3}, "two processes on one purpose run three loops between them"
+    drop_plan(db, "host:3:3")
+
+    drop_plan(db, "host:1:1")
+    assert expected_loops(db) == {"agent": 3}, "a stopped half is no longer expected"
+    assert expected_loops(db, fallback={"scrape": 2, "agent": 2}) == {"agent": 3}, "registrations win over the environment"
+
+    drop_plan(db, "host:1:2")
+    assert expected_loops(db, fallback={"scrape": 2, "agent": 2}) == {
+        "scrape": 2,
+        "agent": 2,
+    }, "nothing registered: the environment stands in"
+
+
+def test_expected_beats_name_the_process_that_registered_them(db, store):
+    record_plan(db, "host:1:1", {"scrape": 2})
+    assert expected_beats(db) == {"host:1:1:scrape:1", "host:1:1:scrape:2"}
+    assert expected_beats(db, {"agent": 1}) == {"host:1:1:scrape:1", "host:1:1:scrape:2"}, (
+        "registrations win over the environment"
+    )
+    drop_plan(db, "host:1:1")
+    assert expected_beats(db, {"agent": 1}) == {"agent:1"}, "nothing registered: the environment stands in, nameless"
+
+
+def test_a_stale_plan_is_pruned_like_a_stale_beat(db, store):
+    db.set_setting(PLAN_PREFIX + "host:1:1", {"at": repo.now() - PRUNE_AFTER_S - 10, "loops": {"scrape": 2}})
+    db.set_setting(PLAN_PREFIX + "host:1:2", {"at": repo.now(), "loops": {"agent": 1}})
+
+    assert prune_heartbeats(db) == 1
+    assert expected_loops(db) == {"agent": 1}
+
+
+def test_a_garbled_plan_is_pruned_at_once(db, store):
+    db.set_setting(PLAN_PREFIX + "host:1:1", "not a plan")
+    db.set_setting(PLAN_PREFIX + "host:1:2", {"at": repo.now(), "loops": {"scrape": "many"}})
+
+    assert prune_heartbeats(db) == 1, "the string goes at once; the bad `loops` is merely ignored"
+    assert expected_loops(db) == {}
+
+
+def test_a_loop_asked_to_stop_claims_no_more_work(db, store):
+    """`ask_to_stop` has to hold for the rest of the tick, or a shutdown that arrives mid-tick still
+    starts up to `max_jobs` more jobs — one of which can outlast the unit's stop window."""
+    for _ in range(6):
+        _job(db, state="ready")
+    seen: list[int] = []
+
+    class StopAfterOne(Worker):
+        def handle(self, job):
+            seen.append(job.id)
+            self.ask_to_stop()
+            return {"ok": True, "status": "x", "closed": True}
+
+    StopAfterOne(db=db, store=store, name="host:1:2:agent:1", purpose="agent").tick(max_jobs=8)
+
+    assert len(seen) == 1, f"the loop kept claiming after being told to stop: {len(seen)} jobs"
+
+
+def test_a_beating_loop_prunes_now_and_then_every_so_often(db, store):
+    worker = Worker(db=db, store=store, name="w-prunes", purpose="agent")
+    db.set_setting(HEARTBEAT_PREFIX + "agent:9", {"at": 1.0, "purpose": "agent"})
+
+    worker.heartbeat()
+    assert db.setting(HEARTBEAT_PREFIX + "agent:9") is None
+
+    worker._beats = 2
+    db.set_setting(HEARTBEAT_PREFIX + "agent:8", {"at": 1.0, "purpose": "agent"})
+    worker.heartbeat()
+    assert db.setting(HEARTBEAT_PREFIX + "agent:8") is not None, "every beat sweeping is writes for nothing"
+
+
+def test_the_keeper_thread_renews_while_the_loop_runs(db, store):
+    worker = Worker(db=db, store=store, name="w-keeper", purpose="scrape")
+    jid = _job(db, state="claimed", claimed_by="w-keeper", claimed_at=1.0)
+    stop = threading.Event()
+    thread = threading.Thread(target=worker._keep_claims, args=(4.0, stop), daemon=True)
+    thread.start()
+    try:
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end and _claimed_at(db, jid) <= 1.0:
+            time.sleep(0.1)
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
+    assert _claimed_at(db, jid) > 1.0, "the keeper never renewed the claim"
+
+
+def test_two_loops_of_one_purpose_keep_their_own_heartbeat(db, store):
+    """Keyed by purpose alone, a dead loop would hide behind its sibling's beat."""
+    a = Worker(db=db, store=store, name="host:1:2:scrape:1", purpose="scrape", slot=1)
+    b = Worker(db=db, store=store, name="host:1:2:scrape:2", purpose="scrape", slot=2)
+
+    a.heartbeat()
+    b.heartbeat()
+
+    beats = heartbeats(db)
+    assert set(beats) == {n.removeprefix(HEARTBEAT_PREFIX) for n in (a.beat_key, b.beat_key)}
+    assert all(v["purpose"] == "scrape" for v in beats.values())
+
+
+def _dead_pid() -> int:
+    """A pid that is gone for good: a child, spawned and reaped."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
+def test_a_restarted_loop_takes_back_only_claims_whose_owner_is_gone(db, store):
+    """The slot is the key, but a sibling process on the same slot is not gone: only the dead
+    predecessor's claims come back, so two worker processes on one host never hand each
+    other's in-flight job back and fetch the same site beside each other."""
+    host = socket.gethostname()
+    gone = _dead_pid()
+    old = Worker(db=db, store=store, name=f"{host}:{gone}:9:scrape:1", purpose="scrape")
+    mine = _job(db, state="claimed", claimed_by=f"{host}:{gone}:9:scrape:1", claimed_at=1.0)
+    sibling = _job(db, state="claimed", claimed_by=f"{host}:{os.getpid()}:scrape:1", claimed_at=1.0)
+    other_purpose = _job(db, state="claimed", claimed_by=f"{host}:{gone}:9:agent:1", claimed_at=1.0)
+    other_slot = _job(db, state="claimed", claimed_by=f"{host}:{gone}:9:scrape:2", claimed_at=1.0)
+    other_host = _job(db, state="claimed", claimed_by=f"somebody-else:{gone}:9:scrape:1", claimed_at=1.0)
+
+    assert jobs.release_slot_claims(db, old.claim_pattern, alive=owner_alive) == 1
+
+    for jid in (mine, sibling, other_purpose, other_slot, other_host):
+        row = db.conn.execute("select state, claimed_by from jobs where id = ?", (jid,)).fetchone()
+        assert row["state"] == ("ready" if jid == mine else "claimed"), (jid, row["state"])
+        assert (row["claimed_by"] is None) == (jid == mine), (jid, row["claimed_by"])
+
+
+def test_owner_alive_doubts_keep_the_claim():
+    """Only a provably dead pid releases a claim; anything else waits for the stale sweep."""
+    gone = _dead_pid()
+    assert owner_alive(f"host:{gone}:9:scrape:1") is False
+    assert owner_alive(f"host:{os.getpid()}:scrape:1") is True, "this process is here"
+    assert owner_alive("host:not-a-pid:scrape:1") is True, "unparseable is not proof of death"
+    assert owner_alive("host:with:colons:1:scrape:1") is True, "a name that does not have the shape is doubted, not guessed"
+    assert owner_alive("") is True
+
+
+def test_a_recycled_pid_is_not_the_claimer():
+    """The start time in the claim name is what tells a reused pid from the process that claimed."""
+    started = _started(os.getpid())
+    assert owner_alive(f"host:{os.getpid()}:{started}:scrape:1") is True, "the name's own start time is this process"
+    if started:
+        assert owner_alive(f"host:{os.getpid()}:1:scrape:1") is False, "a live pid under another start time is gone"
+
+
+def test_sites_lets_one_loop_fetch_a_site_at_a_time():
+    sites = Sites()
+    assert sites.take("a.example") is True
+    assert sites.take("a.example") is False, "the second loop puts the job back, it does not fetch beside it"
+    assert sites.take("b.example") is True, "different sites are the case that gains"
+    sites.release("a.example")
+    assert sites.take("a.example") is True
+    sites.release("b.example")
+    sites.release("never-held.example")  # giving back what was never held is not an error
+    assert sites.take("") is False, "a job with no host is not a site gate"
+
+
+# --- the poll schedule -------------------------------------------------------
+
+
+def _polled_ago(db, novel_id: int, seconds: float) -> None:
+    db.conn.execute("update novels set last_poll = ? where id = ?", (repo.now() - seconds, novel_id))
+
+
+def test_a_novel_is_polled_weekly_give_or_take_a_couple_of_days(db):
+    """Weekly, not daily. The chapters a serial published between two polls come in one visit either
+    way, so the only thing weekly saves is the probe that asks — and it saves that a seventh as
+    often. The days either side are what keeps a library's novels from all coming due together."""
+    week, jitter = jobs.POLL_INTERVAL_S, jobs.POLL_JITTER_S
+    assert (week, jitter) == (7 * 24 * 3600, 2 * 24 * 3600)
+
+    now = repo.now()
+    ids = [repo.create_novel(db, f"https://shape-b.example/read/{42000 + i}/", state="up-to-date") for i in range(12)]
+    for i in ids:
+        db.conn.execute("update novels set last_poll = ? where id = ?", (now, i))
+
+    assert jobs.poll_due(db, ts=now + week - jitter - 1) == [], "nothing is due before the shortest week"
+    late = {r["id"] for r in jobs.poll_due(db, ts=now + week + jitter + 1)}
+    assert late == set(ids), "and all of it by the longest"
+
+    when = sorted(jobs.poll_at(repo.get_novel(db, i)) for i in ids)
+    assert len(set(when)) == len(ids), f"every novel came due at the same instant: {when}"
+    assert when[0] < now + week < when[-1], f"the spread is not around a week: {when}"
+
+
+def test_a_novel_with_a_poll_already_queued_is_not_due_again(db, novel):
+    """Otherwise a loop that claims a poll and then takes its time leaves a second one behind for
+    another loop to pick up, and the site is probed twice for one week's worth of chapters."""
+    _polled_ago(db, novel, jobs.POLL_INTERVAL_S + jobs.POLL_JITTER_S + 1)
+    assert [r["id"] for r in jobs.poll_due(db)] == [novel]
+
+    jobs.enqueue(db, "poll", novel_id=novel)
+    assert jobs.poll_due(db) == [], "a poll in the queue is the answer to this one"
+
+    db.write("delete from jobs where type = 'poll'")
+    assert [r["id"] for r in jobs.poll_due(db)] == [novel], "and once it is gone it is due again"
+
+
+def test_a_scrape_loop_queues_the_polls_that_are_due_and_an_agent_loop_does_not(db, store, novel):
+    """Nothing else creates a poll, and an agent loop has nowhere to run one."""
+    _polled_ago(db, novel, jobs.POLL_INTERVAL_S + jobs.POLL_JITTER_S + 1)
+
+    Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent").run(once=True)
+    assert [r["type"] for r in db.conn.execute("select type from jobs")] == [], "an agent loop queued a poll"
+
+    Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape").run(once=True)
+    assert [r["type"] for r in db.conn.execute("select type from jobs")] == ["poll"]

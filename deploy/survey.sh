@@ -82,7 +82,11 @@ kv "qemu-img" "$(has qemu-img)"
 kv "virsh" "$(has virsh)"
 kv "libvirtd active/enabled" "$(systemctl is-active libvirtd 2>/dev/null)/$(systemctl is-enabled libvirtd 2>/dev/null)"
 kv "cpus / memory" "$(nproc) cpus, $(awk '/MemTotal/{printf "%.0f GB", $2/1048576}' /proc/meminfo)"
-kv "mem available" "$(awk '/MemAvailable/{printf "%.1f GB", $2/1048576}' /proc/meminfo)  (the VM wants 8 GB per pins.json; the manifest records what was actually built)"
+PINS_WANTS_GB=""
+if [ -n "$REPO" ] && [ -f "$REPO/deploy/guest/pins.json" ]; then
+  PINS_WANTS_GB="$(python3 -c "import json; print(json.load(open('$REPO/deploy/guest/pins.json'))['ram_mb'] // 1024)" 2>/dev/null || true)"
+fi
+kv "mem available" "$(awk '/MemAvailable/{printf "%.1f GB", $2/1048576}' /proc/meminfo)$( [ -n "$PINS_WANTS_GB" ] && printf '  (the VM wants %s GB per pins.json; the manifest records what was actually built)' "$PINS_WANTS_GB" )"
 
 sec "libvirt default network (this is the guest's DNS; Arch ships it off)"
 if command -v virsh >/dev/null 2>&1; then

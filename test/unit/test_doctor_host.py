@@ -495,19 +495,64 @@ def test_a_unit_without_the_sandbox_or_without_systemd_does_not_fail_a_deploymen
 
 def test_the_doctor_asks_when_the_worker_last_passed(db):
     from app import repo
+    from app.worker import HEARTBEAT_PREFIX
 
-    assert doctor_check_worker(db).state == "warn"
-    db.set_setting("worker_heartbeat", {"at": 1.0, "worker": "host:1:2"})
+    key = HEARTBEAT_PREFIX + "scrape:1"
+    c = doctor_check_worker(db)
+    assert c.state == "warn" and "no queue loop is reporting" in c.detail
+    db.set_setting(key, {"at": 1.0, "worker": "host:1:2:scrape:1", "purpose": "scrape"})
     c = doctor_check_worker(db)
     assert c.state == "warn" and "stopped" in c.detail
-    db.set_setting("worker_heartbeat", {"at": repo.now(), "worker": "host:1:2"})
+    db.set_setting(key, {"at": repo.now(), "worker": "host:1:2:scrape:1", "purpose": "scrape"})
     c = doctor_check_worker(db)
-    assert c.state == "ok" and "host:1:2" in c.detail
+    assert c.state == "ok" and "host:1:2:scrape:1" in c.detail
 
 
-def test_a_non_dict_heartbeat_is_treated_as_none(db):
-    """A setting written by an older app, or by hand, must not raise inside a read-only check."""
-    db.set_setting("worker_heartbeat", "yesterday")
+def test_a_loop_that_never_reported_is_not_hidden_by_its_sibling(db):
+    """Two of four loops beating looks exactly like four beating from the beats alone: the configured
+    count is what the check has to be read against."""
+    from app import repo
+    from app.worker import HEARTBEAT_PREFIX
+
+    db.set_setting(HEARTBEAT_PREFIX + "scrape:1", {"at": repo.now(), "worker": "host:1:2:scrape:1", "purpose": "scrape"})
+    c = doctor_check_worker(db, expect={"scrape": 2, "agent": 1})
+    assert c.state == "warn", c.detail
+    assert "agent:1" in c.detail and "scrape:2" in c.detail, c.detail
+
+    db.set_setting(HEARTBEAT_PREFIX + "scrape:2", {"at": repo.now(), "worker": "host:1:2:scrape:2", "purpose": "scrape"})
+    db.set_setting(HEARTBEAT_PREFIX + "agent:1", {"at": repo.now(), "worker": "host:1:2:agent:1", "purpose": "agent"})
+    assert doctor_check_worker(db, expect={"scrape": 2, "agent": 1}).state == "ok"
+
+
+def test_a_dead_loop_does_not_hide_behind_its_sibling(db):
+    """Two loops of one purpose beat under their own names; one stopping must not stay quiet."""
+    from app import repo
+    from app.worker import HEARTBEAT_PREFIX
+
+    db.set_setting(HEARTBEAT_PREFIX + "scrape:1", {"at": repo.now(), "worker": "host:1:2:scrape:1", "purpose": "scrape"})
+    db.set_setting(HEARTBEAT_PREFIX + "scrape:2", {"at": 1.0, "worker": "host:1:2:scrape:2", "purpose": "scrape"})
+    c = doctor_check_worker(db)
+    assert c.state == "warn", c.detail
+    assert "host:1:2:scrape:2" in c.detail and "host:1:2:scrape:1" in c.detail, c.detail
+
+
+def test_a_job_in_hand_reads_as_working(db):
+    from app import repo
+    from app.worker import HEARTBEAT_PREFIX
+
+    db.set_setting(
+        HEARTBEAT_PREFIX + "scrape:1",
+        {"at": repo.now(), "worker": "host:1:2:scrape:1", "purpose": "scrape", "job": 12, "busy_s": 300},
+    )
+    c = doctor_check_worker(db)
+    assert c.state == "ok" and "job 12 in hand" in c.detail, c.detail
+
+
+def test_a_garbled_heartbeat_is_treated_as_none(db):
+    """A setting written by hand or by an older app must not raise inside a read-only check."""
+    from app.worker import HEARTBEAT_PREFIX
+
+    db.set_setting(HEARTBEAT_PREFIX + "scrape:1", "yesterday")
     assert doctor_check_worker(db).state == "warn"
 
 

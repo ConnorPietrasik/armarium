@@ -28,6 +28,8 @@ _DENIED = (
 )
 
 UNIT = "armarium"
+# One unit template, one instance per process: the panel, the machine listener and the loops.
+ROLES = ("ui", "submit", "worker")
 GUEST_DOMAIN = "armarium-guest"
 GUEST_NETWORK = "default"
 GUEST_IFACE = "virbr0"
@@ -49,24 +51,29 @@ def shell_runner(argv: Sequence[str]) -> tuple[int, str]:
 
 
 def check_systemd_unit(run: Runner, unit: str = UNIT) -> Check:
-    code, out = run(["systemctl", "list-unit-files", f"{unit}.service", "--no-legend", "--no-pager"])
-    if code == -1:
-        return Check("systemd_unit", SKIP, out)
-    if not out.strip():
-        return Check("systemd_unit", FAIL, f"{unit}.service is not installed: run deploy/setup.sh")
-    code, state = run(["systemctl", "is-active", unit])
-    word = state.splitlines()[0].strip() if state else ""
-    if word == "active":
-        code, since = run(["systemctl", "show", unit, "--property=ExecMainStartTimestamp,User", "--value"])
-        return Check(
-            "systemd_unit",
-            OK,
-            f"{unit}.service active ({since.replace(chr(10), ' ')})" if code == 0 else f"{unit}.service active",
-        )
-    if word in ("inactive", "failed"):
-        hint = f" — it exited; read `journalctl -u {unit} -n 50`" if word == "failed" else ""
-        return Check("systemd_unit", FAIL if word == "failed" else WARN, f"{unit}.service is {word}{hint}")
-    return Check("systemd_unit", WARN, f"{unit}.service reports {word!r}")
+    """Every instance of the unit installed and running. One dead role is a failed check."""
+    lines: list[str] = []
+    worst = OK
+    for role in ROLES:
+        name = f"{unit}@{role}"
+        code, out = run(["systemctl", "list-unit-files", f"{name}.service", "--no-legend", "--no-pager"])
+        if code == -1:
+            return Check("systemd_unit", SKIP, out)
+        if not out.strip():
+            return Check("systemd_unit", FAIL, f"{name}.service is not installed: run deploy/setup.sh")
+        code, state = run(["systemctl", "is-active", name])
+        word = state.splitlines()[0].strip() if state else ""
+        if word == "active":
+            code, since = run(["systemctl", "show", name, "--property=ExecMainStartTimestamp", "--value"])
+            lines.append(f"{role} active" + (f" ({since.strip()})" if code == 0 and since.strip() else ""))
+            continue
+        if word == "failed":
+            worst = FAIL
+            lines.append(f"{role} failed — read `journalctl -u {name} -n 50`")
+        else:
+            worst = WARN if worst != FAIL else FAIL
+            lines.append(f"{role} is {word or 'unknown'}")
+    return Check("systemd_unit", worst, "; ".join(lines))
 
 
 def _virsh(run: Runner, *args: str) -> tuple[int, str]:
@@ -384,6 +391,9 @@ def check_ui_edge_rule(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK,
 
 def check_unit_state_paths(run: Runner, cfg: Config, *, unit: str = UNIT) -> Check:
     """Does the installed unit actually grant write access to the paths `.env` names?"""
+    template = f"{unit}@"  # the drop-in is per template; the loops are the process that writes most
+    unit = f"{template}worker"
+    dropin = f"{template}.service.d"
     code, state = run(["systemctl", "is-active", unit])
     if code == -1:
         return Check("unit_state_paths", SKIP, state)
@@ -423,9 +433,9 @@ def check_unit_state_paths(run: Runner, cfg: Config, *, unit: str = UNIT) -> Che
             "unit_state_paths",
             FAIL,
             f"{unit}.service cannot write {'; '.join(missing)} — the drop-in says {granted or '(nothing)'}: "
-            f"re-run deploy/setup.sh, which regenerates {unit}.service.d/state.conf from .env",
+            f"re-run deploy/setup.sh, which regenerates /etc/systemd/system/{dropin}/state.conf from .env",
         )
-    return Check("unit_state_paths", OK, f"{len(want)} state path(s) granted by {unit}.service.d")
+    return Check("unit_state_paths", OK, f"{len(want)} state path(s) granted by {dropin}")
 
 
 def check_vm_boot_unit(run: Runner, unit: str = BOOT_UNIT) -> Check:

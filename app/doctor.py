@@ -70,27 +70,40 @@ def check_healthz(db: DB) -> Check:
     return Check("app_healthz", OK if row and row["n"] == 1 else FAIL, "db answers select 1")
 
 
-WORKER_STALE_S = 120.0
+def check_worker(db: DB, *, expect: dict[str, int] | None = None) -> Check:
+    """Is every queue loop this box is configured to run alive?
 
+    The HTTP server answers happily with nothing running, and a beat that simply stopped arriving is
+    not evidence of anything on its own: one live loop out of four looks exactly like four live
+    loops unless the configured count is what this is read against. The expectation comes from what
+    this box's worker processes registered (`app.worker.expected_beats`); `expect` stands in for a
+    box whose workers have not reported.
+    """
+    from app.worker import HEARTBEAT_KEEP_S, expected_beats, heartbeats
 
-def check_worker(db: DB) -> Check:
-    """Is the queue loop alive? The HTTP server answers happily with nothing running."""
-    beat = db.setting("worker_heartbeat") or {}
-    if not isinstance(beat, dict) or not beat.get("at"):
-        return Check(
-            "worker_loop",
-            WARN,
-            "no heartbeat: no queue loop has run against this database (is `--role all` or `--role worker` actually up?)",
-        )
-    age = repo.now() - float(beat["at"])
-    who = str(beat.get("worker") or "unknown")
-    if age > WORKER_STALE_S:
-        return Check(
-            "worker_loop",
-            WARN,
-            f"{who}: last pass {int(age)}s ago — the loop is stopped, or the process holding it died",
-        )
-    return Check("worker_loop", OK, f"{who}: last pass {int(age)}s ago")
+    beats = heartbeats(db)
+    want = expected_beats(db, expect)
+    missing = sorted(want - beats.keys())
+    if not beats:
+        expected = f" (expected {len(want)})" if want else ""
+        return Check("worker_loop", WARN, f"no queue loop is reporting{expected}: is `--role worker` up?")
+    stale: list[str] = []
+    said: list[str] = []
+    for name in sorted(beats):
+        beat = beats[name]
+        age = repo.now() - float(beat["at"])
+        who = str(beat.get("worker") or name)
+        line = f"{name} ({who}): {int(age)}s"
+        if beat.get("job"):
+            line += f", job {beat['job']} in hand {int(float(beat.get('busy_s') or 0))}s"
+        (stale if age > HEARTBEAT_KEEP_S else said).append(line)
+    if stale or missing:
+        parts = [f"stopped: {'; '.join(stale)}"] if stale else []
+        if missing:
+            parts.append(f"never reported: {', '.join(missing)}")
+        tail = f" — alive: {'; '.join(said)}" if said else ""
+        return Check("worker_loop", WARN, "; ".join(parts) + tail)
+    return Check("worker_loop", OK, "; ".join(said))
 
 
 def check_db_writable(db: DB) -> Check:
@@ -587,7 +600,11 @@ def run(
 
     rep.add_check(check_healthz(db))
     rep.add_check(check_db_writable(db))
-    rep.add_check(check_worker(db))
+    from app.worker import expected_loops
+
+    # Registrations from the live worker processes, with the environment's counts as the stand-in
+    # for a box whose workers have not reported (yet, or past the prune window).
+    rep.add_check(check_worker(db, expect=expected_loops(db, fallback=cfg.loop_counts())))
     rep.add_check(check_store(store, server=not local, prefix=cfg.store_prefix))
     rep.add_check(check_disk(cfg, store, server=not local))
     provider = Provider.from_settings(db.setting("provider") or {})

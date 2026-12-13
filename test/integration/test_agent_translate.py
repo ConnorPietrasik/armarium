@@ -178,7 +178,7 @@ def agents(agent_db, agent_store, novel, vm, submit_server) -> dict:
         store=agent_store,
         vm=VMClient("127.0.0.1", vm.port, "vm-token"),
         submit_url=submit_server.base_url,
-        types=tuple(t for t in Worker.types if t not in ("scrape", "poll")),
+        purpose="agent",
     )
     return {
         "db": agent_db,
@@ -207,6 +207,13 @@ def _good(agents, *roles: str) -> None:
     for role in roles or ("translator",):
         files = {"findings.md": GOOD_FINDINGS} if role == "reviewer" else _draft()
         agents["vm"].pi_script.update(_script(files, role=role))
+
+
+def _let_the_wait_expire(db, type_: str) -> None:
+    """A job the box was told to wait for comes back when `not_before` passes. The test moves the
+    clock instead of the loop: a wait is the mechanism, not the thing under test. Scoped to one job
+    type, so it cannot release a wait another assertion in the same test is relying on."""
+    db.write("update jobs set not_before = null where state = 'ready' and type = ?", (type_,))
 
 
 def _run(agents, *, passes: int = 1) -> list:
@@ -345,8 +352,7 @@ def test_an_endpoint_refusal_is_the_reason_not_a_missing_file(agents):
     """A router that answers 400 makes `pi` exit 0 with nothing written, so the app must quote the 400."""
     agents["vm"].pi_script = _script({})
     agents["vm"].pi_error = (
-        "the endpoint refused the model's call: reasoning_effort: 'medium' is not a level this model's "
-        "chat template takes; model thorough"
+        "the endpoint refused the model's call: reasoning_effort: 'medium' is not a level this model's chat template takes; model thorough"
     )
     out = _run(agents)
     run = repo.get_agent_run(agents["db"], out.jobs[-1]["job_id"])
@@ -512,6 +518,7 @@ def test_a_run_that_never_answers_is_waited_for_and_then_retried(agents):
     assert repo.agent_runs(agents["db"], agents["novel_id"])[0]["state"] == "dispatched"
     assert len(agents["vm"].translate_jobs) == 1
 
+    _let_the_wait_expire(agents["db"], "translate")
     waiting = worker.tick(max_jobs=1)
     assert waiting and waiting[0][1] != "done", waiting
     assert len(agents["vm"].translate_jobs) == 1, "a second tick does not spend a second translation"
@@ -520,6 +527,7 @@ def test_a_run_that_never_answers_is_waited_for_and_then_retried(agents):
     provider = dict(agents["db"].setting("provider") or {})
     provider["agent_timeout_s"] = -1
     agents["db"].set_setting("provider", provider)
+    _let_the_wait_expire(agents["db"], "translate")
     assert worker.tick(max_jobs=1)
     assert len(agents["vm"].translate_jobs) == 2, "past the timeout the chapter is translated again"
     del worker
@@ -688,6 +696,7 @@ def test_a_box_that_keeps_losing_runs_is_parked_rather_than_paid_forever(agents)
 
     for _ in range(8):
         worker.tick()
+        _let_the_wait_expire(agents["db"], "translate")
 
     assert len(agents["vm"].translate_jobs) == 3, "one dispatch plus `agent_redispatch` (2) and no more"
     row = agents["db"].conn.execute("select state, last_error from jobs where type = 'translate'").fetchone()
@@ -714,10 +723,12 @@ def test_the_box_is_allowed_only_as_many_runs_as_it_was_given(agents):
         job_path="nowhere",
     )
 
+    before = agents["store"].used_bytes()
     out = agents["worker"].tick()
 
     assert out and "of 1 allowed" in str(out[0][1]), out
     assert agents["vm"].translate_jobs == [], "a full box got a job anyway"
+    assert agents["store"].used_bytes() == before, "a full box must not litter the store with job files"
     row = agents["db"].conn.execute("select state from jobs where type = 'translate'").fetchone()
     assert row["state"] == "ready", "a full box is a wait, not a failure"
 

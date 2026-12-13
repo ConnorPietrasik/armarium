@@ -66,7 +66,7 @@ sudo deploy/setup.sh             # one-time server prep: packages, the `armarium
 sudo deploy/doctor.sh            # green = ready to start the unit (also runs the host checks in `app/doctor_host.py`)
 ```
 
-`deploy/systemd/armarium.service` runs `python -m app.main --role all`.
+`deploy/systemd/armarium@.service` runs one `python -m app.main --role` per instance: `ui`, `submit` and `worker`.
 
 The app will listen on two ports: the UI and API (that’s the only one Traefik will route), and a machine submit listener, which is never routed and requires machine token in both directions.
 

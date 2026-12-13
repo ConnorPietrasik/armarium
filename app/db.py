@@ -26,7 +26,6 @@ create table if not exists novels (
   error text,
   source_lang text not null default 'zh',
   target_lang text not null default 'en',
-  politeness_tier text not null default 'safe',
   fix_rounds integer not null default 4,
   tokens_in integer not null default 0,
   tokens_out integer not null default 0,
@@ -35,6 +34,7 @@ create table if not exists novels (
   bulk_sha256 text,
   bulk_bytes integer,
   last_read_number integer,                      -- drives queue priority: reading now
+  library_path text,                             -- the hand-written library directory this novel owns
   archived integer not null default 0            -- off the shelf: hidden from the list, nothing runs for it
 );
 
@@ -106,7 +106,7 @@ create table if not exists review_findings (
 
 create table if not exists jobs (
   id integer primary key,
-  type text not null,                           -- a job type belongs in jobs.TYPES and Worker.types
+  type text not null,                           -- a job type belongs in jobs.TYPES and app.worker.PURPOSES
   novel_id integer references novels(id) on delete cascade,
   chapter_id integer references chapters(id) on delete cascade,
   payload_json text not null default '{}',
@@ -271,18 +271,16 @@ DEFAULT_SETTINGS: dict[str, object] = {
         "timeout_s": 1800,
         "agent_timeout_s": 3600,
         "agent_redispatch": 2,
-        "agent_concurrency": 1,
+        "agent_concurrency": 2,
         # --- the adapter pipeline ---------------------------------------------------------------
         "adapter_rounds": 3,
         "adapter_evidence_pages": 5,
         "adapter_evidence_budget_s": 900,
-        "adapter_evidence_tier": "normal",
         "max_output_tokens": None,
         "context_window": None,
         "roles": {},
     },
     "fix_rounds": 4,
-    "politeness_tier": "safe",
     "site_request_gap_s": 240,
     "scrape_batch": 25,
     "scrape_visit_budget_s": 420,
@@ -306,24 +304,59 @@ class DB:
         return self.txn_owner == threading.get_ident()
 
     @classmethod
-    def open(cls, path: str | Path) -> DB:
+    def open(cls, path: str | Path, *, attempts: int = 20) -> DB:
+        """Open and initialise, retrying a file another process is still opening.
+
+        The ui, submit and worker processes all open this file in the same second, and the WAL
+        conversion one of them attempts can meet the others mid-flight and fail on the spot;
+        retrying with a small backoff lets the loser wait out the winner instead of dying on boot.
+        """
         p = Path(path)
         if str(p) != ":memory:":
             p.parent.mkdir(parents=True, exist_ok=True)
+        for attempt in range(1, attempts + 1):
+            try:
+                return cls._connect(p)
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e).lower() or attempt == attempts:
+                    raise
+                time.sleep(0.05 * attempt)
+        raise RuntimeError("unreachable")
+
+    @classmethod
+    def _connect(cls, p: Path) -> DB:
         conn = sqlite3.connect(str(p), isolation_level=None, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("pragma journal_mode = WAL")
-        conn.execute("pragma foreign_keys = on")
-        conn.execute("pragma busy_timeout = 5000")
-        db = cls(str(p), conn)
-        db.init()
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("pragma busy_timeout = 5000")
+            conn.execute("pragma journal_mode = WAL")
+            conn.execute("pragma foreign_keys = on")
+            db = cls(str(p), conn)
+            db.init()
+        except BaseException:
+            # A failed open must not leave the connection behind: `open` retries, and every
+            # attempt that dies mid-pragma would otherwise hold a descriptor until GC.
+            conn.close()
+            raise
         return db
 
-    def migrate(self) -> None:
+    def _missing_columns(self) -> list[tuple[str, str, str]]:
+        pending = []
         for table, column, decl in ADDABLE_COLUMNS:
             have = {r["name"] for r in self.conn.execute(f"pragma table_info({table})")}
             if have and column not in have:
-                self.conn.execute(f"alter table {table} add column {column} {decl}")
+                pending.append((table, column, decl))
+        return pending
+
+    def migrate(self) -> None:
+        # The ui, submit and worker processes all open this file in the same second: unchecked, two
+        # of them can both see a column missing and both add it, and the loser dies on boot with
+        # "duplicate column name". The re-check under a write transaction is what makes it one.
+        pending = self._missing_columns()
+        if pending:
+            with self.write_transaction():
+                for table, column, decl in self._missing_columns():
+                    self.conn.execute(f"alter table {table} add column {column} {decl}")
 
     def init(self) -> None:
         # executescript() commits on its own, so it cannot go inside transaction()

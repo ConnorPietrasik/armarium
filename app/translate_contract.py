@@ -63,9 +63,6 @@ def has_required_input(role: str, files: dict) -> bool:
 
 LIBRARY_MOVED = "the library moved during the run"
 
-MAX_SOURCE_BYTES = 2_000_000
-MAX_FILE_BYTES = 1_000_000
-MAX_LIBRARY_FILES = 800
 SEGMENT_BEGIN = "<<<TRANSLATE-BEGIN>>>"
 SEGMENT_END = "<<<TRANSLATE-END>>>"
 MARKERS = (SEGMENT_BEGIN, SEGMENT_END)
@@ -83,7 +80,7 @@ DISPATCH_PATH = "/guest/translate"
 SUBMIT_PATH = "/machine/translate"
 DEFAULT_TIMEOUT_S = 900
 DEFAULT_REDISPATCH = 2
-DEFAULT_CONCURRENCY = 1
+DEFAULT_CONCURRENCY = 2
 
 
 class Contract(Exception):
@@ -345,8 +342,6 @@ def assemble(
         raise Contract(f"no such agent role: {role!r}")
     if not source.strip():
         raise Contract("an empty chapter is not a job")
-    if len(source.encode()) > MAX_SOURCE_BYTES:
-        raise Contract(f"chapter is {len(source.encode())} bytes; the limit is {MAX_SOURCE_BYTES}")
 
     rows = index_rows if index_rows is not None else library_index.occurring(db, novel_id, source)
     files: dict[str, str] = {
@@ -368,8 +363,6 @@ def assemble(
     entries, broken = library.read_all()
     slugs = {str(r.get("slug") or "") for r in rows}
     for path, entry, digest in entries:
-        if len(files) > MAX_LIBRARY_FILES:
-            raise Contract(f"library has more than {MAX_LIBRARY_FILES} entries; index a subset")
         if slugs and path.stem not in slugs:
             continue
         rel = f"{CAST_DIR}{path.name}"
@@ -474,9 +467,6 @@ def read_back(job: Job, produced: dict[str, str], *, source: str | None = None) 
     for rel, text in sorted(produced.items()):
         if not _expected_any(rel, expected):
             out.notes.append(f"ignored {rel}: not something a {job.role} is asked to write")
-            continue
-        if len(text.encode()) > MAX_FILE_BYTES:
-            out.reject("size", f"{rel} is {len(text.encode())} bytes; limit {MAX_FILE_BYTES}")
             continue
         if not text.strip():
             out.reject("empty", f"{rel} is empty")
@@ -644,7 +634,6 @@ FINDING_KINDS = (
     "wrong_number",
     "wrong_identity",
     "overfetch",
-    "politeness",
     "note_lost",
     "fragile",
     "unsafe",

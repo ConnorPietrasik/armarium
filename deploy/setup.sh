@@ -173,7 +173,7 @@ else
     echo "  WARN ARMARIUM_PANEL_ENV is unset, so this script will not go looking for the panel's .env."
     echo "       Set it (see .env.example) or paste LLM_API_KEY onto ARMARIUM_LLM_API_KEY by hand."
   fi
-  for want in LLM_API_KEY OMNISSIAH_API_KEY; do
+  for want in LLM_API_KEY; do
     [ -n "$PANEL_ENV_FILE" ] || break
     if [ -r "$PANEL_ENV_FILE" ]; then
       KEY="$(python3 "$REPO/deploy/guest/parse_env.py" --only "$want" "$PANEL_ENV_FILE" 2>/dev/null || true)"
@@ -365,7 +365,8 @@ echo "  gates on this box:"
 run make -C "$REPO" check
 
 # --- the service: user, unit, and what it is allowed to write -------------------------------
-SERVICE=armarium.service
+SERVICE=armarium@.service
+SERVICES=("armarium@ui" "armarium@submit" "armarium@worker")
 SVC_USER=armarium
 need_root "service user, unit, and ownership of the state directories"
 if id -u "$SVC_USER" >/dev/null 2>&1; then
@@ -389,7 +390,7 @@ UNIT_SRC="$REPO/deploy/systemd/$SERVICE"
 PREFIX="$REPO"
 ENV_ABS="$(cd "$(dirname "$ENV_FILE")" && pwd)/$(basename "$ENV_FILE")"
 if [ "$DRY" = "1" ]; then
-  echo "  would: install /etc/systemd/system/$SERVICE from $UNIT_SRC, prefix $PREFIX, env $ENV_ABS"
+  echo "  would: install /etc/systemd/system/$SERVICE from $UNIT_SRC and enable ${SERVICES[*]}, prefix $PREFIX, env $ENV_ABS"
 else
   python3 - "$UNIT_SRC" "/etc/systemd/system/$SERVICE" "$PREFIX" "$ENV_ABS" <<'PYUNIT'
 import sys
@@ -426,11 +427,11 @@ else
       echo "ProtectHome=read-only"
     fi
   } > "$DROP"
-  systemctl daemon-reload
 fi
-run systemctl enable "$SERVICE"
-echo "  not started by this script: run deploy/doctor.sh, then 'systemctl start $SERVICE'."
-echo "  (the unit is $SERVICE, the checkout it points at is $PREFIX; update.sh takes --unit ${SERVICE%.service})"
+run systemctl daemon-reload
+for s in "${SERVICES[@]}"; do run systemctl enable "$s"; done
+echo "  not started by this script: run deploy/doctor.sh, then 'systemctl start ${SERVICES[0]}' (or all three)."
+echo "  (the unit template is $SERVICE, the checkout it points at is $PREFIX; update.sh takes --unit ${SERVICE%@*})"
 
 # --- the guest: image, domain, boot unit --------------------------------------------------
 if command -v virsh >/dev/null; then
@@ -456,7 +457,7 @@ else
 fi
 
 echo "== done. Not done on purpose:"
-echo "   * the service is enabled but not started: deploy/doctor.sh first, then systemctl start armarium"
+echo "   * the service is enabled but not started: deploy/doctor.sh first, then systemctl start armarium@{ui,submit,worker}"
 echo "   * no edge route: deploy/portcullis/ (fragments.md) has to be merged into the panel first, and"
 echo "     ARMARIUM_EDGE_KEY has to be the same value on both sides. Until then the app is loopback-only."
 echo "     the value to carry over, read it rather than copying it out of a scrollback:"

@@ -11,7 +11,6 @@ from adapters.base import (
     Fetched,
     Fetcher,
     NovelMeta,
-    Politeness,
     ProbeResult,
     host_of,
 )
@@ -68,7 +67,6 @@ class ShapeBAdapter:
     hosts = HOSTS
     user_agent = USER_AGENT
     needs_browser = False
-    politeness = Politeness(tier="safe")
     transforms = TRANSFORMS
     body_tag = "article"
     body_attrs = (("class", "article-content"),)
@@ -161,7 +159,7 @@ class ShapeBAdapter:
         )
         warnings.append(
             "no whole-novel download exists here, so the book costs one request per page: "
-            f"{len(refs) + 1} pages at the politeness tier, one visit per site_request_gap_s"
+            f"{len(refs) + 1} pages, one visit per site_request_gap_s"
         )
         return ProbeResult(meta, refs, self.bulk_links(fetch, meta), tuple(warnings))
 

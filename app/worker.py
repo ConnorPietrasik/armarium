@@ -1,11 +1,12 @@
-"""Job worker. One process, nothing privileged; concurrency is a setting."""
+"""Job worker. Unprivileged; a process hosts several loops, one per purpose slot."""
 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
-import signal
 import socket
+import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -31,17 +32,207 @@ from app.vm_client import VMClient, VMError
 
 log_none: Callable[[str], None] = lambda _m: None  # noqa: E731
 
+# The queue is one table, but the two halves of the work block on different things: fetching
+# waits on a novel site, and every agent role waits on a `pi` run in the guest. Running them
+# as one loop means a scrape holds a translation for the length of the visit, so they are
+# separate purposes that can be separate processes, or two loops in one.
+SCRAPE_TYPES = ("scrape", "poll")
+AGENT_TYPES = ("translate", "review", "fix", "library", "adapter_draft", "adapter_review")
+PURPOSES: dict[str, tuple[str, ...]] = {
+    "scrape": SCRAPE_TYPES,
+    "agent": AGENT_TYPES,
+}
+
+RETRY_S = 60.0
+
+HEARTBEAT_PREFIX = "worker_heartbeat:"
+# A beat older than this belongs to a loop that is gone (a live loop beats every HEARTBEAT_S),
+# and the doctor reads anything past it as stopped.
+HEARTBEAT_KEEP_S = 120.0
+# Pruning waits this long *past* the stale bound, and must: pruning at the same age deletes a dead
+# loop at the very moment it would have been reported, so the doctor's verdict clears itself and
+# nothing is ever told. This is only what forgets a slot that stopped being run at all.
+PRUNE_AFTER_S = 3600.0
+# Beats are written every HEARTBEAT_S; sweeping the dead ones every beat is writes for nothing.
+PRUNE_EVERY_BEATS = 8
+# What each worker *process* declared it would run, keyed by process identity. The doctor and the
+# panel read the union of these instead of the environment's loop counts, so a box split into
+# `--purpose scrape` and `--purpose agent` processes is not reported as missing the other half.
+PLAN_PREFIX = "worker_plan:"
+
+
+class Sites:
+    """One fetch at a time per site, across every loop in this process.
+
+    Two novels on one site are two novels the pacer has to share, and the guest's pacing is
+    per-domain: letting both loops fetch at once doubles the rate on a site that was never asked
+    for it. Different sites are unaffected, which is the whole point of running several loops.
+    This set is per-process: in other processes the same guarantee comes from the app's site
+    ledger (`site_request_gap_s`), which puts a job back when its site was asked recently.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._busy: set[str] = set()
+
+    def take(self, host: str) -> bool:
+        with self._lock:
+            if not host or host in self._busy:
+                return False
+            self._busy.add(host)
+            return True
+
+    def release(self, host: str) -> None:
+        with self._lock:
+            self._busy.discard(host)
+
+
+def _beat_rows(db: DB, prefix: str = HEARTBEAT_PREFIX) -> list[tuple[str, object]]:
+    """(slot, decoded value) for every setting under `prefix`, well-formed or not."""
+    with db.lock:
+        rows = db.conn.execute("select key, value_json from settings where key like ?", (prefix + "%",)).fetchall()
+    out: list[tuple[str, object]] = []
+    for row in rows:
+        name = str(row["key"]).removeprefix(prefix)
+        try:
+            out.append((name, json.loads(row["value_json"])))
+        except TypeError, ValueError:
+            out.append((name, None))
+    return out
+
+
+def heartbeats(db: DB) -> dict[str, dict]:
+    """Every queue loop's last word, keyed by that loop's beat name (`<process>:<purpose>:<slot>`).
+
+    Keyed by process as well as slot, so two worker processes running the same slot are two beats:
+    a dead one stops beating under its own name instead of hiding behind a sibling's. A clean stop
+    takes its beat with it; a crash leaves it to go stale and be reported.
+    """
+    return {name: beat for name, beat in _beat_rows(db) if isinstance(beat, dict) and isinstance(beat.get("at"), (int, float))}
+
+
+def prune_heartbeats(db: DB, *, ts: float | None = None) -> int:
+    """Drop the beats and plans of loops that have not beaten in HEARTBEAT_KEEP_S, garbled ones too.
+
+    A slot that stopped being run (fewer loops, or a different `--purpose`) keeps a beat nobody
+    will ever overwrite. A value that is not a beat at all is garbage, so it goes at once.
+    """
+    cutoff = (repo.now() if ts is None else ts) - PRUNE_AFTER_S
+    gone = []
+    for prefix in (HEARTBEAT_PREFIX, PLAN_PREFIX):
+        for name, beat in _beat_rows(db, prefix):
+            at = beat.get("at") if isinstance(beat, dict) else None
+            if not isinstance(at, (int, float)) or float(at) < cutoff:
+                gone.append(prefix + name)
+    for key in gone:
+        db.write("delete from settings where key = ?", (key,))
+    return len(gone)
+
+
+def record_plan(db: DB, owner: str, loops: dict[str, int]) -> None:
+    """Say which loops this worker process is about to run, so the doctor expects exactly those."""
+    db.set_setting(PLAN_PREFIX + owner, {"at": repo.now(), "loops": dict(loops)})
+
+
+def drop_plan(db: DB, owner: str) -> None:
+    db.changed("delete from settings where key = ?", (PLAN_PREFIX + owner,))
+
+
+def worker_plans(db: DB) -> dict[str, dict[str, int]]:
+    """Live registrations: process identity -> {purpose: loop count}."""
+    out: dict[str, dict[str, int]] = {}
+    for owner, plan in _beat_rows(db, PLAN_PREFIX):
+        loops = plan.get("loops") if isinstance(plan, dict) else None
+        if not isinstance(loops, dict):
+            continue
+        counts = {p: n for p, n in loops.items() if p in PURPOSES and isinstance(n, int)}
+        if counts:
+            out[owner] = counts
+    return out
+
+
+def expected_beats(db: DB, fallback: dict[str, int] | None = None) -> set[str]:
+    """The beat names this box should have: one per registered loop.
+
+    With nothing registered, the `fallback` counts stand in under nameless keys — a database no
+    worker has run against yet, or one whose registrations have been pruned.
+    """
+    want = {
+        f"{owner}:{purpose}:{slot}"
+        for owner, counts in worker_plans(db).items()
+        for purpose, n in counts.items()
+        for slot in range(1, max(1, n) + 1)
+    }
+    if want:
+        return want
+    return {f"{purpose}:{slot}" for purpose, n in (fallback or {}).items() for slot in range(1, max(1, n) + 1)}
+
+
+def expected_loops(db: DB, fallback: dict[str, int] | None = None) -> dict[str, int]:
+    """How many loops this box runs, summed over what its worker processes declared.
+
+    Every process runs its own loops, so the counts add: a box split into per-purpose processes is
+    expected to have both halves, and two processes on one slot are expected to have two of it. A
+    registration that stopped being renewed is pruned like a beat, and a crash leaves one behind on
+    purpose — its loops are still expected until the prune, which is how a dead process stays
+    reportable. With nothing registered, `fallback` (the environment's counts) stands in.
+    """
+    out: dict[str, int] = {}
+    for counts in worker_plans(db).values():
+        for purpose, n in counts.items():
+            out[purpose] = out.get(purpose, 0) + n
+    return out or dict(fallback or {})
+
+
 # `/proc/<pid>/stat` field 22 (`starttime`, clock ticks since boot) is index 19 after the `) `
 _STAT_AFTER_COMM = 19
 
 
+def _started(pid: int) -> str:
+    with contextlib.suppress(OSError, IndexError):
+        fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(") ", 1)[-1].split()
+        return fields[_STAT_AFTER_COMM]
+    return ""
+
+
 def identity() -> str:
     """A name that says *which* worker: host, pid, and the moment the process started."""
-    started = ""
-    with contextlib.suppress(OSError, IndexError):
-        fields = Path("/proc/self/stat").read_text(encoding="utf-8").rsplit(") ", 1)[-1].split()
-        started = fields[_STAT_AFTER_COMM]
+    started = _started(os.getpid())
     return f"{socket.gethostname()}:{os.getpid()}" + (f":{started}" if started else "")
+
+
+def owner_alive(claimed_by: str) -> bool:
+    """False only when the process behind a claim is provably gone.
+
+    The claim name is `<identity>:<purpose>:<slot>` and the identity is `host:pid[:starttime]`, so
+    the fields are read from the right: a colon in the hostname cannot shift them, and any name
+    that does not have exactly that shape counts as alive. A pid recycled by another process is
+    caught by the start time.
+    """
+    parts = str(claimed_by).split(":")
+    head = parts[:-2]
+    if len(parts) < 4 or parts[-2] not in PURPOSES or not parts[-1].isdigit():
+        return True
+    if len(head) == 2:
+        pid_s, started = head[1], ""
+    elif len(head) == 3 and head[2].isdigit():
+        pid_s, started = head[1], head[2]
+    else:
+        return True
+    if not pid_s.isdigit():
+        return True
+    pid = int(pid_s)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # running under another uid, or the check itself is not permitted
+    if started:
+        real = _started(pid)
+        if real and real != started:
+            return False
+    return True
 
 
 @dataclass
@@ -51,21 +242,18 @@ class Worker:
     vm: VMClient | None = None
     submit_url: str = ""
     name: str = ""
+    owner: str = ""
     adapter_dir: str = ""
-    types: tuple[str, ...] = (
-        "scrape",
-        "translate",
-        "review",
-        "fix",
-        "library",
-        "poll",
-        "adapter_draft",
-        "adapter_review",
-    )
+    purpose: str = field(kw_only=True)
+    slot: int = 1
+    types: tuple[str, ...] = ()
+    sites: Sites = field(default_factory=Sites)
     log: Callable[[str], None] = log_none
     _preflight: dict | None = field(default=None, init=False)
+    _busy: dict | None = field(default=None, init=False)
     _windows: dict[str, int] | None = field(default=None, init=False)
     _windows_at: float = field(default=0.0, init=False)
+    _beats: int = field(default=0, init=False)
     _stop: bool = field(default=False, init=False)
 
     WINDOW_TTL_S = 300.0
@@ -74,6 +262,31 @@ class Worker:
     def __post_init__(self) -> None:
         if not self.name:
             self.name = identity()
+        if not self.owner:
+            self.owner = identity()
+        if self.purpose not in PURPOSES:
+            raise ValueError(f"no worker purpose {self.purpose!r}; the purposes are {'/'.join(sorted(PURPOSES))}")
+        if not self.types:
+            self.types = PURPOSES[self.purpose]
+
+    @property
+    def beat_key(self) -> str:
+        return HEARTBEAT_PREFIX + f"{self.owner}:{self.purpose}:{self.slot}"
+
+    @property
+    def claim_pattern(self) -> str:
+        """A LIKE pattern for the claims this slot may take over: this host, this purpose, this slot.
+
+        The name a loop claims with carries its pid and start time, so a restarted loop cannot find
+        its own old claims by name; the slot is the part that survives. The host and purpose keep
+        other slots and other boxes out, and `owner_alive` keeps a sibling process working the
+        same slot out of what gets taken back. The host is LIKE-escaped so a `_` or `%` in it
+        cannot widen the match.
+        """
+        host = socket.gethostname()
+        for ch in ("\\", "%", "_"):
+            host = host.replace(ch, "\\" + ch)
+        return f"{host}:%:{self.purpose}:{self.slot}"
 
     # --- provider ---------------------------------------------------------
 
@@ -117,9 +330,12 @@ class Worker:
         done: list[tuple[int, str]] = []
         provider = self.provider()
         for _ in range(max_jobs):
+            if self._stop:
+                break
             job = jobs.claim(self.db, self.name, self.types, window=provider.run_window)
             if job is None:
                 break
+            self._busy = {"job": job.id, "type": job.type, "started_at": repo.now()}
             try:
                 outcome = self.handle(job)
             except Exception as e:
@@ -134,6 +350,8 @@ class Worker:
                 jobs.finish(self.db, job.id, ok=False, error=str(e)[:400], park=True)
                 done.append((job.id, f"parked: {type(e).__name__}: {e}"))
                 continue
+            finally:
+                self._busy = None
             ok = outcome.get("ok", True)
             park = bool(outcome.get("park"))
             said = outcome.get("waiting") or outcome.get("reason") or ("done" if ok else "failed")
@@ -146,11 +364,6 @@ class Worker:
                     until=repo.now() + float(outcome["wait_s"]),
                     reason=said,
                 )
-            elif outcome.get("requeue"):
-                self.db.write(
-                    "update jobs set state = 'ready', claimed_by = null, not_before = null where id = ?",
-                    (job.id,),
-                )
             elif outcome.get("park"):
                 jobs.park(self.db, job.id, str(outcome.get("reason") or ""))
             else:
@@ -161,58 +374,146 @@ class Worker:
     def ask_to_stop(self, *_args) -> None:
         self._stop = True
 
-    def watch_signals(self) -> None:
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with contextlib.suppress(ValueError):
-                signal.signal(sig, self.ask_to_stop)
+    def schedule_polls(self) -> int:
+        """Queue the next poll for every novel that is due one. Nothing else ever creates a poll.
+
+        Only the scrape half does this: an agent loop has nowhere to run one, and a poll it queued
+        would sit in the queue until a scrape loop turned up. The re-check is per novel under a
+        write lock, because `jobs.enqueue`'s own dedup only looks at `ready` rows: a sibling loop
+        that already claimed the poll is invisible to it, and two scrape loops reaching for the
+        same novel in the same second is common enough to matter.
+        """
+        due = jobs.poll_due(self.db)
+        if not due:
+            return 0
+        queued = 0
+        with self.db.write_transaction():
+            for row in due:
+                held = self.db.conn.execute(
+                    "select 1 from jobs where novel_id = ? and type = 'poll' and state in ('ready', 'claimed') limit 1",
+                    (int(row["id"]),),
+                ).fetchone()
+                if held:
+                    continue
+                jobs.enqueue(self.db, "poll", novel_id=int(row["id"]))
+                queued += 1
+        return queued
 
     def heartbeat(self) -> None:
-        """Say "the queue loop is alive, and this long ago" somewhere a page can read."""
-        self.db.set_setting("worker_heartbeat", {"at": repo.now(), "worker": self.name})
+        """Say "this loop is alive, and this long ago" somewhere a page can read.
 
-    def run(self, *, once: bool = False, idle_s: float = 2.0, stale_s: float = 3600.0) -> None:
-        self.watch_signals()
-        mine = jobs.release_claims_by(self.db, self.name)
+        Keyed by this loop's slot, so a restart writes over the beat of the loop it replaces.
+        While a job is in hand the beat says so, because the loop itself cannot beat during one —
+        the keeper thread beats for it.
+        """
+        beat: dict = {"at": repo.now(), "worker": self.name, "purpose": self.purpose}
+        busy = self._busy
+        if busy:
+            beat["job"] = busy["job"]
+            beat["busy_s"] = repo.now() - float(busy["started_at"])
+        self.db.set_setting(self.beat_key, beat)
+        self._beats += 1
+        if self._beats % PRUNE_EVERY_BEATS == 1:
+            prune_heartbeats(self.db)
+
+    def _renew_lease(self) -> None:
+        """One renewal: the claims this loop holds, and its heartbeat while a job is in hand.
+
+        The heartbeat is only the keeper's when a job is in hand: an idle loop beats for itself,
+        and a beat from the keeper during idle would say nothing about the loop's own progress.
+        """
+        jobs.renew_claims(self.db, self.name)
+        if self._busy is not None:
+            self.heartbeat()
+
+    def _keep_claims(self, stale_s: float, stop: threading.Event) -> None:
+        """Renew this loop's claims and heartbeat while a job runs.
+
+        `release_stale` cannot tell a dead worker from a slow one, and a visit or an agent run
+        can outlast it. Renewing is what makes a second loop safe to run beside this one. A
+        renewal that starts failing is said once, not swallowed: it is the one thing that lets a
+        second loop hand a live job to someone else.
+        """
+        every = min(self.HEARTBEAT_S, max(1.0, stale_s / 4))
+        failed = False
+        while not stop.wait(every):
+            try:
+                self._renew_lease()
+            except Exception as e:
+                if not failed:
+                    failed = True
+                    with contextlib.suppress(Exception):
+                        self.db.event("worker", f"{self.name}: lease renewal is failing: {e}")
+            else:
+                failed = False
+
+    def run(self, *, once: bool = False, idle_s: float = 2.0, stale_s: float = 600.0) -> None:
+        # stale_s is a floor under the renewal period, not a job-length estimate: while a job is
+        # in hand the keeper renews its claim every HEARTBEAT_S, so a claim this old belongs to
+        # a loop that is gone, and waiting hours to give the job back only stalls the queue.
+        # A restarted loop reclaims its slot's old claims at once — but only those whose owner
+        # process is gone, so a sibling worker process on the same slot keeps what it is working.
+        mine = jobs.release_slot_claims(self.db, self.claim_pattern, alive=owner_alive)
         if mine:
-            self.db.event("worker", f"{self.name}: released {mine} job(s) it was holding when it died")
+            self.db.event("worker", f"{self.name}: took back {mine} job(s) whose owner process is gone")
         self.heartbeat()
-        beat = time.monotonic()
-        while not self._stop:
-            jobs.release_stale(self.db, stale_s)
-            self.sync_allowlist()
-            self.sync_adapters()
-            got = self.tick()
-            if time.monotonic() - beat >= self.HEARTBEAT_S:
-                self.heartbeat()
-                beat = time.monotonic()
-            if once:
-                return
-            if not got:
-                until = time.monotonic() + idle_s
-                while not self._stop and time.monotonic() < until:
-                    time.sleep(0.2)
+        stop = threading.Event()
+        keeper = threading.Thread(target=self._keep_claims, args=(stale_s, stop), name=f"armarium-{self.name}-lease", daemon=True)
+        keeper.start()
+        try:
+            beat = time.monotonic()
+            while not self._stop:
+                jobs.release_stale(self.db, stale_s)
+                if self.purpose == "scrape":
+                    self.schedule_polls()
+                self.sync_allowlist()
+                self.sync_adapters()
+                got = self.tick()
+                if time.monotonic() - beat >= self.HEARTBEAT_S:
+                    self.heartbeat()
+                    beat = time.monotonic()
+                if once:
+                    return
+                if not got:
+                    until = time.monotonic() + idle_s
+                    while not self._stop and time.monotonic() < until:
+                        time.sleep(0.2)
+        finally:
+            stop.set()
+            keeper.join(timeout=5.0)
+            # A loop that stops cleanly is not a dead loop: take its beat with it, so the doctor
+            # and the panel do not spend two minutes reporting a process that left on purpose.
+            self.db.write("delete from settings where key = ?", (self.beat_key,))
         self.db.event("worker", f"{self.name}: stopped on request")
 
     # --- handlers ---------------------------------------------------------
 
     def handle(self, job: Job) -> dict:
-        if job.novel_id is not None:
-            novel = repo.get_novel(self.db, job.novel_id)
-            if novel is not None and novel["archived"]:
+        novel = repo.get_novel(self.db, job.novel_id) if job.novel_id is not None else None
+        if novel is not None and novel["archived"]:
+            return {
+                "ok": False,
+                "park": True,
+                "reason": f"{jobs.ARCHIVED_PREFIX} novel {job.novel_id} is archived: un-archive it to run this",
+            }
+        if job.type in ("poll", "scrape"):
+            host = repo.site_host(self.scrape_url(job, novel))
+            if host and not self.sites.take(host):
                 return {
-                    "ok": False,
-                    "park": True,
-                    "reason": f"{jobs.ARCHIVED_PREFIX} novel {job.novel_id} is archived: un-archive it to run this",
+                    "ok": True,
+                    "waiting": f"{host}: another loop is already fetching it, and one site gets one ask at a time",
+                    "wait_s": RETRY_S,
                 }
-        if job.type == "poll":
-            return self.handle_poll(job)
-        if job.type == "scrape":
-            return self.handle_scrape(job)
+            try:
+                handler = self.handle_poll if job.type == "poll" else self.handle_scrape
+                return handler(job, novel)
+            finally:
+                if host:
+                    self.sites.release(host)
         if job.type in ("adapter_draft", "adapter_review"):
             return self.handle_adapter(job)
         if job.chapter_id is None or job.novel_id is None:
             return {"ok": False, "reason": "job has no chapter"}
-        provider = self.provider()
         role = role_for(job)
         if role not in translate_contract.ROLE_OUTPUTS:
             return {
@@ -220,7 +521,7 @@ class Worker:
                 "reason": f"no agent role for job type {job.type!r}",
                 "park": True,
             }
-        return self.handle_agent(job, provider)
+        return self.handle_agent(job)
 
     def router_resolver(self, host: str, port: int):
         """Resolve the router, or refuse the dispatch."""
@@ -239,13 +540,14 @@ class Worker:
                 settings[key] = int(value)
         return settings
 
-    def handle_agent(self, job: Job, provider: Provider) -> dict:
+    def handle_agent(self, job: Job) -> dict:
         """Dispatch one chapter-role to the agent runner in the guest."""
         if self.vm is None:
-            return {"ok": False, "requeue": True, "reason": "no scraper VM configured"}
+            return {"ok": False, "wait_s": RETRY_S, "reason": "no scraper VM configured"}
         if not self.submit_url:
             return {"ok": False, "reason": "no submit url: the guest has nowhere to return the result"}
         role = role_for(job)
+        provider = self.dispatch_provider(role)
         try:
             tools = agent_config.tools(role)
             job_spec = agent_loop.build_job(
@@ -254,17 +556,14 @@ class Worker:
                 role=role,
                 novel_id=int(job.novel_id),
                 chapter_id=int(job.chapter_id),
-                provider=self.dispatch_provider(role),
+                provider=provider,
             )
         except (agent_config.RoleConfig, translate_contract.Contract) as e:
             return {"ok": False, "reason": str(e)[:400], "park": True}
         except OSError as e:
-            return {"ok": False, "requeue": True, "reason": f"library: {e}"[:400]}
-        settings = dict(self.db.setting("provider") or {})
+            return {"ok": False, "wait_s": RETRY_S, "reason": f"library: {e}"[:400]}
         in_flight = repo.latest_agent_run(self.db, int(job.chapter_id), role)
         verdict = self.silent_run_guard(job, role, in_flight, subject=f"chapter {job.chapter_id}")
-        if verdict is None:
-            verdict = self.busy_guard(settings)
         if verdict is not None:
             return verdict
         return agent_dispatch.dispatch(
@@ -272,7 +571,7 @@ class Worker:
             self.store,
             self.vm,
             job=job_spec,
-            provider=self.dispatch_provider(role),
+            provider=provider,
             submit_url=self.submit_url,
             tools=tools,
             queue_job_id=job.id,
@@ -289,7 +588,7 @@ class Worker:
         if age < limit:
             return {
                 "ok": True,
-                "requeue": True,
+                "wait_s": RETRY_S,
                 "waiting": (f"{role} run {str(in_flight['job_id'])[:12]} is still in the box ({age:.0f}s of {limit:.0f}s) for {subject}"),
             }
         again = int(settings.get("agent_redispatch") or translate_contract.DEFAULT_REDISPATCH)
@@ -309,24 +608,10 @@ class Worker:
         )
         return None
 
-    def busy_guard(self, settings: dict | None = None) -> dict | None:
-        """How many runs this box may be working on."""
-        settings = dict(settings or self.db.setting("provider") or {})
-        limit = float(settings.get("agent_timeout_s") or 0) or float(translate_contract.DEFAULT_TIMEOUT_S)
-        room = int(settings.get("agent_concurrency") or translate_contract.DEFAULT_CONCURRENCY)
-        busy = repo.runs_in_flight(self.db, limit)
-        if len(busy) >= max(1, room):
-            return {
-                "ok": True,
-                "requeue": True,
-                "waiting": f"the box is running {len(busy)} agent run(s) of {room} allowed",
-            }
-        return None
-
     def handle_adapter(self, job: Job) -> dict:
         """Draft or review a site adapter in the guest. See `app/adapter_loop.py`."""
         if self.vm is None:
-            return {"ok": False, "requeue": True, "reason": "no scraper VM configured"}
+            return {"ok": False, "wait_s": RETRY_S, "reason": "no scraper VM configured"}
         if not self.submit_url:
             return {"ok": False, "reason": "no submit url: the guest has nowhere to return the result"}
         payload = dict(job.payload or {})
@@ -339,8 +624,6 @@ class Worker:
         settings = dict(self.db.setting("provider") or {})
         in_flight = repo.latest_agent_run_for_novel(self.db, novel_id, role)
         verdict = self.silent_run_guard(job, role, in_flight, subject=f"adapter {site_id}")
-        if verdict is None:
-            verdict = self.busy_guard(settings)
         if verdict is not None:
             return verdict
         try:
@@ -366,7 +649,7 @@ class Worker:
             )
             return {"ok": False, "park": True, "reason": str(e)[:400]}
         except OSError as e:
-            return {"ok": False, "requeue": True, "reason": f"adapter job files: {e}"[:400]}
+            return {"ok": False, "wait_s": RETRY_S, "reason": f"adapter job files: {e}"[:400]}
         return agent_dispatch.dispatch(
             self.db,
             self.store,
@@ -379,27 +662,29 @@ class Worker:
             resolver=self.router_resolver,
         )
 
-    def handle_poll(self, job: Job) -> dict:
+    def handle_poll(self, job: Job, novel: dict | None = None) -> dict:
         if job.novel_id is None:
             return {"ok": False, "reason": "poll job has no novel"}
-        novel = repo.get_novel(self.db, int(job.novel_id))
+        novel = repo.get_novel(self.db, int(job.novel_id)) if novel is None else novel
         if novel is None:
             return {"ok": False, "reason": "no such novel"}
         if novel["complete"]:
             self.db.event("poll", f"{novel['title']}: 已完结, not re-polled", job.novel_id)
             return {"ok": True, "status": "skipped (completed)"}
         if self.vm is None:
-            return {"ok": False, "requeue": True, "reason": "no scraper VM configured"}
-        paced = self.pace(job, str(novel["url"]))
+            return {"ok": False, "wait_s": RETRY_S, "reason": "no scraper VM configured"}
+        url = self.scrape_url(job, novel)
+        paced = self.pace(job, url)
         if paced:
             return paced
-        self.db.write("update novels set last_poll = ? where id = ?", (repo.now(), job.novel_id))
-        repo.note_site_contact(self.db, str(novel["url"]), job_id=job.id, gap_s=self.pace_gap())
         try:
-            probe = self.vm.probe(novel["url"])
+            probe = self.vm.probe(url)
         except VMError as e:
             self.db.event("poll", f"probe failed: {e.reason}", job.novel_id)
             return {"ok": False, "reason": f"poll probe: {e.reason}"}
+        # Stamped only once the site was actually asked: a probe that never landed must not spend
+        # this novel's whole poll window.
+        self.db.write("update novels set last_poll = ? where id = ?", (repo.now(), job.novel_id))
         now_complete = repo.is_completed(probe.get("status"), probe.get("complete"))
         if now_complete:
             repo.set_novel_meta(self.db, int(job.novel_id), status=probe.get("status"), complete=True)
@@ -416,19 +701,21 @@ class Worker:
             return {"ok": True, "status": f"no new chapters (latest {have})"}
         self.db.event("poll", f"{len(new)} new chapter(s): {new[:10]}", job.novel_id)
         repo.set_novel_state(self.db, int(job.novel_id), "scraping", progress=f"poll: {len(new)} new")
-        return self.dispatch(job, mode="chapter", note="poll", chapters=new)
+        return self.dispatch(job, novel, mode="chapter", note="poll", chapters=new)
 
     def pace_gap(self) -> int:
         """The bound in force right now, in seconds. 0 means the operator turned pacing off."""
         return int(self.db.setting("site_request_gap_s") or 0)
 
     def pace(self, job: Job, url: str) -> dict | None:
-        """One ask per site per `site_request_gap_s`, answered from a ledger this app owns."""
+        """Take this site's slot for `site_request_gap_s`, in one transaction, so two workers
+        cannot both see it free and both ask. The claim is the ledger's stamp: this job is what
+        the site was asked for, whether or not the ask that follows ever leaves."""
         gap_s = self.pace_gap()
         host = repo.site_host(url)
         if gap_s <= 0 or not host:
             return None
-        wait_s = repo.site_wait_s(self.db, host, gap_s)
+        wait_s = repo.claim_site(self.db, host, gap_s, job_id=job.id)
         if wait_s <= 0:
             return None
         return {
@@ -466,18 +753,21 @@ class Worker:
             return "the scraper VM does not have this site allowlist and pushing it did not take"
         return None
 
-    def scrape_url(self, job: Job) -> str:
+    def scrape_url(self, job: Job, novel: dict | None = None) -> str:
         """The URL this scrape job will ask for — the same expression `dispatch()` sends."""
-        novel = repo.get_novel(self.db, int(job.novel_id)) if job.novel_id else None
+        if novel is None and job.novel_id:
+            novel = repo.get_novel(self.db, int(job.novel_id))
         return str(job.payload.get("url") or (novel["url"] if novel else "") or "")
 
-    def dispatch(self, job: Job, *, mode: str = "bulk", note: str = "", chapters: list[int] | None = None) -> dict:
-        novel = repo.get_novel(self.db, int(job.novel_id)) if job.novel_id else None
+    def dispatch(
+        self, job: Job, novel: dict | None = None, *, mode: str = "bulk", note: str = "", chapters: list[int] | None = None
+    ) -> dict:
+        if novel is None and job.novel_id:
+            novel = repo.get_novel(self.db, int(job.novel_id))
         url = job.payload.get("url") or (novel["url"] if novel else "")
         if not url:
             return {"ok": False, "reason": "job has no url"}
         mode = str(job.payload.get("mode") or mode)
-        repo.note_site_contact(self.db, str(url), job_id=job.id, gap_s=self.pace_gap())
         try:
             out = self.vm.dispatch_scrape(
                 novel_id=int(job.novel_id),
@@ -487,7 +777,6 @@ class Worker:
                 chapters=chapters,
                 limit=int(self.db.setting("scrape_batch") or 0) or None,
                 budget_s=int(self.db.setting("scrape_visit_budget_s") or 0) or None,
-                politeness=(novel["politeness_tier"] if novel else None),
                 submit_to=self.submit_url,
                 session_id=job.payload.get("session_id"),
             )
@@ -539,20 +828,23 @@ class Worker:
             self.db.event("adapter", f"sync skipped: {e.reason}", novel_id=None)
             return None
 
-    def handle_scrape(self, job: Job) -> dict:
+    def handle_scrape(self, job: Job, novel: dict | None = None) -> dict:
         if self.vm is None:
-            return {"ok": False, "requeue": True, "reason": "no scraper VM configured"}
+            return {"ok": False, "wait_s": RETRY_S, "reason": "no scraper VM configured"}
         if job.novel_id is None:
             return {"ok": False, "reason": "scrape job has no novel"}
-        not_ready = self.guest_is_ready_for(self.adapter_for(job, repo.get_novel(self.db, int(job.novel_id))), self.scrape_url(job))
+        if novel is None:
+            novel = repo.get_novel(self.db, int(job.novel_id))
+        url = self.scrape_url(job, novel)
+        not_ready = self.guest_is_ready_for(self.adapter_for(job, novel), url)
         if not_ready:
             self.db.event("adapter", f"scrape waits: {not_ready}", job.novel_id)
-            return {"ok": False, "requeue": True, "reason": not_ready}
-        paced = self.pace(job, self.scrape_url(job))
+            return {"ok": False, "wait_s": RETRY_S, "reason": not_ready}
+        paced = self.pace(job, url)
         if paced:
             return paced
         repo.set_novel_state(self.db, int(job.novel_id), "scraping")
-        return self.dispatch(job, chapters=job.payload.get("chapters"))
+        return self.dispatch(job, novel, chapters=job.payload.get("chapters"))
 
 
 def _minutes(seconds: float) -> str:

@@ -14,7 +14,7 @@ Environment=PYTHONPATH=/opt/armarium
 ExecStart=/usr/bin/python -m app.guest.agent
 Restart=always
 RestartSec=5
-# a scrape runs for as long as the politeness tier takes
+# a scrape runs for as long as the pace takes
 TimeoutStopSec=90
 KillSignal=SIGTERM
 NoNewPrivileges=yes

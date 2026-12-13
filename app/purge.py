@@ -50,7 +50,7 @@ class PurgeResult:
             "events": self.events,
             "kept": [
                 "the site's adapter (site knowledge, used by every novel on that host)",
-                "the site's politeness ledger (an ask that happened is a fact about the site)",
+                "the site's pacing ledger (an ask that happened is a fact about the site)",
                 "the guest's copy of both, until its next sync",
             ],
         }

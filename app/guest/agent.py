@@ -99,7 +99,7 @@ class Guest:
     jobs_dir: Path | None = None
     agent_root: Path | None = None
     api_key: str = ""
-    agent_concurrency: int = 1
+    agent_concurrency: int = 2
     pi_env_extra: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -311,7 +311,6 @@ class Guest:
                     budget_s=float(payload.get("budget_s") or 0) or None,
                     pacer=self.pacer,
                     sleep=self.sleep,
-                    tier=str(payload.get("tier") or "normal"),
                 )
         except guest_evidence.Refused as e:
             raise GuestError(str(e), status=409) from e
@@ -690,9 +689,18 @@ class Guest:
                     shutil.rmtree(agent_dir, ignore_errors=True)
 
     def probe(self, url: str, adapter_id: str | None = None) -> dict:
+        """The chapter list, on its own: a page a reader spends ten seconds on, not a visit.
+
+        Charged to the pacer but not waited on. The visit that follows has already claimed the site's
+        slot in the app, so this is not a second visit to gate — but it is a second request to the
+        site, and a pacer that has not seen it schedules the next ask too soon.
+        """
         self.probes.append(url)
         adapter = _adapter_for(url, adapter_id)
         with self.fetcher() as fetch:
+            host = scrape_contract.host_of(url)
+            if host:
+                self.pacer.settle(host)
             return scrape_contract.probe_summary(adapter.probe(fetch, url), adapter)
 
     def scrape(self, payload: dict) -> dict:
@@ -933,7 +941,7 @@ def from_env() -> Guest:
     router_file = (os.environ.get("ARMARIUM_ROUTER_EXCEPTION") or "").strip()
     config = (os.environ.get("ARMARIUM_GUEST_AGENT_CONFIG") or "").strip()
     try:
-        concurrency = int(os.environ.get("ARMARIUM_GUEST_CONCURRENCY") or 1)
+        concurrency = int(os.environ.get("ARMARIUM_GUEST_CONCURRENCY") or 2)
     except ValueError as e:
         raise SystemExit("ARMARIUM_GUEST_CONCURRENCY is not a number") from e
     return Guest(

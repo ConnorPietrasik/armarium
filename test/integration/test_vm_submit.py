@@ -129,9 +129,7 @@ def _make_final(db, store, novel_id: int, chapter_id: int) -> int:
     """The state a chapter is in once the agent path has accepted it."""
     rev = db.conn.execute("select id from chapter_revisions where chapter_id = ?", (chapter_id,)).fetchone()
     _, path = store.put_text("translations", novel_id, "once upon a time")
-    tid = repo.add_translation(
-        db, chapter_id, int(rev["id"]), model="m", prompt_version="p", target_path=path, status="final"
-    )
+    tid = repo.add_translation(db, chapter_id, int(rev["id"]), model="m", prompt_version="p", target_path=path, status="final")
     repo.set_current_translation(db, chapter_id, tid)
     repo.set_chapter_state(db, chapter_id, "final")
     return tid
@@ -161,9 +159,7 @@ def test_rescraping_a_translated_chapter_does_not_re_queue_it(db, store, vm, vm_
     )
 
     state = db.conn.execute("select state from chapters where id = ?", (cid,)).fetchone()["state"]
-    queued = db.conn.execute(
-        "select count(*) n from jobs where chapter_id = ? and state in ('ready','claimed')", (cid,)
-    ).fetchone()["n"]
+    queued = db.conn.execute("select count(*) n from jobs where chapter_id = ? and state in ('ready','claimed')", (cid,)).fetchone()["n"]
     assert state == "final", f"a final chapter was moved back to {state!r} by a no-op rescrape"
     assert queued == 0, "a chapter that is already translated was queued for translation again"
 
@@ -194,9 +190,12 @@ def test_changed_text_still_requeues_the_chapter(db, store, vm, vm_client, submi
 
     state = db.conn.execute("select state from chapters where id = ?", (cid,)).fetchone()["state"]
     assert state == "extracted", state
-    assert db.conn.execute(
-        "select count(*) n from jobs where chapter_id = ? and type = 'translate' and state = 'ready'", (cid,)
-    ).fetchone()["n"] == 1
+    assert (
+        db.conn.execute("select count(*) n from jobs where chapter_id = ? and type = 'translate' and state = 'ready'", (cid,)).fetchone()[
+            "n"
+        ]
+        == 1
+    )
 
 
 def test_a_partial_visit_queues_the_rest_of_the_book(db, store, vm, vm_client, submit_server, site):
@@ -244,6 +243,7 @@ def test_the_worker_tells_the_guest_how_long_a_visit_may_take(db, store, vm, vm_
         submit_url=submit_server.base_url,
         name="pace-test",
         types=("scrape",),
+        purpose="scrape",
         log=lambda m: db.event("worker", m),
     )
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": site.url(BOOK_URL_TPL), "mode": "chapters"})
@@ -269,6 +269,7 @@ def test_a_scrape_job_that_names_its_pages_gets_those_pages(db, store, vm, vm_cl
         submit_url=submit_server.base_url,
         name="chapter-list",
         types=("scrape",),
+        purpose="scrape",
         log=lambda m: db.event("worker", m),
     )
     out = worker.tick(max_jobs=1)
@@ -492,7 +493,7 @@ def test_the_worker_pushes_the_allowlist_the_guest_is_missing(db, store, vm, vm_
     repo.allowlist_add(db, "dl-one.example")
     assert "dl-one.example" not in vm.allowlist, "the guest has not been given this"
 
-    worker = Worker(db, store, vm=vm_client)
+    worker = Worker(db, store, vm=vm_client, purpose="scrape")
     assert worker.sync_allowlist() is not None, "the digests differ, so it pushes"
     assert sorted(vm.allowlist) == ["dl-one.example", "www.shape-a.example"]
     assert worker.sync_allowlist() is None, "the second pass agrees and says nothing"
@@ -505,8 +506,8 @@ def test_an_unreachable_guest_does_not_stop_the_worker(db, store, tmp_path):
     from app.worker import Worker
 
     repo.allowlist_add(db, "www.shape-a.example")
-    dead = VMClient("127.0.0.1", 1, "vm-token", timeout=1.0)
-    worker = Worker(db, store, vm=dead)
+    dead = VMClient("127.0.0.1", 1, "vm-token")
+    worker = Worker(db, store, vm=dead, purpose="scrape")
     assert worker.sync_allowlist() is None
     row = db.conn.execute("select message from events where type = 'allowlist' order by id desc limit 1").fetchone()
     assert row and "sync skipped" in row["message"]
@@ -519,7 +520,7 @@ def test_every_dispatch_names_the_adapter_the_novel_was_recorded_with(db, store,
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": "http://127.0.0.1:9/read/27965/"})
     job = jobs.claim(db, "test", ("scrape",))
     assert job is not None
-    worker = Worker(db, store, vm=vm_client)
+    worker = Worker(db, store, vm=vm_client, purpose="scrape")
     worker.dispatch(job, mode="bulk")
     sent = vm.dispatches[-1]
     assert sent["adapter"] == "shape_a", sent
@@ -542,7 +543,7 @@ def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(db, s
     job = jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
     assert vm.adapters == {}, "the box is fresh: nothing loaded, exactly what a rebuild looks like"
 
-    worker = Worker(db, store, vm=vm_client, adapter_dir=str(tmp_path / "adapters"))
+    worker = Worker(db, store, vm=vm_client, adapter_dir=str(tmp_path / "adapters"), purpose="scrape")
     claimed = jobs.claim(db, "test", ("scrape",))
     assert claimed is not None and int(claimed.id) == int(job)
     out = worker.handle_scrape(claimed)
@@ -582,7 +583,7 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
     novel_id = repo.create_novel(db, url, adapter_id="shape_a")
     db.set_setting("site_request_gap_s", 3600)
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
-    worker = Worker(db, store, vm=Refusing(422), adapter_dir=str(tmp_path / "adapters"))
+    worker = Worker(db, store, vm=Refusing(422), adapter_dir=str(tmp_path / "adapters"), purpose="scrape")
 
     out = worker.handle_scrape(jobs.claim(db, "test", ("scrape",)))
     assert out is not None and not out.get("ok")
@@ -592,7 +593,7 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
     )
 
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
-    blocked = Worker(db, store, vm=Refusing(409), adapter_dir=str(tmp_path / "adapters"))
+    blocked = Worker(db, store, vm=Refusing(409), adapter_dir=str(tmp_path / "adapters"), purpose="scrape")
     blocked.handle_scrape(jobs.claim(db, "test", ("scrape",)))
     assert repo.site_wait_s(db, url, 3600) > 0, "a site that answered by blocking us has been asked"
 

@@ -20,7 +20,7 @@ class FetchError(RuntimeError):
 
 
 class Blocked(FetchError):
-    """403/429/captcha/timeout — the politeness state machine backs off on this."""
+    """403/429/captcha/timeout — the site refusing us; the novel is marked blocked on this."""
 
 
 @dataclass(frozen=True)
@@ -42,31 +42,45 @@ class Fetcher(Protocol):
     def fetch(self, url: str, *, headers: dict[str, str] | None = None, browser: bool = False) -> Fetched: ...
 
 
+# What an unmeasured fetch is assumed to weigh. A chapter loop measures its own after the
+# first page, so this only ever stands in for a domain the pacer has never sized.
+NOMINAL_WORDS = 3_000
+
+# The gap is a share of the reading time, not all of it. Waiting a whole chapter's reading time
+# per fetch means scraping at reading pace, so the library would never fill ahead of a binge. A
+# fifth is the point where a visit still fits two or three chapters inside
+# `scrape_visit_budget_s` instead of one, which is what actually sets the throughput — not this
+# number alone.
+WAIT_SHARE = 0.2
+
+
 @dataclass(frozen=True)
 class Politeness:
-    """A named pace. `TIERS` is the authority: the pacer reads a tier by name, never these numbers."""
+    """The pace: how long a reader takes over a chapter, and how unevenly that is spaced."""
 
-    tier: str = "safe"
-    min_interval_s: int = 60
-    max_interval_s: int = 180
-    first_n: int = 20
-    first_n_multiplier: float = 2.0
-    backoff_s: tuple[int, ...] = (60, 300, 1800, 21600, 86400)
-    block_after_backoff: bool = True
+    wpm: int = 300
+    spread: float = 0.45
+    band_low: float = 0.5
+    band_high: float = 2.5
+    floor_s: int = 30
 
-    def interval(self, chapter_ordinal: int, domain_seen_before: bool) -> tuple[int, int]:
-        """(min, max) seconds before the next request to this domain."""
-        lo, hi = self.min_interval_s, self.max_interval_s
-        if not domain_seen_before and chapter_ordinal <= self.first_n:
-            lo, hi = int(lo * self.first_n_multiplier), int(hi * self.first_n_multiplier)
-        return lo, hi
+    def reading_s(self, words: int) -> float:
+        """How long a reader takes over `words`."""
+        return max(0, words or NOMINAL_WORDS) * 60.0 / self.wpm
+
+    def gap_s(self, words: int = 0) -> float:
+        """The middle of the next wait: the reading time of what was just fetched, scaled.
+
+        `spread` is the log-normal sigma the pacer draws around it, inside `band_low`/`band_high`
+        times this number. The skew is the point — most gaps land near here and a few run long,
+        which is what a reader's spacing looks like, and a tight band round the same average is
+        itself the tell. The band is what stops one unlucky draw from being seven times the
+        reading time and swallowing a whole visit on its own.
+        """
+        return max(self.floor_s, self.reading_s(words) * WAIT_SHARE)
 
 
-TIERS: dict[str, Politeness] = {
-    "safe": Politeness(),
-    "normal": Politeness(tier="normal", min_interval_s=30, max_interval_s=90),
-    "aggressive": Politeness(tier="aggressive", min_interval_s=10, max_interval_s=25),
-}
+PACE = Politeness()
 
 
 @dataclass(frozen=True)
@@ -155,7 +169,6 @@ class Adapter(Protocol):
     hosts: tuple[str, ...]
     user_agent: str
     needs_browser: bool = False
-    politeness: Politeness
     transforms: tuple[Step, ...] = ()
     body_tag: str
     body_attrs: tuple[tuple[str, str], ...]

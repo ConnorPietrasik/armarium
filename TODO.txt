@@ -1,2 +1,1 @@
 Containerize stuff
-A better politeness budget based on word-count; 'normal' should basically just be my normal reading speed

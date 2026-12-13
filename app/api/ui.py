@@ -15,8 +15,10 @@ from starlette.datastructures import MutableHeaders
 
 from adapters import REGISTRY
 from app import adapter_loop, adapters_runtime, jobs, purge, repo
+from app import worker as worker_mod
 from app.api.security import EdgeGuard, GuardError
 from app.db import DB
+from app.env import Config
 from app.library import entries as cast_entries
 from app.library import index as lib_index
 from app.library import reconcile as library_reconcile
@@ -90,9 +92,28 @@ def create_ui_app(
     guard: EdgeGuard,
     vm: VMClient | None = None,
     library_root: str = "",
+    loop_counts: dict[str, int] | None = None,
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, title="armarium")
     library_base = Path(library_root) if library_root.strip() else root_beside(store.root)
+    expect = loop_counts if loop_counts is not None else Config.from_env().loop_counts()
+
+    def worker_state() -> dict:
+        """How fresh the queue is, how much of it is beating, and how much was asked to beat.
+
+        The age alone cannot say whether the queue is healthy: one loop out of four reporting looks
+        exactly like four reporting, and a loop that stopped never appears in the beats at all.
+        """
+        beats = worker_mod.heartbeats(db)
+        ages = [repo.now() - v["at"] for v in beats.values()]
+        live = [a for a in ages if a <= worker_mod.HEARTBEAT_KEEP_S]
+        want = worker_mod.expected_beats(db, expect)
+        return {
+            "worker_age_s": round(max(live), 1) if live else None,
+            "worker_stale_s": worker_mod.HEARTBEAT_KEEP_S,
+            "worker_loops": len(live),
+            "worker_expected": len(want),
+        }
 
     def library_of(novel_id: int) -> Library | None:
         row = repo.get_novel(db, novel_id)
@@ -116,13 +137,7 @@ def create_ui_app(
 
     @app.get("/healthz")
     async def healthz():
-        beat = db.setting("worker_heartbeat") or {}
-        at = beat.get("at") if isinstance(beat, dict) else None
-        return {
-            "ok": True,
-            "store_free_gb": store.free_space_gb(),
-            "worker_age_s": round(repo.now() - float(at), 1) if at else None,
-        }
+        return {"ok": True, "store_free_gb": store.free_space_gb(), **worker_state()}
 
     # --- library ----------------------------------------------------------
 
@@ -395,12 +410,10 @@ def create_ui_app(
 
     @app.get("/api/queue")
     async def queue(state: str | None = None):
-        beat = db.setting("worker_heartbeat") or {}
-        at = beat.get("at") if isinstance(beat, dict) else None
         return {
             "counts": jobs.counts(db),
             "jobs": [dict(r) for r in jobs.queue(db, 200, state)],
-            "worker_age_s": round(repo.now() - float(at), 1) if at else None,
+            **worker_state(),
         }
 
     @app.post("/api/chapters/{chapter_id}/retry")
@@ -701,7 +714,6 @@ def create_ui_app(
     _SETTINGS_KEYS = (
         "provider",
         "fix_rounds",
-        "politeness_tier",
         "site_request_gap_s",
         "scrape_batch",
         "scrape_visit_budget_s",
@@ -713,7 +725,6 @@ def create_ui_app(
         return {
             "provider": provider,
             "fix_rounds": db.setting("fix_rounds"),
-            "politeness_tier": db.setting("politeness_tier"),
             "site_request_gap_s": db.setting("site_request_gap_s"),
             "scrape_batch": db.setting("scrape_batch"),
             "scrape_visit_budget_s": db.setting("scrape_visit_budget_s"),
@@ -774,7 +785,6 @@ def create_ui_app(
     @app.get("/api/doctor")
     def doctor():
         from app.doctor import run as run_doctor
-        from app.env import Config
 
         return run_doctor(Config.from_env(), local=True, vm=vm, db=db, store=store).as_dict()
 

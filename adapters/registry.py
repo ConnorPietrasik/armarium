@@ -105,7 +105,6 @@ REQUIRED_ATTRS: tuple[str, ...] = (
     "adapter_version",
     "hosts",
     "user_agent",
-    "politeness",
     "transforms",
     "body_tag",
     "body_attrs",

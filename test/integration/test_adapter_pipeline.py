@@ -46,7 +46,7 @@ def _draft(host: str) -> PiRun:
             "out/adapter.py": _source_for(host),
             "out/report.md": (
                 "# report\n\nshape: the listed-pages example; every selector quoted from pages/.\n"
-                "hosts: as declared.\npoliteness: safe.\nbulk: offered by the landing page.\n"
+                "hosts: as declared.\nbulk: offered by the landing page.\n"
             ),
         }
     )
@@ -124,7 +124,7 @@ def pipe(pipe_db, pipe_store, submit_server, vm, site, monkeypatch) -> dict:
         vm=VMClient("127.0.0.1", vm.port, "vm-token"),
         submit_url=submit_server.base_url,
         adapter_dir=pipe_store.root / "adapters",
-        types=tuple(t for t in Worker.types if t not in ("scrape", "poll")),
+        purpose="agent",
     )
     url = site.url("/read/27965/2.html")
     novel_id = repo.create_novel(pipe_db, url, state="drafting", adapter_id="shape_a")
@@ -395,9 +395,9 @@ def test_a_one_page_sample_is_not_a_verdict(pipe):
     assert len([p for p in graded["pages"] if p.get("raw_b64")]) <= 1, graded["pages"]
     novel = repo.get_novel(pipe["db"], pipe["novel_id"])
     assert novel["state"] == "failed" and "page" in (novel["error"] or ""), novel["error"]
-    assert "tier" in (novel["error"] or "") or "tier" in str([dict(e) for e in pipe["db"].recent_events(6, novel_id=pipe["novel_id"])]), (
-        novel["error"]
-    )
+    assert "too thin" in (novel["error"] or "") or "too thin" in str(
+        [dict(e) for e in pipe["db"].recent_events(6, novel_id=pipe["novel_id"])]
+    ), novel["error"]
     assert repo.active_adapter(pipe["db"], "shape_a") is None, "an ungraded draft was installed anyway"
     assert vm.healthz().get("adapter_digests") == {}, "the guest was handed an adapter nobody graded"
 

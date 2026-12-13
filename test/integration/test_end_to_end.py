@@ -32,6 +32,7 @@ def worker(db, store, vm, submit_server, router, monkeypatch):
         vm=VMClient("127.0.0.1", vm.port, "vm-token"),
         submit_url=submit_server.base_url,
         types=("scrape", "translate", "review", "fix", "poll"),
+        purpose="scrape",
     )
 
 
@@ -70,7 +71,7 @@ def test_scrape_then_translate_reaches_final(db, store, worker, site, router):
     assert progress["final"] == 3 and progress["total"] == 61
     assert repo.get_novel(db, novel_id)["state"] == "translating"
     kinds = [r["type"] for r in db.recent_events(200, novel_id)]
-    assert {"scrape", "agent", "politeness"} <= set(kinds), kinds
+    assert {"scrape", "agent", "pacing"} <= set(kinds), kinds
 
 
 def test_raw_and_translation_are_stored_side_by_side_for_corrections(db, store, worker, site, router):
@@ -170,7 +171,7 @@ def test_a_completed_novel_is_never_re_polled(db, store, worker, site, vm, route
     assert jobs.poll_due(db) == [], "the site says 已完结: nothing is due, ever"
     jobs.enqueue(db, "poll", novel_id=novel_id)
     dispatched = len(vm.dispatches)
-    polls = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, types=("poll",))
+    polls = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, types=("poll",), purpose="scrape")
     out = polls.tick(max_jobs=1)
     assert out and "completed" in out[0][1]
     assert len(vm.dispatches) == dispatched, "not one request left the guest"
@@ -186,7 +187,7 @@ def test_an_ongoing_novel_is_polled_and_only_the_new_chapters_are_fetched(db, st
     db.conn.execute("delete from chapters where novel_id = ? and number = 61", (novel_id,))
 
     jobs.enqueue(db, "poll", novel_id=novel_id)
-    polls = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, types=("poll",))
+    polls = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, types=("poll",), purpose="scrape")
     polls.tick(max_jobs=1)
     assert len(vm.dispatches) == 2
     poll = vm.dispatches[-1]
@@ -216,7 +217,7 @@ def test_a_restart_resumes_where_it_stopped(db, store, worker, site):
     first_done = [c["id"] for c in repo.chapters_in_order(db, novel_id) if c["state"] == "final"]
     assert len(first_done) == 2
 
-    again = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url)
+    again = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, purpose="agent")
     again.tick(max_jobs=4)
     second_done = [c["id"] for c in repo.chapters_in_order(db, novel_id) if c["state"] == "final"]
     assert set(first_done) < set(second_done)
@@ -278,7 +279,7 @@ def test_a_poll_that_never_happened_is_not_a_poll(db, store, worker, site, vm):
     db.write("delete from jobs where type in ('translate', 'scrape')")
     db.conn.execute("update novels set complete = 0, status = '连载中', last_poll = 0 where id = ?", (novel_id,))
     jobs.enqueue(db, "poll", novel_id=novel_id)
-    polls = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, types=("poll",))
+    polls = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, types=("poll",), purpose="scrape")
 
     out = polls.tick(max_jobs=1)
 

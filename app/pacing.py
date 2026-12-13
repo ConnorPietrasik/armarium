@@ -1,133 +1,166 @@
-"""Per-domain politeness: the one pacing the app does enforce."""
+"""Per-domain pacing: the one the app enforces."""
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import random
+import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from adapters.base import TIERS, Politeness
+from adapters.base import PACE, Politeness
 
 
 @dataclass
 class DomainState:
     domain: str
-    tier: str = "safe"
     first_seen: float = 0.0
     last_request_at: float = 0.0
     next_allowed_at: float = 0.0
     requests: int = 0
-    backoff_index: int = 0
-    consecutive_failures: int = 0
-    blocked: bool = False
+    last_words: int = 0
 
-    @property
-    def seen_before(self) -> bool:
-        return self.requests > 0
+
+_DOMAIN_FIELDS = frozenset(f.name for f in fields(DomainState))
+_NUMERIC_FIELDS = frozenset(_DOMAIN_FIELDS - {"domain"})
 
 
 @dataclass
 class Pacer:
-    politeness: Politeness = field(default_factory=lambda: TIERS["safe"])
+    politeness: Politeness = field(default_factory=lambda: PACE)
     clock: object = time.monotonic
     rng: random.Random = field(default_factory=random.Random)
     state: dict[str, DomainState] = field(default_factory=dict)
+    # Two loops can be fetching two novels off the same pacer at once, and the guest serves them
+    # on threads. RLock: `reserve` calls `domain`, and both need the one lock.
+    lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     # --- state ------------------------------------------------------------
 
-    def domain(self, domain: str, tier: str | None = None) -> DomainState:
-        st = self.state.get(domain)
-        if st is None:
-            st = DomainState(domain=domain, tier=tier or self.politeness.tier, first_seen=float(self.clock()))
-            self.state[domain] = st
-        elif tier and st.tier != tier:
-            st.tier = tier
-        return st
-
-    def floor(self, host: str, tier: str | None) -> DomainState:
-        """The state for `host`, with `tier` applied as a floor: slower is allowed, faster is not."""
-        st = self.domain(host)
-        if tier and tier in TIERS:
-            want = TIERS[tier]
-            have = TIERS.get(st.tier, self.politeness)
-            if want.min_interval_s > have.min_interval_s:
-                st.tier = tier
-        return st
+    def domain(self, domain: str) -> DomainState:
+        with self.lock:
+            st = self.state.get(domain)
+            if st is None:
+                st = DomainState(domain=domain, first_seen=float(self.clock()))
+                self.state[domain] = st
+            return st
 
     def to_dict(self) -> dict:
-        return {d: asdict(st) for d, st in self.state.items()}
+        with self.lock:
+            return {d: asdict(st) for d, st in self.state.items()}
 
     def save(self, path: str | Path) -> None:
-        Path(path).write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
+        """Written through a temp file under the lock: two savers sharing one temp path can
+        interleave into a ledger the next load cannot read."""
+        p = Path(path)
+        with self.lock:
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(json.dumps(self.to_dict(), indent=1), encoding="utf-8")
+            os.replace(tmp, p)
 
     @classmethod
     def load(cls, path: str | Path, **kw) -> Pacer:
         p = cls(**kw)
         raw = Path(path)
         if raw.exists():
-            p.state = {d: DomainState(**v) for d, v in json.loads(raw.read_text(encoding="utf-8")).items()}
+            p.state = {d: DomainState(**v) for d, v in _read_state(raw).items()}
         return p
 
     # --- decisions --------------------------------------------------------
 
-    def _politeness(self, st: DomainState) -> Politeness:
-        return TIERS.get(st.tier, self.politeness)
+    def _gap(self, st: DomainState) -> float:
+        """One wait, drawn log-normal around the reading time and held inside the band.
 
-    def wait_seconds(self, domain: str, ordinal: int | None = None) -> float:
-        """Seconds to sleep before the next request to this domain (0 = go now)."""
-        st = self.domain(domain)
-        if st.blocked:
-            return float("inf")
-        now = float(self.clock())
-        if st.next_allowed_at > now:
-            return st.next_allowed_at - now
-        pol = self._politeness(st)
-        lo, hi = pol.interval(ordinal if ordinal is not None else st.requests + 1, st.seen_before)
-        return max(0.0, min(lo, hi) + self.rng.random() * max(0.0, hi - lo))
+        Skewed on purpose: a reader is on time most gaps and occasionally much later. A tight
+        band round the same average has the same mean and reads as automation. The band stops the
+        tail from running away — an unbounded draw can outlast `scrape_visit_budget_s` by itself.
+        """
+        pol = self.politeness
+        base = pol.gap_s(st.last_words)
+        mult = min(pol.band_high, max(pol.band_low, math.exp(self.rng.gauss(0.0, pol.spread))))
+        return max(pol.floor_s, base * mult)
 
-    def allow(self, domain: str, ordinal: int | None = None) -> bool:
-        st = self.domain(domain)
-        return not st.blocked and float(self.clock()) >= st.next_allowed_at
+    def note_words(self, domain: str, words: int) -> None:
+        """What the last fetch weighed. It is what the next gap is shaped by."""
+        with self.lock:
+            self.domain(domain).last_words = int(words or 0)
+
+    def reserve(self, domain: str) -> float:
+        """Claim this domain's next slot: how long to wait before it opens.
+
+        Waiting and claiming have to be one step. Split, two loops fetching two novels off the
+        same site both read a free slot, both fetch, and the site sees double its rate. Claiming
+        does not count the request — that is `record_sent`, which happens when the wait is over
+        and the request is actually going out, so a caller that dies mid-wait leaves no phantom
+        ask in the ledger.
+        """
+        return self.reserve_if(domain, by=float("inf"))
+
+    def reserve_if(self, domain: str, *, by: float) -> float:
+        """`reserve`, but only if the wait fits inside `by` seconds; negative when it does not.
+
+        A visit-budget check and the claim are one step here, so a slot another loop takes in
+        between cannot push the real wait past what the budget was checked against. A refused
+        claim moves nothing.
+        """
+        with self.lock:
+            st = self.domain(domain)
+            now = float(self.clock())
+            due = max(now, st.next_allowed_at)
+            wait = due - now
+            if wait > by:
+                return -1.0
+            st.next_allowed_at = due + self._gap(st)
+            return wait
 
     # --- bookkeeping ------------------------------------------------------
 
-    def record_request(self, domain: str, ordinal: int | None = None) -> None:
-        st = self.domain(domain)
-        now = float(self.clock())
-        pol = self._politeness(st)
-        lo, hi = pol.interval(ordinal if ordinal is not None else st.requests + 1, st.seen_before)
-        gap = min(lo, hi) + self.rng.random() * max(0.0, hi - lo)
-        st.requests += 1
-        st.last_request_at = now
-        st.next_allowed_at = now + gap
-        st.backoff_index = 0
-        st.consecutive_failures = 0
+    def owed(self, domain: str) -> float:
+        """How long this domain's slot is still owed, without claiming it."""
+        with self.lock:
+            st = self.state.get(domain)
+            return max(0.0, st.next_allowed_at - float(self.clock())) if st else 0.0
 
-    def record_failure(self, domain: str, status: int | None = None) -> bool:
-        """Returns True when the domain has exhausted its backoff ladder (novel -> blocked)."""
-        del status
-        st = self.domain(domain)
-        pol = self._politeness(st)
-        st.consecutive_failures += 1
-        idx = st.backoff_index
-        if idx >= len(pol.backoff_s):
-            if pol.block_after_backoff:
-                st.blocked = True
-                return True
-            st.backoff_index = len(pol.backoff_s) - 1
-            st.next_allowed_at = float(self.clock()) + pol.backoff_s[-1]
-            return False
-        delay = pol.backoff_s[idx]
-        st.backoff_index = idx + 1
-        st.next_allowed_at = float(self.clock()) + delay
+    def settle(self, domain: str) -> None:
+        """Count an ask whose wait already happened, and hold this domain's next slot past it.
+
+        For a fetch that waited on a schedule of its own rather than on a claim: the charge belongs
+        to the host that answered, and only to it. A slot already reserved further out is kept, not
+        shortened — that debt was drawn before this ask, and an ask does not cancel it.
+        """
+        with self.lock:
+            st = self.domain(domain)
+            at = float(self.clock())
+            st.requests += 1
+            st.last_request_at = at
+            st.next_allowed_at = max(st.next_allowed_at, at + self._gap(st))
+
+    def record_sent(self, domain: str) -> None:
+        """Count a request that is actually going out now: the counter and the ledger stamp."""
+        with self.lock:
+            st = self.domain(domain)
+            st.requests += 1
+            st.last_request_at = float(self.clock())
+
+
+def _read_state(path: Path) -> dict:
+    """The saved entries that are this schema's. Anything else is ignored, not carried forward —
+    and not deleted either: the next save overwrites it, and a read has no business destroying the
+    operator's file. One unreadable entry does not take the rest with it; throwing away a site that
+    *was* paced puts the next ask to it out with no wait at all."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError, ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {d: v for d, v in data.items() if _is_state(d, v)}
+
+
+def _is_state(domain: str, v: object) -> bool:
+    if not isinstance(v, dict) or set(v) - _DOMAIN_FIELDS or v.get("domain") != domain:
         return False
-
-    def reset(self, domain: str) -> None:
-        """The human 'resume' button after a block."""
-        st = self.domain(domain)
-        st.blocked = False
-        st.backoff_index = 0
-        st.consecutive_failures = 0
-        st.next_allowed_at = float(self.clock())
+    return all(isinstance(v[k], (int, float)) and not isinstance(v[k], bool) for k in _NUMERIC_FIELDS if k in v)

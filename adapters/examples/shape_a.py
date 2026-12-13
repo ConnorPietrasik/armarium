@@ -13,7 +13,6 @@ from adapters.base import (
     Fetcher,
     FetchError,
     NovelMeta,
-    Politeness,
     ProbeResult,
     host_of,
 )
@@ -64,7 +63,6 @@ class ShapeAAdapter:
     hosts = HOSTS
     user_agent = USER_AGENT
     needs_browser = False
-    politeness = Politeness(tier="safe")
     transforms = TRANSFORMS
     body_tag = "span"
     body_attrs = (("id", "Content"),)

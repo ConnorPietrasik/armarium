@@ -318,17 +318,29 @@ def test_the_site_ledger_counts_asks_and_says_what_is_due(db):
     assert repo.site_host("   ") == ""
 
     assert repo.site_wait_s(db, "shape-b.example", 3600, ts=1000.0) == 0, "never asked is due now"
-    repo.note_site_contact(db, "https://shape-b.example/gl/a.html", gap_s=3600, ts=1000.0)
+    repo.claim_site(db, "https://shape-b.example/gl/a.html", 3600, ts=1000.0)
     wait = repo.site_wait_s(db, "http://shape-b.example/gl/b.html", 3600, ts=1060.0)
     assert 3600 * 0.75 - 60 <= wait <= 3600 * 1.25 - 60, wait
     assert repo.site_wait_s(db, "mirror.example", 3600, ts=1060.0) == 0, "another host is its own site"
     assert repo.site_wait_s(db, "shape-b.example", 0, ts=1060.0) == 0, "0 means no pacing"
 
-    repo.note_site_contact(db, "shape-b.example", gap_s=3600, ts=4600.0)
+    repo.claim_site(db, "shape-b.example", 3600, job_id=7, ts=6000.0)
     report = repo.site_pace_report(db, gap_s=3600)
     assert report[0]["host"] == "shape-b.example", report
     assert report[0]["fetches"] == 2 and report[0]["due"], report
-    assert repo.site_last_contact(db, "shape-b.example") == 4600.0
+    assert repo.site_last_contact(db, "shape-b.example") == 6000.0
+
+
+def test_claiming_a_site_slot_is_one_step(db):
+    """Two workers must not both see the slot free: the claim is a check-and-set in one transaction."""
+    assert repo.claim_site(db, "shape-b.example", 3600, ts=1000.0) == 0, "a site never asked is free"
+    wait = repo.claim_site(db, "https://shape-b.example/gl/b.html", 3600, ts=1060.0)
+    assert 3600 * 0.75 - 60 <= wait <= 3600 * 1.25 - 60, wait
+    assert repo.claim_site(db, "mirror.example", 3600, ts=1060.0) == 0, "another host is its own site"
+    assert repo.claim_site(db, "shape-b.example", 0, ts=1060.0) == 0, "0 means no pacing"
+    assert repo.claim_site(db, "shape-b.example", 3600, ts=1000.0 + 3600 * 1.25 + 1) == 0, "and the slot closes"
+    row = db.conn.execute("select fetches, last_job_id from site_contacts where host = 'shape-b.example'").fetchone()
+    assert row["fetches"] == 2, "a claim is the ask: one claim, one count"
 
 
 def test_the_pace_noise_is_drawn_once_and_the_wait_therefore_closes(db):
@@ -336,7 +348,7 @@ def test_the_pace_noise_is_drawn_once_and_the_wait_therefore_closes(db):
     waits = []
     for i in range(40):
         host = f"site{i}.example"
-        repo.note_site_contact(db, f"https://{host}/a.html", gap_s=240, ts=1000.0)
+        repo.claim_site(db, f"https://{host}/a.html", 240, ts=1000.0)
         waits.append(repo.site_wait_s(db, host, 240, ts=1000.0))
     assert min(waits) >= 240 * 0.75 - 1 and max(waits) <= 240 * 1.25 + 1, (min(waits), max(waits))
     assert len({round(w) for w in waits}) > 10, f"every draw was the same number: {sorted(set(waits))[:3]}"

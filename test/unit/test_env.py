@@ -102,3 +102,15 @@ def test_a_route_dialling_the_wrong_port_or_a_placeholder_fails(tmp_path):
 
     wrong = check_traefik(Config(traefik_dynamic=_route(tmp_path, "10.0.0.5", port=9999), bind="10.0.0.5"))
     assert wrong.state == "fail" and "9999" in wrong.detail, wrong.detail
+
+
+def test_the_queue_loop_counts_come_from_the_environment():
+    """Both halves, and never zero: a loop count of 0 would be a worker process that runs nothing."""
+    base = {"ARMARIUM_DB": "/tmp/a.sqlite3", "ARMARIUM_STORE": "/tmp/store"}
+    cfg = Config.from_env({**base, "ARMARIUM_SCRAPE_LOOPS": "3", "ARMARIUM_AGENT_LOOPS": "1"})
+    assert cfg.loop_counts() == {"scrape": 3, "agent": 1}
+
+    for junk in ("", "many", "2.5"):
+        assert Config.from_env({**base, "ARMARIUM_SCRAPE_LOOPS": junk}).loop_counts() == {"scrape": 2, "agent": 2}, junk
+
+    assert Config.from_env({**base, "ARMARIUM_SCRAPE_LOOPS": "0"}).loop_counts()["scrape"] == 1

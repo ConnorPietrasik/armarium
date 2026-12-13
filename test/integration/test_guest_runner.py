@@ -430,7 +430,7 @@ def test_healthz_answers_whether_agents_could_run_now(guest):
     ).json()
     agents = out["agents"]
     assert agents["pi"].endswith("/pi") and agents["key"] is True
-    assert agents["briefs"] == ["translator"] and agents["concurrency"] == 1
+    assert agents["briefs"] == ["translator"] and agents["concurrency"] == 2
     assert agents["runs"] == 0 and agents["last"] is None
     assert agents["router"]["pushed"] is True and agents["router"]["addrs"] == ["203.0.113.9"]
 

@@ -215,7 +215,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             anomalies_seen += [a.as_dict() for a in order]
 
     if payload.pacing:
-        db.event("politeness", f"{payload.pacing}", novel_id=novel_id)
+        db.event("pacing", f"{payload.pacing}", novel_id=novel_id)
 
     counts = jobs.counts(db)
     pending = counts.get("ready", 0) + counts.get("running", 0)

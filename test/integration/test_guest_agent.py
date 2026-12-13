@@ -89,7 +89,7 @@ def test_bulk_scrape_from_the_guest_lands_as_chapters_and_queued_work(db, store,
     )
     assert out["submitted"] is True and out["status"] == 200
     assert out["chapters"] == 61, "one polite bulk request, not 61 page loads"
-    assert agent.waits == [], "and a first bulk download waits for nothing"
+    assert len(agent.waits) == 1, f"the TOC probe is free, the download waits behind it: {agent.waits}"
 
     chapters = repo.chapters_in_order(db, novel_id)
     assert [c["number"] for c in chapters[:3]] == [1, 2, 3]
@@ -100,7 +100,7 @@ def test_bulk_scrape_from_the_guest_lands_as_chapters_and_queued_work(db, store,
     assert novel_id, "and the app never contacted the site itself"
 
 
-def test_a_chapter_by_chapter_scrape_waits_the_politeness_interval(db, store, agent, client, submit_server, site):
+def test_a_chapter_by_chapter_scrape_waits_the_pace(db, store, agent, client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     client.dispatch_scrape(
         novel_id=novel_id,
@@ -110,11 +110,11 @@ def test_a_chapter_by_chapter_scrape_waits_the_politeness_interval(db, store, ag
         chapters=[1, 2, 3],
         submit_to=submit_server.base_url,
     )
-    assert len(agent.waits) == 2, "a wait between pages, none before the first one"
-    from adapters import REGISTRY
+    assert len(agent.waits) == 3, f"the probe is free on a domain nobody has asked, every chapter waits: {agent.waits}"
+    from adapters.base import PACE
 
-    floor = REGISTRY["shape_a"].politeness.min_interval_s
-    assert all(w >= floor for w in agent.waits), f"{agent.waits} under the {floor}s tier floor"
+    floor = PACE.floor_s
+    assert all(w >= floor for w in agent.waits), f"{agent.waits} under the {floor}s floor"
 
 
 def test_chapter_mode_fetches_only_what_was_asked(db, store, agent, client, submit_server, site):
@@ -353,7 +353,7 @@ def test_an_empty_applied_allowlist_reports_the_digest_of_empty(tmp_path):
         db = DB.open(tmp_path / "doctor.sqlite3")
         cfg = Config(vm_ip="127.0.0.1", vm_port=guest.port, submit_token="vm-token")
         assert check_allowlist(cfg, db, client).state == "ok", "an empty list is a real answer"
-        assert Worker(db, Store(tmp_path / "store"), vm=client).sync_allowlist() is None
+        assert Worker(db, Store(tmp_path / "store"), vm=client, purpose="scrape").sync_allowlist() is None
     finally:
         server.shutdown(), server.server_close()
 
@@ -493,3 +493,17 @@ def test_the_mock_and_the_real_guest_answer_the_push_the_same_way(agent, client,
         assert real_state.pop("pushed_utc") and fake_state.pop("pushed_utc")
         assert fake_state == real_state
         assert vm.healthz()["firewall"]["egress"]["hosts_pin"] == f"{payload['host']} -> 203.0.113.7"
+
+
+def test_a_probe_is_charged_to_the_pacer_so_the_next_ask_is_scheduled_past_it(db, store, agent, client, site):
+    """A probe is a second request to the site inside one poll. It must not wait — the visit that
+    follows already claimed the site's slot — but a pacer that has not seen it schedules the next
+    ask too soon."""
+    before = agent.pacer.to_dict()
+    client.probe(site.url(BOOK_URL), "shape_a")
+    assert agent.waits == [], "and it does not queue behind anything"
+
+    paced = agent.pacer.to_dict()
+    asked = [d for d, st in paced.items() if st["requests"] > (before.get(d) or {}).get("requests", 0)]
+    assert asked, f"the probe left no trace on the schedule: {paced}"
+    assert all(paced[d]["next_allowed_at"] > paced[d]["last_request_at"] for d in asked), paced

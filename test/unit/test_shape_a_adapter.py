@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from adapters.base import TIERS, Blocked, cross_check
+from adapters.base import PACE, Blocked, cross_check
 from adapters.examples.shape_a import HOSTS, ShapeAAdapter
 from app.fetch import HttpFetcher
 from test.mocks.synthetic_site import SYNTH_AUTHOR, SYNTH_TITLE, chapter_titles
@@ -166,11 +166,10 @@ def test_shape_a_proves_the_url_offset_rule(adapter, probe):
         assert url_num == ref.number + 1
 
 
-def test_politeness_tiers_are_data(adapter):
-    assert adapter.politeness.tier == "safe"
-    assert (TIERS["safe"].min_interval_s, TIERS["safe"].max_interval_s) == (60, 180)
-    assert TIERS["normal"].min_interval_s == 30
-    assert TIERS["aggressive"].min_interval_s == 10
+def test_the_pace_is_one_number(adapter):
+    """The pacer owns the one pace; an adapter declares no politeness of its own."""
+    assert PACE.wpm == 300
+    assert PACE.reading_s(3_000) == 600.0, "a 3k chapter is ten minutes at 300 WPM"
 
 
 def test_adapter_has_no_network_of_its_own(adapter):

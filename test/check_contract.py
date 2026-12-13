@@ -203,7 +203,6 @@ def check_reference_adapters(rep: Report) -> None:
                 "site_id",
                 "adapter_version",
                 "hosts",
-                "politeness",
                 "user_agent",
                 "body_tag",
                 "body_attrs",

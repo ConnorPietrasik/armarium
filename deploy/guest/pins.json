@@ -1,5 +1,5 @@
 {
-  "image_version": "0.2.13",
+  "image_version": "0.2.15",
   "arch_bootstrap": {
     "url": "https://archive.archlinux.org/iso/2026.11.01/archlinux-bootstrap-2026.11.01-x86_64.tar.zst",
     "sha256": "655bc99849b80859173fa39338a6c910185e952173f6a1a61526cfa34ab8339c",
@@ -25,9 +25,9 @@
     "version": "1.8.0",
     "note": "Installed with `npm install -g` (bin /usr/bin/pi). pi's default tool list includes bash, so every role gets an explicit --tools allowlist from agent-config/roles.json."
   },
-  "disk_gb": 12,
-  "ram_mb": 8192,
-  "vcpus": 4,
-  "sizing_note": "The server profile. A smaller dev build overrides with ARMARIUM_GUEST_RAM_MB / _VCPUS / _DISK_GB. How many agent runs fit is decided by MemoryMax on armarium-agent.service, not by ram_mb.",
+  "disk_gb": 32,
+  "ram_mb": 16384,
+  "vcpus": 8,
+  "sizing_note": "The one profile, sized with headroom on a 50 GB host: 16 GB of RAM for two concurrent agent runs, 32 GB of root for the image. How many agent runs fit is decided by MemoryMax on armarium-agent.service, not by ram_mb.",
   "note": "No browser, no playwright, nothing beyond curl/iproute2. `fd` is not cosmetic: pi's find tool shells out to it and the box has no network to download one."
 }

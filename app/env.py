@@ -73,6 +73,10 @@ class Config:
     library_root: str = ""
     adapter_dir: str = ""
     min_free_gb: int = 20
+    # How many queue loops run per purpose. Fetching and translating are already
+    # separate; this is how many novels each half keeps in flight.
+    scrape_loops: int = 2
+    agent_loops: int = 2
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -103,7 +107,13 @@ class Config:
             library_root=(e.get("ARMARIUM_LIBRARY") or "").strip(),
             adapter_dir=(e.get("ARMARIUM_ADAPTER_DIR") or "").strip(),
             min_free_gb=num("ARMARIUM_MIN_FREE_GB", 20),
+            scrape_loops=max(1, num("ARMARIUM_SCRAPE_LOOPS", 2)),
+            agent_loops=max(1, num("ARMARIUM_AGENT_LOOPS", 2)),
         )
+
+    def loop_counts(self) -> dict[str, int]:
+        """Loops per purpose, as `--role worker` would run them from this environment."""
+        return {"scrape": self.scrape_loops, "agent": self.agent_loops}
 
     def missing_for_run(self) -> list[str]:
         out = []

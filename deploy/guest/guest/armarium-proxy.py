@@ -132,16 +132,8 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             self.send_error(502, f"{host}: {type(e).__name__}")
             return
         head = f"{self.command} {u.path or '/'}{('?' + u.query) if u.query else ''} HTTP/1.1\r\n"
-        lines = b"".join(
-            f"{k}: {v}\r\n".encode()
-            for k, v in self.headers.items()
-            if k.lower() not in ("proxy-connection", "connection")
-        )
-        body = (
-            self.rfile.read(int(self.headers.get("content-length") or 0))
-            if self.headers.get("content-length")
-            else b""
-        )
+        lines = b"".join(f"{k}: {v}\r\n".encode() for k, v in self.headers.items() if k.lower() not in ("proxy-connection", "connection"))
+        body = self.rfile.read(int(self.headers.get("content-length") or 0)) if self.headers.get("content-length") else b""
         remote.sendall(head.encode() + lines + b"Connection: close\r\n\r\n" + body)
         self._pump(remote, read_client=False)
 

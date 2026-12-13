@@ -8,7 +8,7 @@ Whether the app should be a container is open. Next agent session (human or AI) 
 
 ## Open question
 
-Is Armarium’s app a container? Undecided. Nothing changed. Current state: host process — `deploy/systemd/armarium.service`, `User=armarium`, `python -m app.main --role all` from `/opt/armarium-repo`.
+Is Armarium’s app a container? Undecided. Nothing changed. Current state: host processes — `deploy/systemd/armarium@.service` (`ui`, `submit`, `worker`), `User=armarium`, `python -m app.main --role` from `/opt/armarium-repo`.
 
 ## Finding (argues against current shape)
 
@@ -26,7 +26,7 @@ Verified by inspection: app needs nothing from host. `app/main.py`, `app/api/ui.
 
 ~300 lines (not whole `deploy/`):
 
-- `deploy/systemd/armarium.service` (37 lines) → compose block
+- `deploy/systemd/armarium@.service` (39 lines) → three compose blocks
 - `deploy/setup.sh` “the service: user, unit, and what it is allowed to write” (~68/470 lines; other 5 sections survive: packages, state dirs, secrets, libvirt network, 2× firewall rules)
 - `deploy/portcullis/fragments.md` §6 “update flow’s `08-update.sh` tail” (~55/268 lines; `make update` does it)
 - `app/doctor_host.py` `systemd_unit` + `unit_state_paths` checks (~90 lines)
@@ -65,7 +65,7 @@ Deleted `test_every_check_the_runbook_table_promises_exists` (`test/unit/test_do
 
 ## Also worth knowing
 
-`TODO.txt`: 5 open items, all translation pipeline, none deploy: word-count politeness budget, immutability, deterministic checks (raw char can be correct for some shapes), remove tool-call budget, remove `thinking: auto` behaviour.
+`TODO.txt`: 1 open item: containerize. The word-count politeness budget that used to sit here is done: pacing is now the reading time of the chapter just fetched.
 
 `AGENTS.md`: binding rules — no capability caps in translation path; app does no auth (Traefik injects edge credential, app re-checks on all routes except `/healthz`); 2 ports, only UI port routed; scraper VM only thing with internet.
 

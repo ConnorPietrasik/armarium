@@ -16,11 +16,10 @@ Write `findings.md`. Nothing else. You cannot edit the adapter, and you are not 
 
 The automated run loads the module and executes it over these pages. It refuses a file that
 imports anything off the allowlist, one whose `probe()` finds no title or no chapter list, one
-whose chapters come back with HTML markup in them, one that declares a politeness tier of zero,
-one that asks for URLs nobody showed it, and one that sets `needs_browser` — this build has no
-browser, so that flag means every chapter arrives empty. If `checks.json` has blocking findings,
-say so once
-and stop: there is no point reviewing a draft that does not execute.
+whose chapters come back with HTML markup in them, one that asks for URLs nobody showed it, and
+one that sets `needs_browser` — this build has no browser, so that flag means every chapter
+arrives empty. If `checks.json` has blocking findings, say so once and stop: there is no point
+reviewing a draft that does not execute.
 
 What it cannot see is the thing you are here for: **text that reads fine and is not the chapter.**
 An adapter that returns the synopsis instead of chapter one, or the chapter plus the "related
@@ -49,8 +48,7 @@ plausible prose that every later stage will translate with great care for six hu
 5. **Does it overreach?** Count what the adapter fetches per chapter. Refetching the index for
    every chapter turns a 291-page book into 582 requests. A download URL that was constructed
    rather than read off the landing page will fail on a real site. Hosts that nothing on these
-   pages mentions, and a politeness tier faster than the site's own pace, are both blocking
-   problems: the owner's IP is the one that pays.
+   pages mentions are a blocking problem: the owner's IP is the one that pays.
 6. **Does it only work on these pages?** A selector keyed to something present only on page one,
    a regex anchored to a string from the seed page, an `id` that appears three times in the
    document. Compare two pages of the same book and see whether the rule still holds.
@@ -69,7 +67,7 @@ Name the page file inside the detail — a drafter on round two has to find the 
 guessing what you were looking at.
 
 Kinds: `mis_parse`, `chrome_in_body`, `missing_chapters`, `wrong_number`, `wrong_identity`,
-`overfetch`, `politeness`, `note_lost`, `fragile`, `unsafe`, `other`.
+`overfetch`, `note_lost`, `fragile`, `unsafe`, `other`.
 
 `blocking` means one of two things: the pipeline would store text that is not the chapter, or it
 would ask a site for more than it should. Nothing else earns that word — a draft you would have

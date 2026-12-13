@@ -114,7 +114,9 @@ rm -rf "$RUN/store"
 export ARMARIUM_DB="$RUN/armarium.sqlite3" ARMARIUM_STORE="$RUN/store" \
        ARMARIUM_STORE_PREFIX="$RUN" ARMARIUM_BIND="$HOST_ADDR" \
        ARMARIUM_SUBMIT_URL="http://$HOST_ADDR:$SUBMIT_PORT"
-"$PY" -m app.main --role all >>"$LOG" 2>&1 &
+"$PY" -m app.main --role ui >>"$LOG" 2>&1 &
+pids+=($!)
+"$PY" -m app.main --role submit >>"$LOG" 2>&1 &
 pids+=($!)
 for _ in $(seq 1 40); do
   curl -fsS -m 2 "http://$HOST_ADDR:$SUBMIT_PORT/machine/healthz" \
@@ -252,7 +254,7 @@ print(f"    guest allowlist: {before['domains']} -> {after['domains']} domain(s)
       f"sha {after['allowlist_sha256'][:12]}")
 paced = after.get("pacer") or {}
 for host, st in paced.items():
-    print(f"    pacing {host}: {st.get('requests')} request(s), tier {st.get('tier')}, "
+    print(f"    pacing {host}: {st.get('requests')} request(s), "
           f"next allowed in {max(0.0, (st.get('next_allowed_at') or 0) - (st.get('last_request_at') or 0)):.0f}s")
 PY
 "$PY" - <<'PY' || fail "the run's own summary could not be printed"

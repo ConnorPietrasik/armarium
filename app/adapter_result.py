@@ -82,9 +82,8 @@ def apply_draft(
     rounds = adapter_loop.rounds_allowed(db)
     if not checks.get("graded", True):
         reason = (
-            f"stopped on evidence too thin to grade: {checks.get('evidence_pages') or 0} page(s) "
-            f"on the {checks.get('evidence_tier') or 'named'} tier — check the site answers, or set a "
-            "faster `adapter_evidence_tier`, then queue the draft again"
+            f"stopped on evidence too thin to grade: {checks.get('evidence_pages') or 0} page(s) — "
+            "check the site answers, then queue the draft again"
         )
         adapter_loop.park(db, novel_id, rounds=rounds, findings=blocking, site_id=site_id, reason=reason)
         nxt = "parked"

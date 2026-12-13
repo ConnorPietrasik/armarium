@@ -21,15 +21,14 @@ def create_novel(
     author: str | None = None,
     source_lang: str = "zh",
     target_lang: str = "en",
-    politeness_tier: str = "safe",
     fix_rounds: int = 4,
     adapter_id: str | None = None,
     state: str = "queued",
 ) -> int:
     created = db.insert(
         "insert or ignore into novels(url, title, author, state, created_at, source_lang, target_lang, "
-        "politeness_tier, fix_rounds, adapter_id) values(?,?,?,?,?,?,?,?,?,?)",
-        (url, title, author, state, now(), source_lang, target_lang, politeness_tier, fix_rounds, adapter_id),
+        "fix_rounds, adapter_id) values(?,?,?,?,?,?,?,?,?)",
+        (url, title, author, state, now(), source_lang, target_lang, fix_rounds, adapter_id),
     )
     if created:
         return created
@@ -66,20 +65,6 @@ def release_site_wait(db: DB, url_or_host: str) -> bool:
     return row is not None and float(row["next_at"]) <= now() + 1.0
 
 
-def note_site_contact(db: DB, host: str, *, job_id: int | None = None, gap_s: int = 0, ts: float | None = None) -> None:
-    """Record that we are about to ask this site for something."""
-    host = site_host(host)
-    if not host:
-        return
-    at = float(ts if ts is not None else now())
-    db.write(
-        "insert into site_contacts(host, last_at, next_at, fetches, last_job_id) values(?,?,?,1,?) "
-        "on conflict(host) do update set last_at = excluded.last_at, next_at = excluded.next_at, "
-        "fetches = site_contacts.fetches + 1, last_job_id = excluded.last_job_id",
-        (host, at, _next_allowed(at, int(gap_s or 0)), job_id),
-    )
-
-
 def site_wait_s(db: DB, host: str, gap_s: int, *, ts: float | None = None) -> float:
     """Seconds until this site may be asked again. 0 means now."""
     gap_s = int(gap_s or 0)
@@ -96,6 +81,30 @@ def site_wait_s(db: DB, host: str, gap_s: int, *, ts: float | None = None) -> fl
     if nxt is None:
         return max(0.0, float(row["last_at"]) + gap_s - at)
     return max(0.0, float(nxt) - at)
+
+
+def claim_site(db: DB, host: str, gap_s: int, *, job_id: int | None = None, ts: float | None = None) -> float:
+    """Take this site's next slot, or say how long it is still owed — one transaction, so two
+    workers cannot both see the slot free and both ask.
+
+    This is the ledger's only stamp: one claim is one ask, counted whether or not the request that
+    follows ever leaves the box.
+    """
+    host = site_host(host)
+    if not host or gap_s <= 0:
+        return 0.0
+    at = float(ts) if ts is not None else now()
+    with db.write_transaction():
+        row = db.conn.execute("select next_at from site_contacts where host = ?", (host,)).fetchone()
+        if row is not None and row["next_at"] is not None and float(row["next_at"]) > at:
+            return float(row["next_at"]) - at
+        db.conn.execute(
+            "insert into site_contacts(host, last_at, next_at, fetches, last_job_id) values(?,?,?,1,?) "
+            "on conflict(host) do update set last_at = excluded.last_at, next_at = excluded.next_at, "
+            "fetches = site_contacts.fetches + 1, last_job_id = excluded.last_job_id",
+            (host, at, _next_allowed(at, gap_s), job_id),
+        )
+    return 0.0
 
 
 def site_pace_report(db: DB, *, gap_s: int = 0) -> list[dict]:

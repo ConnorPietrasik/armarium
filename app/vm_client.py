@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
 from app import scrape_contract, translate_contract
+
+# Two numbers, not one. The connect is short: a guest that is not answering should fail in seconds,
+# not hold a queue loop for hours. The read is long, because a bulk download and an agent run
+# legitimately take hours and the guest bounds its own work from the payload — cutting one off is a
+# chapter that costs money twice; the write rides with the read, because the pushes are megabytes of
+# JSON. `SAFETY_NET_S` is only what catches a guest that took the call and never answered; it is not
+# a budget anyone should plan around.
+CONNECT_S = 10.0
+SAFETY_NET_S = 6 * 3600.0
+# The guest's quick calls answer by writing a small file.
+ADMIN_S = 60.0
+# One chapter-list page, through the proxy.
+PROBE_S = 300.0
+HEALTHZ_S = 5.0
 
 
 class VMError(RuntimeError):
@@ -26,23 +41,32 @@ class VMClient:
     host: str
     port: int
     token: str
-    timeout: float = 30.0
+    timeout: float = SAFETY_NET_S
     extra_headers: dict[str, str] = field(default_factory=dict)
 
     @property
     def base(self) -> str:
         return f"http://{self.host}:{self.port}"
 
-    def _post(self, path: str, payload: dict, *, timeout: float | None = None, scrape_refused: bool = True) -> dict:
+    def _post(self, path: str, payload: dict, *, read_s: float | None = None, scrape_refused: bool = True) -> dict:
         if not self.host or not self.port:
             raise VMError("ARMARIUM_VM_IP/ARMARIUM_GUEST_PORT not configured")
+        started = time.monotonic()
+        read = self.timeout if read_s is None else read_s
         try:
             r = httpx.post(
                 f"{self.base}{path}",
                 json=payload,
-                timeout=timeout or self.timeout,
+                timeout=httpx.Timeout(connect=CONNECT_S, read=read, write=read, pool=CONNECT_S),
                 headers={"Authorization": f"Bearer {self.token}", **self.extra_headers},
             )
+        except httpx.ConnectTimeout as e:
+            raise VMError(f"the scraper VM is not reachable at {self.base}: no connection within {CONNECT_S:.0f}s") from e
+        except httpx.TimeoutException as e:
+            elapsed = time.monotonic() - started
+            raise VMError(
+                f"the scraper VM did not answer {path} within {elapsed:.0f}s; the guest was reachable but stopped responding"
+            ) from e
         except httpx.HTTPError as e:
             raise VMError(f"VM unreachable at {self.base}: {type(e).__name__}") from e
         if r.status_code == 401:
@@ -63,7 +87,7 @@ class VMClient:
         try:
             r = httpx.get(
                 f"{self.base}/guest/healthz",
-                timeout=min(5.0, self.timeout),
+                timeout=httpx.Timeout(HEALTHZ_S),
                 headers={"Authorization": f"Bearer {self.token}"},
             )
         except httpx.HTTPError as e:
@@ -73,7 +97,7 @@ class VMClient:
         return r.json() if r.content else {}
 
     def push_router(self, host: str, addrs: list[str], port: int = 443, *, note: str = "") -> dict:
-        return self._post("/guest/router", {"host": host, "addrs": addrs, "port": port, "note": note})
+        return self._post("/guest/router", {"host": host, "addrs": addrs, "port": port, "note": note}, read_s=ADMIN_S)
 
     def model_probe(self, models_url: str) -> dict:
         """Ask the guest to call the model router with the key **it** holds, and report the answer."""
@@ -81,7 +105,7 @@ class VMClient:
             "/guest/model_probe",
             {"models_url": models_url},
             scrape_refused=False,
-            timeout=scrape_contract.MODEL_PROBE_TIMEOUT_S + 10.0,
+            read_s=scrape_contract.MODEL_PROBE_TIMEOUT_S + 10.0,
         )
 
     def push_adapter(self, site_id: str, source: str, digest: str, *, note: str = "") -> dict:
@@ -89,34 +113,38 @@ class VMClient:
         return self._post(
             "/guest/adapter",
             {"site_id": site_id, "source": source, "digest": digest, "note": note},
-            timeout=max(self.timeout, 60.0),
+            read_s=ADMIN_S,
         )
 
-    def fetch_pages(self, url: str, *, limit: int | None = None, budget_s: float | None = None, tier: str = "normal") -> dict:
+    def fetch_pages(self, url: str, *, limit: int | None = None, budget_s: float | None = None) -> dict:
         """Fetch the pages an adapter has to be written from."""
-        body: dict = {"url": url, "tier": tier}
+        body: dict = {"url": url}
         if limit:
             body["limit"] = int(limit)
         budget = float(budget_s or 0)
         if budget:
             body["budget_s"] = budget
-        return self._post("/dispatch/evidence", body, timeout=max(self.timeout, budget + 120.0, 600.0))
+        return self._post("/dispatch/evidence", body)
 
     def check_adapter(self, site_id: str, source: str, pages: list[dict], url: str = "", *, timeout_s: float = 180.0) -> dict:
-        """Ask the guest to run a drafted adapter over the pages it was drafted from."""
+        """Ask the guest to run a drafted adapter over the pages it was drafted from.
+
+        The guest bounds this itself and runs no model, so the app's wait is the same bound plus
+        slack — not the safety net.
+        """
         return self._post(
             "/guest/adapter/check",
             {"site_id": site_id, "source": source, "pages": pages, "url": url, "timeout_s": timeout_s},
-            timeout=timeout_s + 30.0,
             scrape_refused=False,
+            read_s=timeout_s + 300.0,
         )
 
-    def dispatch_translate(self, payload: dict, *, timeout_s: float) -> dict:
-        """Hand one job to the agent runner in the guest."""
+    def dispatch_translate(self, payload: dict) -> dict:
+        """Hand one job to the agent runner in the guest. The guest bounds its own run from
+        payload["timeout_s"]; the app's wait is the safety net."""
         return self._post(
             translate_contract.DISPATCH_PATH,
             payload,
-            timeout=max(self.timeout, timeout_s),
             scrape_refused=False,
         )
 
@@ -125,7 +153,7 @@ class VMClient:
         return self._post(
             "/dispatch/probe",
             {"url": url, "adapter": adapter, "session_id": session_id},
-            timeout=max(self.timeout, 180.0),
+            read_s=PROBE_S,
         )
 
     def dispatch_scrape(
@@ -140,12 +168,10 @@ class VMClient:
         submit_to: str | None = None,
         session_id: str | None = None,
         budget_s: int | None = None,
-        politeness: str | None = None,
     ) -> dict:
         payload: dict[str, Any] = {
             "novel_id": novel_id,
             "url": url,
-            "politeness": politeness,
             "adapter": adapter,
             "mode": mode,
             "session_id": session_id,
@@ -158,11 +184,7 @@ class VMClient:
             payload["limit"] = int(limit)
         if submit_to:
             payload["submit_to"] = submit_to
-        return self._post(
-            "/dispatch/scrape",
-            payload,
-            timeout=max(self.timeout, (float(budget_s) + 120.0) if budget_s else 0.0, 600.0),
-        )
+        return self._post("/dispatch/scrape", payload)
 
     def push_allowlist(self, domains: list[str], *, note: str = "") -> dict:
-        return self._post("/guest/allowlist", {"domains": domains, "note": note})
+        return self._post("/guest/allowlist", {"domains": domains, "note": note}, read_s=ADMIN_S)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -193,16 +194,43 @@ def requeue_archived(db: DB, novel_id: int) -> int:
 
 def release_stale(db: DB, older_than_s: float) -> int:
     return db.changed(
-        "update jobs set state = 'ready', claimed_by = null, not_before = null where state = 'claimed' and claimed_at < ?",
+        "update jobs set state = 'ready', claimed_by = null, claimed_at = null, not_before = null "
+        "where state = 'claimed' and claimed_at < ?",
         (now() - older_than_s,),
     )
 
 
-def release_claims_by(db: DB, claimed_by: str) -> int:
-    """Give back the jobs *this* worker was holding when it last died."""
+def renew_claims(db: DB, worker: str, *, ts: float | None = None) -> int:
+    """Say "still working on these", so another loop's stale sweep leaves them alone.
+
+    Without it a job older than the sweep is handed to a second worker while the first is
+    still inside it, and both write the same chapter.
+    """
     return db.changed(
-        "update jobs set state = 'ready', claimed_by = null, not_before = null where state = 'claimed' and claimed_by = ?",
-        (claimed_by,),
+        "update jobs set claimed_at = ? where state = 'claimed' and claimed_by = ?",
+        (now() if ts is None else ts, worker),
+    )
+
+
+def release_slot_claims(db: DB, pattern: str, *, alive: Callable[[str], bool] | None = None) -> int:
+    """Give back the claims a `LIKE pattern` matches whose owner is gone.
+
+    Scoped to the slot so a loop taking over never touches another purpose's, slot's or host's
+    in-flight job — and to owners that are provably dead (`alive`), so a sibling process
+    working the same slot on the same host keeps the job it is inside.
+    """
+    rows = db.conn.execute(
+        "select id, claimed_by from jobs where state = 'claimed' and claimed_by like ? escape '\\'",
+        (pattern,),
+    ).fetchall()
+    ids = [int(r["id"]) for r in rows if alive is None or not alive(str(r["claimed_by"]))]
+    if not ids:
+        return 0
+    marks = ",".join("?" * len(ids))
+    return db.changed(
+        f"update jobs set state = 'ready', claimed_by = null, claimed_at = null, not_before = null "
+        f"where state = 'claimed' and id in ({marks})",
+        tuple(ids),
     )
 
 
@@ -255,16 +283,45 @@ def window_blocks(window: dict, ts: float) -> bool:
     return (minutes < lo or minutes >= hi) if lo <= hi else (minutes < lo and minutes >= hi)
 
 
-POLL_INTERVAL_S = 24 * 3600
+# A week, because that is what a poll costs and what it buys. The chapters a serial published since
+# the last poll are fetched in one visit either way, so weekly fetches the same pages as daily and
+# pays the "is anything new" probe a seventh as often. What it gives up is latency: a book can be up
+# to nine days behind. For a library that is being built ahead of a reader, that is the cheaper side
+# to be on — and `site_request_gap_s` is what stops a library of novels on one site from turning a
+# poll pass into hours of scrape-loop time.
+POLL_INTERVAL_S = 7 * 24 * 3600
+# Each novel gets its own share of two days either side, fixed for the life of the row. Without it a
+# first pass probes every novel it has at once, and every novel of one serial comes due together.
+POLL_JITTER_S = 2 * 24 * 3600
+
+
+def poll_offset(novel_id: int) -> float:
+    """This novel's share of the jitter, stable across restarts so nothing has to be stored."""
+    return ((novel_id * 2654435761) % (2 * POLL_JITTER_S + 1)) - POLL_JITTER_S
+
+
+def poll_at(row: sqlite3.Row, *, interval: int = POLL_INTERVAL_S) -> float:
+    """When this novel's next poll falls due. 0.0 when the site has never been asked about it."""
+    last = row["last_poll"]
+    if last is None:
+        return 0.0
+    return float(last) + interval + poll_offset(int(row["id"]))
 
 
 def poll_due(db: DB, *, interval: int = POLL_INTERVAL_S, ts: float | None = None) -> list[sqlite3.Row]:
+    """Novels whose next poll is due and that do not already have one queued or in flight.
+
+    A novel the site marks 完结 is never here: it is scraped once in bulk and never polled again.
+    """
     now = ts if ts is not None else time.time()
-    return list(
-        db.conn.execute(
-            "select * from novels where complete = 0 and archived = 0 "
-            "and state not in ('paused', 'blocked') "
-            "and (last_poll is null or last_poll < ?) order by coalesce(last_poll, created_at)",
-            (now - interval,),
-        )
-    )
+    rows = db.conn.execute(
+        "select * from novels where complete = 0 and archived = 0 "
+        "and state not in ('paused', 'blocked') "
+        # Widened by the jitter: an early poll is due before `interval` has passed.
+        "and (last_poll is null or last_poll < ?) "
+        "and not exists (select 1 from jobs j where j.novel_id = novels.id and j.type = 'poll' "
+        "                and j.state in ('ready', 'claimed')) "
+        "order by coalesce(last_poll, created_at)",
+        (now - max(0, interval - POLL_JITTER_S),),
+    ).fetchall()
+    return sorted((r for r in rows if now >= poll_at(r, interval=interval)), key=lambda r: poll_at(r, interval=interval))

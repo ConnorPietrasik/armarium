@@ -37,7 +37,7 @@ if command -v curl >/dev/null && [ "$PORT" != "0" ]; then
     echo "    edge probe ok: ${HOST}:${PORT}/healthz answered"
   else
     echo "    FAIL edge probe: nothing answered on ${HOST}:${PORT}/healthz" >&2
-    echo "         (is the unit up? systemctl status armarium — and is the bind address this box?)" >&2
+    echo "         (is the unit up? systemctl status armarium@ui — and is the bind address this box?)" >&2
     [ "$status" -gt 1 ] || status=2
   fi
 fi

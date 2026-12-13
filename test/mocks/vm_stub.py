@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import base64
 import hmac
 import json
+import random
 import shutil
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
 
@@ -24,6 +23,28 @@ from app.guest import agent as guest_agent
 from app.pacing import Pacer
 from test.mocks import pi
 from test.mocks.http import QuietServer
+
+PACER_SEED = 20240607
+
+
+class SimClock:
+    """The guest's clock, which moves when it says it slept.
+
+    Tests must not sleep for real, but a pacer whose slots are reserved and never drained thinks
+    time is frozen, and a visit then looks like it ran out of budget having done no work.
+    """
+
+    def __init__(self) -> None:
+        self.t = time.monotonic()
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self._lock:
+            return self.t
+
+    def advance(self, seconds: float) -> None:
+        with self._lock:
+            self.t += max(0.0, float(seconds))
 
 
 class MockVM:
@@ -53,7 +74,10 @@ class MockVM:
         self.adapters: dict[str, str] = {}
         self.adapter_sources: dict[str, str] = {}
         self.pacer_path = self.state_dir / "pacing.json"
-        self.pacer = Pacer.load(self.pacer_path)
+        # Seeded: how many chapters fit in a visit is a draw, and a double that changes
+        # shape between runs makes a test pass or fail on luck rather than on behaviour.
+        self.clock = SimClock()
+        self.pacer = Pacer.load(self.pacer_path, rng=random.Random(PACER_SEED), clock=self.clock)
         self.journal: list[dict] = []
         self.dispatches: list[dict] = []
         self.probes: list[str] = []
@@ -278,6 +302,9 @@ class MockVM:
         probe_adapter = use or self.adapter
         with self._fetcher() as fetch:
             pr = probe_adapter.probe(fetch, url)
+        host = scrape_contract.host_of(url)
+        if host:
+            self.pacer.settle(host)  # what the real guest does: counted, not waited on
         summary = {
             "site_id": probe_adapter.site_id,
             "adapter": f"{probe_adapter.site_id}@{probe_adapter.adapter_version}",
@@ -308,8 +335,7 @@ class MockVM:
                     limit=int(payload.get("limit") or 0),
                     budget_s=float(payload.get("budget_s") or 0) or None,
                     pacer=self.pacer,
-                    tier=str(payload.get("tier") or "normal"),
-                    sleep=lambda _s: None,
+                    sleep=self.clock.advance,
                 )
         except guest_evidence.Refused as e:
             raise Blocked(str(e), status=e.status) from e
@@ -378,60 +404,10 @@ class MockVM:
             )
         if named:
             self.adapter = REGISTRY.get(named) or self.adapter
+        if self.faults["fail_scrape"] == "blocked":
+            raise Blocked(url, 403, "site blocked us (simulated)")
         with self._fetcher() as fetch:
-            pr = self.adapter.probe(fetch, url)
-            if self.faults["fail_scrape"] == "blocked":
-                raise Blocked(url, 403, "site blocked us (simulated)")
-            body: dict[str, Any] = {
-                "novel_id": payload.get("novel_id"),
-                "source_url": pr.meta.source_url,
-                "adapter": f"{self.adapter.site_id}@{self.adapter.adapter_version}",
-                "session_id": payload.get("session_id"),
-                "meta": {
-                    "title": pr.meta.title,
-                    "author": pr.meta.author,
-                    "synopsis": pr.meta.synopsis,
-                    "status": pr.meta.status,
-                    "complete": pr.meta.complete,
-                    "chapters_list": [{"number": c.number, "title": c.title, "kind": c.kind} for c in pr.chapters],
-                },
-                "chapters": [],
-            }
-            walked: set[str] = set()
-            tier = str(payload.get("politeness") or "") or None
-            if pr.bulk_links and payload.get("mode", "bulk") == "bulk":
-                walked |= {_hosts(link.url) for link in pr.bulk_links}
-                bulk = self.adapter.bulk(fetch, pr.meta)
-                body["mode"] = "bulk"
-                body["bulk_b64"] = base64.b64encode(bulk.raw).decode()
-                for ch in self.adapter.bulk_chapters(bulk):
-                    body["chapters"].append(_chapter_json(ch))
-            else:
-                body["mode"] = "chapters"
-                started = time.monotonic()
-                wanted = payload.get("chapters")
-                refs = [r for r in pr.numbered if wanted is None or r.number in wanted]
-                budget = float(payload.get("budget_s") or 0) or None
-                cap = int(payload.get("limit") or 10_000)
-                for ref in refs[:cap]:
-                    host = _hosts(ref.url)
-                    wait = self.pacer.wait_seconds(host)
-                    if (
-                        budget is not None
-                        and body["chapters"]
-                        and wait != float("inf")
-                        and time.monotonic() - started + wait + scrape_contract.FETCH_GRACE_S > budget
-                    ):
-                        body["meta"]["visit_stopped"] = (
-                            f"time budget {budget:.0f}s: fetched {len(body['chapters'])} of {min(cap, len(refs))} pages this visit"
-                        )
-                        break
-                    self.pacer.floor(host, tier)
-                    self.pacer.record_request(host)
-                    walked.add(host)
-                    ch = self.adapter.chapter(fetch, ref)
-                    body["chapters"].append(_chapter_json(ch, raw=True))
-        body["pacing"] = scrape_contract.pacing_for(self.pacer, url, walked)
+            body = scrape_contract.run_scrape(self.adapter, fetch, payload, pacer=self.pacer, sleep=self.clock.advance)
         self.pacer.save(self.pacer_path)
 
         if self.faults["no_submit"]:
@@ -595,26 +571,6 @@ class MockVM:
             }
         )
         return {"applied": applied, "sha256": self.allowlist_sha256, "reloaded": True, "restart": False}
-
-
-def _hosts(url: str) -> str:
-    return (urlparse(url).hostname or "").lower()
-
-
-def _chapter_json(ch: Any, *, raw: bool = False) -> dict:
-    out = {
-        "number": ch.number,
-        "title": ch.title,
-        "kind": ch.kind,
-        "url": ch.url,
-        "text": ch.text,
-        "metadata": ch.metadata,
-    }
-    if raw:
-        out["raw_b64"] = base64.b64encode(ch.raw).decode()
-    elif ch.metadata.get("raw_ref"):
-        out["raw_ref"] = True
-    return out
 
 
 class _Handler(BaseHTTPRequestHandler):
