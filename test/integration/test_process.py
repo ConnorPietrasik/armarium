@@ -239,9 +239,7 @@ def test_the_panel_sees_the_loops_of_another_process(tmp_path):
             health = wait_worker_heartbeat(
                 f"http://127.0.0.1:{port}/healthz",
                 worker,
-                ready=lambda b: b.get("worker_age_s") is not None
-                and b["worker_age_s"] < 60
-                and b["worker_loops"] == b["worker_expected"],
+                ready=lambda b: b.get("worker_age_s") is not None and b["worker_age_s"] < 60 and b["worker_loops"] == b["worker_expected"],
             )
             assert health["worker_loops"] == health["worker_expected"], health
             db_path = tmp_path / "armarium.sqlite3"
@@ -324,9 +322,7 @@ def wait_job_closed(db_path: Path, proc: subprocess.Popen, deadline: float = 40.
     return False
 
 
-def wait_worker_heartbeat(
-    url: str, proc: subprocess.Popen, deadline: float = 40.0, ready: Callable[[dict], bool] | None = None
-) -> dict:
+def wait_worker_heartbeat(url: str, proc: subprocess.Popen, deadline: float = 40.0, ready: Callable[[dict], bool] | None = None) -> dict:
     end = time.monotonic() + deadline
     while time.monotonic() < end:
         if proc.poll() is not None:

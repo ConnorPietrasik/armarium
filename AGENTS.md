@@ -1,5 +1,5 @@
 # Definition of done
-Before you claim that a change is "done", make sure it works. `make check` `make test` `make integration` `make lint`. All of them must pass. `make test-live` is separate, only runs when ARMARIUM_LIVE=1 (and ARMARIUM_LLM_API_KEY is set) and never in CI.
+Before you claim that a change is "done", make sure it works. `make check` `make test` `make integration` `make lint`. All of them must pass. `make test-live` is separate and does a real run; use it to verify after major changes.
 
 # Commands
 `make venv` - create .venv virtual env and install Armarium + dev dependencies
@@ -28,3 +28,6 @@ Before you claim that a change is "done", make sure it works. `make check` `make
 # Comments / Docs 
 - Comments / docs must be brief and only where necessary. 
 - Never write history / restating code / non-essential decisions.
+
+# Dev
+- Unparenthesised except A, B: is fine. Python 14, PEP 758.

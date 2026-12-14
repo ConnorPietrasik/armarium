@@ -15,12 +15,23 @@ select = [
     "RUF100",
     "PLW0603",  # global statement
     "RET504",
+    "T20",   # print(): request-path code reports through db.event, not stdout
 ]
 ignore = [
     "E501",   # line length: the formatter wraps at `line-length`, it does not forbid a long string
     "B008",   # function call in default arg (FastAPI Depends)
     "SIM108",  # ternary over if/else (clarity wins for state machines)
 ]
+
+# The CLIs and the guest's own processes talk to stdout; app/ request-path code does not.
+[lint.per-file-ignores]
+"test/**" = ["T20"]
+"deploy/**" = ["T20"]
+"app/main.py" = ["T20"]
+"app/doctor.py" = ["T20"]
+"app/adapters_runtime.py" = ["T20"]
+"app/guest/**" = ["T20"]
+"app/library/reconcile.py" = ["T20"]
 
 [lint.isort]
 known-first-party = ["adapters", "app"]

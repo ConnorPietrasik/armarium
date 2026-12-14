@@ -1,74 +1,45 @@
-This file used to be a deploy runbook; it is now a decision note about whether to containerise Armarium.
+# Should Armarium’s app be a Docker container or remain three host processes run by systemd?
 
-Armarium is a self-hosted Chinese→English novel scraper/translator. App = FastAPI + SQLite + object store + queue loop in a process. Scraper VM = KVM guest, only egress, runs translation agents. Deploys to Portcullis home-server fleet (panel repo `~/Desktop/AgentStuff/portcullis`).
-
-Previous file: 492-line deploy runbook. Deleted — never run against a server, duplicated `deploy/setup.sh`, described a deploy shape now in question.
-
-Whether the app should be a container is open. Next agent session (human or AI) should pick up the question and the investigation below.
-
-## Open question
-
-Is Armarium’s app a container? Undecided. Nothing changed. Current state: host processes — `deploy/systemd/armarium@.service` (`ui`, `submit`, `worker`), `User=armarium`, `python -m app.main --role` from `/opt/armarium-repo`.
+Currently three host processes: `deploy/systemd/armarium@.service` instantiated as `ui`, `submit` and `worker`, `User=armarium`, `python -m app.main --role %i` from `/opt/armarium-repo`.
 
 ## Finding (argues against current shape)
 
-Portcullis documents “add an app” as a container: `README.md:84` (new app = compose service on network “edge” + router/service in `compose/traefik/dynamic/` + optional Authelia rule → `make update`), `docs/RUNBOOK.md` “Add an app” (demonstrated with `jellyfin` compose service).
+Portcullis documents “add an app” as a container: **New app** = compose service on network “edge” + router/service in compose/traefik/dynamic/ + optional authelia rule → `make update` (Portcullis/README.md:84), and its docs/RUNBOOK.md “Add an app” demonstrates it with a jellyfin compose service.
 
-Host processes are exceptions with stated reasons: `panel-api` (`docs/ARCHITECTURE.md:32`: “has to be on the host (GPU metrics from `/sys` and `sudo -n panel-do`)”; `AGENTS.md:17`: “FastAPI host service (systemd, user: panel)”), `panel-ddns` (systemd timer). Armarium has neither reason.
+Systemd processes are the exception there, for stated reasons: panel-api “has to be on the host (GPU metrics from /sys and `sudo -n panel-do`)” (Portcullis/docs/ARCHITECTURE.md:32), “FastAPI host service (systemd, user: panel; …)” (Portcullis/AGENTS.md:17), and panel-ddns is a systemd timer. Armarium has neither reason.
 
-Precedent for Armarium’s shape (web app, `/models` bind mount, state dir) in `compose/docker-compose.yml:85` (`panel-web`): `build: ./panel-frontend` (local build, no registry), `restart: unless-stopped`, healthcheck, `panel.manage=true` label, `networks: [edge]`, bind mount `- /models/gen-output:/gen:ro`. Armarium differs only in npm build. Python web app with SQLite = easiest container in stack.
+The precedent for Armarium’s shape — web app, bind-mounted `/models`, a state dir — is the “panel-web” compose service at Portcullis/compose/docker-compose.yml:85: `build: ./panel-frontend` (local build, no registry), `restart: unless-stopped`, healthcheck, `panel.manage=true` for the Services view, `networks: [edge]`, and a `/models/gen-output:/gen:ro` bind mount. panel-web needs an npm build; Armarium has no build step at all, so it is the easier container in that stack.
 
-## Why app doesn’t need host process
+## Why the app doesn’t need a host process
 
-Verified by inspection: app needs nothing from host. `app/main.py`, `app/api/ui.py`, `app/worker.py` import FastAPI, uvicorn, sqlite3, threading, `socket` (for `gethostname()`). Only `subprocess` call in app: adapter check (see below). All `ufw`, `virsh`, `systemctl`, `docker network inspect` calls in codebase are in `app/doctor_host.py` (doctor’s host half, run from host checkout).
+Nothing the app runs needs the host. The host-facing calls — `ufw`, `virsh`, `systemctl`, the unit and its state paths — all live in `app/doctor_host.py`, the doctor’s host half, run by an operator from a host checkout. The app’s own children are `app/guest/agent.py`, guest-side (`pi`, `systemctl try-reload-or-restart armarium-proxy.service`), and `app/guest_evidence.py`’s adapter-check child, which a container can spawn too.
 
 ## Obsolete if we containerise
 
-~300 lines (not whole `deploy/`):
+Total ~280 lines, not the whole `deploy/` directory.
 
-- `deploy/systemd/armarium@.service` (39 lines) → three compose blocks
-- `deploy/setup.sh` “the service: user, unit, and what it is allowed to write” (~68/470 lines; other 5 sections survive: packages, state dirs, secrets, libvirt network, 2× firewall rules)
-- `deploy/portcullis/fragments.md` §6 “update flow’s `08-update.sh` tail” (~55/268 lines; `make update` does it)
-- `app/doctor_host.py` `systemd_unit` + `unit_state_paths` checks (~90 lines)
-- `deploy/update.sh` “restage venv and restart unit” → rebuild
+- `deploy/systemd/armarium@.service` → three compose service blocks
+- “the service: user, unit, and what it is allowed to write” section in `deploy/setup.sh`
+- “§6 setup/08-update.sh — the tail, and the flag to turn it off” in `deploy/portcullis/fragments.md`
+- `check_systemd_unit` and `check_unit_state_paths` in `app/doctor_host.py`
+- “restage venv and restart unit” in `deploy/update.sh` → an image rebuild
 
-Gains: panel Services view (`panel.manage` label, host process can’t get), `make update` lifecycle + snapshot rollback, restart policy, healthcheck.
+Gains: panel Services view (a host process can’t get the `panel.manage` label); `make update` for the update lifecycle, including snapshot rollback; restart policy; healthcheck.
 
 ## Container won’t fix
 
-`app/adapter_loop.py:309` runs model-written Python unconditionally in app process (local run always happens; guest run best-effort). Runs in child with only AST name gate (`adapters/registry.check_source`) + env allowlist. No seccomp/netns/fs confinement. Can open DB, make outbound requests. Container won’t fix: app needs egress to model router and guest → container inherits both. Fix: separate throwaway no-egress sandbox, or move check to guest.
+`app/adapter_loop.check` runs model-written Python unconditionally in the app process — the local run always happens, the guest run is best-effort. It runs in a child with only an AST name gate (`adapters/registry.check_source`) and an env allowlist: no seccomp, netns or filesystem confinement, so it can open the DB and make outbound requests. A container does not fix that, because the app needs egress to the model router and the guest and the container inherits both. Fix it with a throwaway no-egress sandbox, or move the check into the guest.
 
 ## Container won’t change
 
-Edge credential still required (`ARMARIUM_EDGE_KEY`). Neighbouring container on `edge` network can reach app by IP, bypass Traefik. Re-check as necessary after as before.
+The edge credential (`ARMARIUM_EDGE_KEY`) is still required, and a neighbouring container on the edge network can still reach the app by IP and bypass Traefik. Re-check as necessary after, not instead of, as before.
 
 ## Orthogonal (don’t touch)
 
-`deploy/guest/` (~1,770 lines): image build (`build.sh`, `pins.json`, `domain.xml.in`), egress proxy, nftables policy, 5 guest systemd units, boot unit, `local-loop.sh` (only e2e harness), `parse_env.py`. Scraper VM stays KVM guest whatever app runs on: reads hostile HTML on model’s behalf, needs kernel-enforced egress confinement. Same reason Portcullis’ `servitor` is a VM. Container question doesn’t touch this.
+`deploy/guest/` (~2,100 lines) all stays: image build (`build.sh`, `pins.json`, `domain.xml.in`), egress proxy, nftables policy, the guest’s systemd units, the VM boot unit, `local-loop.sh`, `parse_env.py`. The scraper VM stays a KVM guest whatever the app runs on: it reads hostile web content on the model’s behalf and needs kernel-enforced egress confinement. Same reason Portcullis’ `servitor` is a VM.
 
-Also survives: `deploy/portcullis/traefik-dynamic/` (route + middleware; upstream → compose service name, `__ARMARIUM_EDGE_KEY__` stays), `deploy/portcullis/authelia-rule.yml`, `fragments.md` §1-5, `deploy/doctor.sh`, `sync.sh`, `survey.sh`, `ufw_rule.sh`. Don’t wipe `deploy/`: guest build + most host prep unaffected.
-
-## Stranded refs to fix deliberately
-
-Deleting the runbook left 22 code refs to a file with no steps:
-
-- `deploy/setup.sh` ×11 (“RUNBOOK step 3”, “RUNBOOK steps 1-2”, “RUNBOOK step 6”)
-- `app/doctor_host.py` ×5 (“RUNBOOK step 3; prove it from inside the guest”, “RUNBOOK step 6”)
-- `app/doctor.py` ×2
-- `app/env.py` ×1
-- `Makefile` ×1 (`deploy/portcullis/RUNBOOK.md`)
-- `test/unit/test_doctor_host.py` ×1 (a failure-message string)
-
-Most → “run `deploy/doctor.sh`” (prints the fix). Step numbering load-bearing only in these strings.
-
-Deleted `test_every_check_the_runbook_table_promises_exists` (`test/unit/test_doctor_host.py`): parsed runbook Step 8 table to cross-check doctor check names. Bad idea: unit test parsing prose when doctor knows its own check names.
-
-## Also worth knowing
-
-`TODO.txt`: 1 open item: containerize. The word-count politeness budget that used to sit here is done: pacing is now the reading time of the chapter just fetched.
-
-`AGENTS.md`: binding rules — no capability caps in translation path; app does no auth (Traefik injects edge credential, app re-checks on all routes except `/healthz`); 2 ports, only UI port routed; scraper VM only thing with internet.
+Also survives: `deploy/portcullis/traefik-dynamic/` (route + middleware; `__ARMARIUM_EDGE_KEY__` stays, upstream becomes the compose service name), `deploy/portcullis/authelia-rule.yml`, `fragments.md` §1-5, `deploy/doctor.sh`, `deploy/sync.sh`, `deploy/survey.sh`, `deploy/ufw_rule.sh`. Don’t wipe `deploy/`: the guest build and most host prep are unaffected.
 
 ## Recommendation
 
-The finding argues for containerising; the cheap moment to change is now, before first server deploy.
+Containerise, and do it now — before the first server deploy is the cheap moment.

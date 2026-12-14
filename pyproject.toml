@@ -19,7 +19,6 @@ dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
     "ruff>=0.6",
-    "pyflakes>=3.2",
 ]
 # Traditional -> Simplified normalisation (languages/zh t2s transform).
 # No adapter in v1 needs it; declaring t2s without this installed is a hard error.

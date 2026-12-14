@@ -39,11 +39,11 @@ test-live: venv
 
 lint: venv
 	.venv/bin/ruff check app adapters test deploy
-	.venv/bin/python test/lint_python.py
+	.venv/bin/ruff format --check app adapters test deploy
 
 format: venv
 	.venv/bin/ruff check --fix app adapters test deploy
-	.venv/bin/ruff format app adapters test
+	.venv/bin/ruff format app adapters test deploy
 
 doctor-local: venv
 	$(ENV_LOAD); $(PY) -m app.doctor --local

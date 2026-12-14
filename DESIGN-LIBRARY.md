@@ -16,11 +16,12 @@ app/
     text/{encoding,normalize,html_extract,split,numerals}.py
     pipeline/anomaly.py
     library/{entries,layout,index,ledger,rename,reconcile}.py
-    agent_loop.py agent_result.py adapter_loop.py adapter_result.py llm.py translate_contract.py
+    agent_loop.py agent_result.py translate_contract.py
+    adapter_loop.py adapter_result.py adapters_runtime.py guest_evidence.py
 adapters/{base,registry}.py        # no site adapter is ever committed; agent-config/roles/*.md are the briefs
 static/
-test/{unit,pipeline,integration,mocks,mocks_test,live}
-    check_contract.py lint_python.py
+test/{unit,integration,mocks,mocks_test,live}
+    check_contract.py
 deploy/guest/               # the scraper VM image build
 test/mocks/synthetic_site.py # the sample pages are generated; no site capture is committed
 ```

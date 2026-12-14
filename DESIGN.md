@@ -12,7 +12,7 @@ The app doesn’t require any authentication - it’s fronted with authelia.
 
 The key decision here is to separate it into a scraper VM and the app process doing everything else. The agents run in the VM - the app dispatches work to it and ingests what comes back.
 
-The app is three host processes under systemd (`deploy/systemd/armarium@.service` instantiated as `ui`, `submit` and `worker`; `User=armarium`, running out of `/opt/armarium-repo`), not a container — the shape Servitor deploys in. Whether that should change is open; `deploy/portcullis/RUNBOOK.md` is the note arguing for it.
+The app is three host processes under systemd (`deploy/systemd/armarium@.service` instantiated as `ui`, `submit` and `worker`; `User=armarium`, running out of `/opt/armarium-repo`), not a container — the shape Servitor deploys in. `deploy/portcullis/RUNBOOK.md` recommends changing that.
 
 ```
 

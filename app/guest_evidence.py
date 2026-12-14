@@ -196,7 +196,7 @@ def main() -> int:
     try:
         req = json.loads(raw.decode("utf-8", "replace") or "{}")
     except ValueError as e:
-        print(f"guest_evidence: request is not JSON: {e}", file=sys.stderr)
+        print(f"guest_evidence: request is not JSON: {e}", file=sys.stderr)  # noqa: T201
         return 2
     out = run_check(
         str(req.get("source") or ""),

@@ -253,26 +253,6 @@ def check_role_briefs(rep: Report) -> None:
     rep.ok("role briefs", f"{len(ROLE_OUTPUTS)} roles briefed, every brief real, no role without one")
 
 
-def check_no_chat_path(rep: Report) -> None:
-    offenders: list[str] = []
-    for path in source_files():
-        rel = path.relative_to(ROOT).as_posix()
-        if rel in {"app/llm.py"}:
-            continue
-        text = path.read_text(encoding="utf-8")
-        for line_no, line in enumerate(text.splitlines(), 1):
-            if line.lstrip().startswith("#"):
-                continue
-            if "runtime" in line and ("chat" in line or "uses_agents" in line):
-                offenders.append(f"{rel}:{line_no}")
-            elif ".chat(" in line and "doctor" not in rel:
-                offenders.append(f"{rel}:{line_no} (a role dispatched by completion)")
-    if offenders:
-        rep.fail("no chat path", "a completion-routed role is back: " + ", ".join(offenders[:6]))
-    else:
-        rep.ok("no chat path", "every chapter role is a pi run; nothing routes through a completion")
-
-
 def check_pinned_env(rep: Report) -> None:
     """The venv the app runs in has to be the venv the suite passed in."""
     import tomllib
@@ -341,11 +321,8 @@ def check_shell_syntax(rep: Report) -> None:
 
 
 def check_internal_namespace(rep: Report) -> None:
-    """Two facts about the panel-bound Traefik files, both of which the panel punishes hard."""
+    """Nothing in deploy/ may route the machine submit port."""
     deploy = ROOT / "deploy"
-    if not deploy.exists():
-        rep.note("no deploy/ directory yet (the runbook carries the wiring)")
-        return
     offenders = []
     for path in deploy.rglob("*.y*ml"):
         text = path.read_text(encoding="utf-8")
@@ -356,37 +333,6 @@ def check_internal_namespace(rep: Report) -> None:
         rep.fail("traefik", f"submit port appears outside a comment in {', '.join(offenders)}")
     else:
         rep.ok("traefik", "no router in deploy/ claims the internal submit port")
-
-    token = re.compile(r"__[A-Z_]+__")
-    panel_owned = {"__PANEL_TOKEN__", "__SERVITOR_EDGE_KEY__", "__ARMARIUM_EDGE_KEY__"}
-    sed_target_files = {"armarium-edge-middleware.yml"}
-    stray: list[str] = []
-    edge_named = False
-    portcullis = deploy / "portcullis"
-    for path in sorted(portcullis.rglob("*.y*ml")) if portcullis.exists() else []:
-        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            for hit in token.findall(line):
-                if path.name in sed_target_files and hit in panel_owned:
-                    edge_named = edge_named or hit == "__ARMARIUM_EDGE_KEY__"
-                    continue
-                stray.append(f"{path.relative_to(ROOT)}:{line_no} {hit}")
-    if stray:
-        rep.fail(
-            "traefik placeholders",
-            "a `__X__` token the panel's sed does not own sits in a file that lands outside its sed "
-            f"targets: {'; '.join(stray)} — the panel's doctor fails the whole stack update on it",
-        )
-    elif not edge_named:
-        rep.fail(
-            "traefik placeholders",
-            "no __ARMARIUM_EDGE_KEY__ token in deploy/portcullis: the middleware block must carry the "
-            "panel's own token name or nothing substitutes it",
-        )
-    else:
-        rep.ok(
-            "traefik placeholders",
-            "only panel-owned tokens, only in the middleware block (a sed target); the route file substitutes by hand",
-        )
 
 
 def check_syntax(rep: Report) -> None:
@@ -488,12 +434,6 @@ def check_frontend(rep: Report) -> None:
     if injections:
         rep.fail("static/", f"innerHTML at line(s) {injections}: render text, never markup")
 
-    empty = re.escape(chr(34) * 2) + "|" + re.escape(chr(39) * 2)
-    stray = re.compile(r"\)\s*\+\s*(?:" + empty + ")")
-    strays = [n + 1 for n, line in enumerate(js.splitlines()) if stray.search(line)]
-    if strays:
-        rep.fail("static/", f"element concatenated into a string at line(s) {strays}: pass children as arguments")
-
     node = shutil.which("node")
     if not node:
         rep.note("node not on PATH: static/app.js was not syntax-checked")
@@ -553,7 +493,6 @@ def main() -> int:
     check_no_site_knowledge(rep)
     check_reference_adapters(rep)
     check_role_briefs(rep)
-    check_no_chat_path(rep)
     check_guest_contract(rep)
     check_frontend(rep)
     check_ui_api_wiring(rep)

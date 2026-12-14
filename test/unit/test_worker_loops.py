@@ -147,9 +147,7 @@ def test_a_split_box_is_expected_to_have_only_the_halves_it_runs(db, store):
 def test_expected_beats_name_the_process_that_registered_them(db, store):
     record_plan(db, "host:1:1", {"scrape": 2})
     assert expected_beats(db) == {"host:1:1:scrape:1", "host:1:1:scrape:2"}
-    assert expected_beats(db, {"agent": 1}) == {"host:1:1:scrape:1", "host:1:1:scrape:2"}, (
-        "registrations win over the environment"
-    )
+    assert expected_beats(db, {"agent": 1}) == {"host:1:1:scrape:1", "host:1:1:scrape:2"}, "registrations win over the environment"
     drop_plan(db, "host:1:1")
     assert expected_beats(db, {"agent": 1}) == {"agent:1"}, "nothing registered: the environment stands in, nameless"
 
