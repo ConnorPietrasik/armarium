@@ -168,7 +168,6 @@ def _cli(argv: list[str] | None = None) -> int:
         return 2
     db = DB.open(cfg.db_path)
     db.init()
-    db.migrate()
     store = Store.open(cfg.store_root)
 
     if args.command == "list":

@@ -54,8 +54,7 @@ curl -fsS -m 6 -H "Authorization: Bearer $ARMARIUM_SUBMIT_TOKEN" \
 "$PY" - "$RUN/healthz-before.json" <<'PY' || fail "the app was not healthy before the loop started"
 import json, sys
 h = json.load(open(sys.argv[1]))
-print(f"    agent {h['agent_version']}, adapters {list(h['adapters'])}, "
-      f"{h['domains']} domain(s) allowed, uptime {h['uptime_s']}s")
+print(f"    agent {h['agent_version']}, adapters {list(h['adapters'])}, uptime {h['uptime_s']}s")
 PY
 
 if [[ -r $HERE/images/manifest.json ]]; then
@@ -102,6 +101,7 @@ if [[ -f $HERE/guest_key ]] && ssh -o StrictHostKeyChecking=no -o UserKnownHosts
   ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
     -i "$HERE/guest_key" "root@$VM_IP" \
     "grep -q ARMARIUM_EGRESS_PORTS /etc/armarium/guest.env && sed -i 's/^ARMARIUM_EGRESS_PORTS=.*/ARMARIUM_EGRESS_PORTS=\"80 443 $SITE_PORT\"/' /etc/armarium/guest.env || echo 'ARMARIUM_EGRESS_PORTS=\"80 443 $SITE_PORT\"' >> /etc/armarium/guest.env;
+     grep -q ARMARIUM_EGRESS_PRIVATE /etc/armarium/guest.env && sed -i 's|^ARMARIUM_EGRESS_PRIVATE=.*|ARMARIUM_EGRESS_PRIVATE=$SITE_HOST/32|' /etc/armarium/guest.env || echo 'ARMARIUM_EGRESS_PRIVATE=$SITE_HOST/32' >> /etc/armarium/guest.env;
      systemctl restart armarium-nft; journalctl -u armarium-nft --no-pager -o cat -n 1" \
     2>&1 | sed 's/^/    /' || echo "    (could not reach the guest over ssh: the firewall will keep 80 443 only)"
 else
@@ -134,36 +134,9 @@ echo "    the app answers 403 for a request that never came through Traefik at a
 [[ $code == 401 ]] || fail "the machine listener answered without a token"
 [[ $ui_code == 401 || $ui_code == 403 ]] || fail "a guarded UI route answered without the edge key"
 
-note "3. the domain, and the worker that carries it to the guest"
-"$PY" - "$SITE_HOST" <<'PY' || fail "the mock site is not answering"
-import os
-import sys
-
-from app import repo
-from app.db import DB
-from app.store import Store
-
-db = DB.open(os.environ["ARMARIUM_DB"])
-Store(os.environ["ARMARIUM_STORE"])
-repo.allowlist_add(db, sys.argv[1])
-db.conn.commit()
-print(f"    allowlist row: {sys.argv[1]} — the app owns this list; the guest is told, not asked")
-PY
+note "3. the worker that carries the adapters to the guest"
 ARMARIUM_VM_IP="$VM_IP" "$PY" -m app.main --role worker >>"$LOG" 2>&1 &
 pids+=($!)
-for _ in $(seq 1 40); do
-  grep -q "pushed 1 domain" "$LOG" 2>/dev/null && break
-  sleep 0.5
-done
-for _ in $(seq 1 40); do
-  guest_domains=$(curl -fsS -m 5 -H "Authorization: Bearer $ARMARIUM_SUBMIT_TOKEN" \
-    "http://$VM_IP:$GUEST_PORT/guest/healthz" | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["domains"])' 2>/dev/null || echo 0)
-  [[ "${guest_domains:-0}" -ge 1 ]] && break
-  sleep 0.5
-done
-[[ "${guest_domains:-0}" -ge 1 ]] \
-  && echo "    the guest now enforces $guest_domains domain(s) — the worker pushed them, this script did not" \
-  || fail "the guest still has no allowlist after 20s: the worker's sync did not land"
 
 note "3b. the operator installs an adapter, and the worker carries it to the guest"
 INSTALL_LOG="$RUN/adapter-install.json"
@@ -247,11 +220,9 @@ PY
 note "6. what the guest did, and what the app stored"
 curl -fsS -m 6 -H "Authorization: Bearer $ARMARIUM_SUBMIT_TOKEN" \
   "http://$VM_IP:$GUEST_PORT/guest/healthz" >"$RUN/healthz-after.json" || true
-"$PY" - "$RUN/healthz-before.json" "$RUN/healthz-after.json" <<'PY' || fail "the app's state after the run is not what the run claimed"
+"$PY" - "$RUN/healthz-after.json" <<'PY' || fail "the app's state after the run is not what the run claimed"
 import json, sys
-before, after = (json.load(open(p)) for p in sys.argv[1:3])
-print(f"    guest allowlist: {before['domains']} -> {after['domains']} domain(s), "
-      f"sha {after['allowlist_sha256'][:12]}")
+after = json.load(open(sys.argv[1]))
 paced = after.get("pacer") or {}
 for host, st in paced.items():
     print(f"    pacing {host}: {st.get('requests')} request(s), "
@@ -291,9 +262,7 @@ if command -v ssh >/dev/null && [[ -f $HERE/guest_key ]]; then
     -o ConnectTimeout=6 -i "$HERE/guest_key" "root@$VM_IP" \
     'nft list table inet armarium | grep -E "counter name|policy" ;
      echo "    --- direct egress as the agent user, no proxy:";
-     runuser -u armarium -- curl -m 6 -sS -o /dev/null -w "    curl to a site outside the proxy: %{http_code}\n" https://example.com/ 2>&1 | tail -1;
-     echo "    --- through the proxy, domain not on the list:";
-     runuser -u armarium -- curl -m 6 -x http://127.0.0.1:8888 -sS http://archive.archlinux.org/ 2>&1 | tail -1' \
+     runuser -u armarium -- curl -m 6 -sS -o /dev/null -w "    curl to a site outside the proxy: %{http_code}\n" https://example.com/ 2>&1 | tail -1' \
     2>&1 | sed 's/^/    /' || echo "    (ssh into the guest failed: the counters above are from the host side)"
 else
   echo "    (no ssh key at deploy/guest/guest_key: skipped)"

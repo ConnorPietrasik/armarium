@@ -57,6 +57,5 @@ worker = Worker(db, store, vm=vm, adapter_dir=os.environ.get("ARMARIUM_ADAPTER_D
 if dry:
     print("--dry-run: nothing pushed")
     raise SystemExit(0)
-print("allowlist:", worker.sync_allowlist() or "already agreed")
 print("adapters:", worker.sync_adapters() or "already agreed")
 PY

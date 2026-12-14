@@ -90,10 +90,15 @@ def model_probe(models_url: str, api_key: object, *, timeout_s: float = MODEL_PR
     return out
 
 
-def allowlist_sha256(domains: object) -> str:
-    """The one definition of "which allowlist is applied right now"."""
-    cleaned = sorted({str(d).strip().lower() for d in list(domains) if str(d).strip()})
-    return hashlib.sha256(json.dumps(cleaned).encode()).hexdigest()
+def site_id_for(url: str) -> str:
+    """A deterministic site id from a URL's host: `shape-a.example` -> `shape_a_example`."""
+    host = host_of(url)
+    if not host:
+        raise ValueError(f"{url!r} names no host")
+    slug = re.sub(r"[^a-z0-9]+", "_", host).strip("_")
+    if not slug or slug[0].isdigit():
+        slug = f"site_{slug}"
+    return slug[:48]
 
 
 def router_sha256(host: str, addrs: object, port: int) -> str:
@@ -195,7 +200,8 @@ def run_scrape(
         wait = max((pace.owed(host) for host in hosts), default=0.0)
         if wait > 0:
             sleep(wait)
-        bulk = adapter.bulk(fetch, pr.meta)
+        # A whole-novel file is bytes, not a DOM, so it is never rendered whatever the site needs.
+        bulk = adapter.bulk(fetch.bytes_only(), pr.meta)
         served = host_of(str(bulk.url))
         if served:
             pace.settle(served)
@@ -244,6 +250,9 @@ SAMPLE_CHAPTERS = 3
 RESERVED_OTHER = 2
 SAMPLE_CHARS = 4_000
 REPLAY_SLACK = 6
+
+_TAG = re.compile(r"<[^>]+>")
+_SCRIPTISH = re.compile(r"<(script|style)\b.*?</\1>", re.S | re.I)
 
 _HREF = re.compile(r"""<a\b[^>]*?href\s*=\s*["']([^"']+)["\']""", re.I)
 _SKIP_EXT = (
@@ -365,6 +374,17 @@ def collect_evidence(
             pace.record_sent(host)
         try:
             got = fetch.fetch(url)
+            # Markup with no words in it is a page whose words are JavaScript, so script and style
+            # text is stripped before the count. Rendering is the only way an adapter for this site
+            # can be written at all: the emptiness is the evidence. The gate is `installed`, not the
+            # browser's presence — a guest always carries the object; the binary may be missing.
+            markup = _TAG.sub(" ", _SCRIPTISH.sub(" ", decode_bytes(got.body).text))
+            browser = getattr(fetch, "browser", None)
+            if not word_count(markup) and browser is not None and getattr(browser, "installed", True):
+                if host:
+                    # the render is a second request to the same host, so it is charged like one
+                    pace.record_sent(host)
+                got = fetch.fetch(url, browser=True)
         except Blocked as e:
             if not [p for p in pages if p.get("text")]:
                 raise
@@ -400,7 +420,7 @@ def collect_evidence(
                 "name": _name_for(url, len(pages) + 1),
                 "url": url,
                 "outside": outside,
-                "status": got.status,
+                "status": got.status or None,
                 "encoding": decoded.encoding,
                 "bytes": len(got.body),
                 "chars": len(text),
@@ -463,7 +483,7 @@ class ReplayFetcher:
         self.asked: list[str] = []
         self.missing: list[str] = []
 
-    def fetch(self, url: str, *, headers: dict | None = None, browser: bool = False) -> Fetched:
+    def fetch(self, url: str, *, headers: dict | None = None, browser: bool | None = None) -> Fetched:
         self.asked.append(url)
         if len(self.asked) > self.cap:
             raise FetchError(url, None, f"replay budget ({self.cap} fetches) exhausted")
@@ -472,6 +492,9 @@ class ReplayFetcher:
             self.missing.append(url)
             raise FetchError(url, None, "not in the evidence set")
         return Fetched(url=url, status=200, body=raw, headers={"content-type": "text/html; charset=utf-8"})
+
+    def bytes_only(self) -> ReplayFetcher:
+        return self
 
 
 def _finding(kind: str, detail: str, *, blocking: bool = True) -> dict:
@@ -485,8 +508,14 @@ def accept_adapter(
     seed_url: str,
     site_id: str = "",
     max_chapters: int = SAMPLE_CHAPTERS,
+    rendering: bool | None = None,
 ) -> dict:
-    """Execute a drafted adapter over the pages it was written from, and report what came out."""
+    """Execute a drafted adapter over the pages it was written from, and report what came out.
+
+    `rendering` is this box's answer to "can it fetch a site that needs a browser": `None` says the
+    question is not this box's (the app's copy of the check replays bytes and has no browser), and
+    `False` says this box fetches and cannot render, so such a draft is refused here.
+    """
     from adapters.registry import AdapterRejected
 
     findings: list[dict] = []
@@ -511,13 +540,13 @@ def accept_adapter(
     hosts = [str(h).lower() for h in adapter.hosts]
     if seed_host and not any(seed_host == h or seed_host.endswith("." + h.lstrip(".")) for h in hosts):
         findings.append(_finding("routing", f"hosts {hosts} do not cover the seed host {seed_host!r}", blocking=False))
-    if adapter.needs_browser:
+    if adapter.needs_browser and rendering is False:
         findings.append(
             _finding(
                 "browser",
-                "needs_browser is set and this build has no browser: the guest image installs no "
-                "chromium, so every chapter this adapter fetched would come back empty. Activate it "
-                "once the guest can drive one.",
+                "needs_browser is set and this box has no browser, so every chapter this adapter "
+                "fetches would come back empty. Rebuild the guest image, or write the adapter "
+                "against plain HTTP.",
             )
         )
 
@@ -637,8 +666,8 @@ def accept_adapter(
     if offsite:
         findings.append(
             _finding(
-                "allowlist",
-                f"it fetches off-seed hosts {offsite}: they must be on the allowlist",
+                "hosts",
+                f"it fetches off-seed hosts {offsite}: the site's own pages send it there, so the adapter has to mean it",
                 blocking=False,
             )
         )

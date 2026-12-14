@@ -5,17 +5,14 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from urllib.parse import urlparse
 
 import httpx
 import pytest
 
 from adapters.base import Blocked
 from app import jobs, repo
-from app.db import DB
 from app.guest import agent as guest_agent
 from app.guest.agent import Guest
-from app.store import Store
 from app.vm_client import VMClient, VMError
 
 BOOK_URL = "/read/27965/2.html"
@@ -29,7 +26,6 @@ def agent(site, tmp_path) -> Guest:
     server = guest_agent._Server(("127.0.0.1", 0), guest)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     guest.port = server.server_address[1]
-    guest.apply_allowlist([urlparse(site.base_url).hostname], note="test")
     yield guest
     server.shutdown()
     server.server_close()
@@ -49,7 +45,6 @@ def test_healthz_names_the_agent_and_the_adapters(client):
     from adapters import REGISTRY
 
     assert out["adapters"] == {s: a.adapter_version for s, a in REGISTRY.items()}, "the guest carries the adapter code"
-    assert out["domains"] == 1 and out["allowlist_sha256"]
 
 
 def test_the_agent_refuses_a_bad_machine_token(site, agent):
@@ -195,32 +190,6 @@ def test_pacing_state_survives_a_restart(db, store, agent, client, submit_server
 # --- confinement ------------------------------------------------------------
 
 
-def test_a_domain_the_app_never_pushed_is_unreachable(db, store, agent, client, submit_server, site):
-    agent.apply_allowlist(["example.com"], note="only example.com")
-    novel_id = repo.create_novel(db, site.url("/read/27965/"))
-    with pytest.raises(VMError) as got:
-        client.dispatch_scrape(
-            novel_id=novel_id,
-            url=site.url(BOOK_URL),
-            adapter="shape_a",
-            mode="chapter",
-            chapters=[1],
-            submit_to=submit_server.base_url,
-        )
-    assert got.value.status == 502 and "allowlist" in got.value.reason
-    assert repo.chapters_in_order(db, novel_id) == []
-
-
-def test_the_pushed_allowlist_is_the_proxy_config(agent, tmp_path):
-    import json
-
-    written = json.loads(agent.proxy_conf.read_text())
-    assert written["default"] == "deny" and written["dns_via_proxy"] is True
-    assert written["domains"] == agent.allowlist and written["sha256"] == agent.sha(agent.allowlist)
-    assert written["listen"] == "127.0.0.1:8888", "the proxy is loopback-only by config"
-    assert [j["unit"] for j in agent.journal] == ["armarium-proxy"], "every change is journaled"
-
-
 def test_a_blocked_site_is_a_409_the_app_parks_on(db, store, agent, client, submit_server, site, monkeypatch):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
 
@@ -247,42 +216,34 @@ def test_a_probe_for_a_site_with_no_adapter_is_refused_by_name(client):
     assert got.value.status == 422 and "shape_a" in got.value.reason
 
 
-def test_a_proxy_config_that_cannot_be_written_fails_the_request(tmp_path):
-    """The digest in `healthz` is a claim about what the proxy enforces."""
-    ro = tmp_path / "ro"
-    ro.mkdir()
-    conf = ro / "proxy-allowlist.json"
-    conf.write_text("{}")
-    conf.chmod(0o444)
-    ro.chmod(0o500)
-    guest = Guest(token="vm-token", state_dir=tmp_path / "state", proxy_conf=conf)
-    server = guest_agent._Server(("127.0.0.1", 0), guest)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
-    head = {"authorization": "Bearer vm-token"}
+class _NeedsBrowser:
+    """An adapter whose pages only exist after JavaScript runs."""
+
+    site_id = "shape_a"
+    adapter_version = "1.0.0"
+    needs_browser = True
+    user_agent = "UA/1"
+    hosts = ("shape-a.example",)
+
+    def probe(self, fetch, url):
+        return fetch.fetch(url)
+
+
+def test_a_probe_that_needs_a_browser_the_box_lacks_is_a_503_not_a_dead_connection(tmp_path, monkeypatch):
+    """The handler must answer in HTTP: an uncaught render refusal is a reset connection, which the
+    app reads as an unreachable VM."""
+    from app.guest.browser import Chromium
+
+    guest, server = _standalone_guest(tmp_path, browser=Chromium(bin="no-such-chromium"))
+    monkeypatch.setattr(guest_agent, "_adapter_for", lambda url, adapter_id=None: _NeedsBrowser())
     try:
-        r = httpx.post(f"{base}/guest/allowlist", json={"domains": ["www.shape-a.example"]}, headers=head, timeout=10.0)
-        assert r.status_code >= 500, r.text
-        assert "cannot write" in r.json()["error"], r.text
-        from app import scrape_contract
-
-        health = httpx.get(f"{base}/guest/healthz", headers=head, timeout=10.0).json()
-        assert health["domains"] == 0, "nothing was enforced, so nothing is claimed"
-        assert health["allowlist_sha256"] == scrape_contract.allowlist_sha256([])
+        client = VMClient("127.0.0.1", guest.port, "vm-token")
+        with pytest.raises(VMError) as got:
+            client.probe("https://shape-a.example/read/27965/")
+        assert got.value.status == 503, got.value.reason
+        assert "no-such-chromium" in got.value.reason
     finally:
-        ro.chmod(0o700)
-        conf.chmod(0o600)
-        server.shutdown()
-        server.server_close()
-
-
-def test_the_digest_of_the_applied_list_is_the_digest_the_app_computes(tmp_path):
-    from app import scrape_contract
-
-    guest = Guest(token="t", state_dir=tmp_path / "g")
-    guest.apply_allowlist(["WWW.shape-a.example", " dl-one.example ", "www.shape-a.example"])
-    assert guest.allowlist == ["dl-one.example", "www.shape-a.example"]
-    assert guest.sha(guest.allowlist) == scrape_contract.allowlist_sha256(["dl-one.example", "www.shape-a.example"])
+        server.shutdown(), server.server_close()
 
 
 def _standalone_guest(tmp_path, **over):
@@ -336,42 +297,6 @@ def test_a_guest_whose_firewall_never_installed_says_so(tmp_path):
         assert fw["active"] is False and "armarium-nft.service" in fw["reason"]
         active, egress = check_vm_firewall(client)
         assert active.state == "fail" and egress.state == "fail"
-    finally:
-        server.shutdown(), server.server_close()
-
-
-def test_an_empty_applied_allowlist_reports_the_digest_of_empty(tmp_path):
-    from app import scrape_contract
-    from app.doctor import check_allowlist
-    from app.env import Config
-    from app.worker import Worker
-
-    guest, server = _standalone_guest(tmp_path)
-    try:
-        client = VMClient("127.0.0.1", guest.port, "vm-token")
-        assert client.healthz()["allowlist_sha256"] == scrape_contract.allowlist_sha256([])
-        db = DB.open(tmp_path / "doctor.sqlite3")
-        cfg = Config(vm_ip="127.0.0.1", vm_port=guest.port, submit_token="vm-token")
-        assert check_allowlist(cfg, db, client).state == "ok", "an empty list is a real answer"
-        assert Worker(db, Store(tmp_path / "store"), vm=client, purpose="scrape").sync_allowlist() is None
-    finally:
-        server.shutdown(), server.server_close()
-
-
-def test_an_empty_applied_allowlist_refuses_every_fetch(tmp_path):
-    """Agreeing about an empty list is not the same as being able to fetch anything."""
-    from app.fetch import FetchError
-
-    guest, server = _standalone_guest(tmp_path)
-    try:
-        assert guest.allowlist == [], "a standalone guest has been told nothing"
-        with guest.fetcher() as fetch, pytest.raises(FetchError) as exc:
-            fetch.fetch("http://example.com/")
-        assert "no site allowlist" in str(exc.value), str(exc.value)
-        guest.apply_allowlist(["example.com"], note="test")
-        assert guest.allowlist == ["example.com"]
-        with guest.fetcher() as fetch:
-            fetch._check("http://example.com/")
     finally:
         server.shutdown(), server.server_close()
 
@@ -450,14 +375,11 @@ def test_the_state_files_arrive_by_rename_and_never_half_written(agent, client):
     guest_agent.os.replace = spy
     try:
         client.push_router("router.example", ["203.0.113.7", "203.0.113.8"])
-        client.push_allowlist(["pilot.example"], note="sites")
     finally:
         guest_agent.os.replace = real_replace
 
-    assert seen == ["router-exception.json", "proxy-allowlist.json"], seen
+    assert seen == ["router-exception.json"], seen
     assert not list(agent.router_conf.parent.glob("*.tmp")), "a temp file outlived the write"
-    assert json.loads(agent.proxy_conf.read_text(encoding="utf-8"))["domains"] == ["pilot.example"]
-    assert agent.proxy_conf.stat().st_mode & 0o077 == 0o044, oct(agent.proxy_conf.stat().st_mode)
     assert agent.router_conf.stat().st_mode & 0o077 == 0, oct(agent.router_conf.stat().st_mode)
 
 

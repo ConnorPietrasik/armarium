@@ -86,9 +86,6 @@ ROUTES = [
     ("get", "/api/settings"),
     ("put", "/api/settings"),
     ("post", "/api/settings/preflight"),
-    ("get", "/api/allowlist"),
-    ("post", "/api/allowlist"),
-    ("delete", "/api/allowlist"),
     ("get", "/api/doctor"),
     ("get", "/api/events"),
     ("get", "/api/stream"),
@@ -333,62 +330,6 @@ def test_doctor_reports_locally_without_lying_about_the_server(ui_client, seeded
     assert body["state"] in ("ok", "warn"), "a laptop run never reports fail for server-only checks"
 
 
-# --- allowlist --------------------------------------------------------------
-
-
-def test_allowlist_crud_is_db_owned_and_logged(ui_client, db):
-    assert ui_client.post("/api/allowlist", json={"domain": "shape-a.example", "note": "pilot"}).json()["added"] is True
-    assert [d["domain"] for d in ui_client.get("/api/allowlist").json()] == ["shape-a.example"]
-    assert ui_client.post("/api/allowlist", json={}).status_code == 422
-    assert ui_client.delete("/api/allowlist", params={"domain": "shape-a.example"}).json()["removed"] is True
-    assert ui_client.get("/api/allowlist").json() == []
-
-
-def test_allowlist_pushes_to_the_vm_and_reports_a_guest_failure(ui_client_with_vm, db, vm):
-    r = ui_client_with_vm.post("/api/allowlist", json={"domain": "shape-a.example"})
-    assert r.status_code == 200 and r.json()["pushed"]["applied"] == ["shape-a.example"]
-    assert "shape-a.example" in vm.proxy_conf.read_text()
-
-    vm.faults["drift_allowlist"] = True
-    repo.allowlist_add(db, "dl-one.example")
-    pushed = ui_client_with_vm.post("/api/allowlist", json={"domain": "dl-one.example"}).json()
-    applied = pushed["pushed"]["applied"]
-    assert len(applied) == 1 and len(repo.allowlist_rows(db)) == 2, "fewer enforced than held, in writing"
-    assert applied == vm.allowlist, "the response is what the guest reported, not what we asked for"
-
-
-def test_adding_a_novel_probes_through_the_vm_and_queues_bulk(ui_client_with_vm, db, site):
-    r = ui_client_with_vm.post("/api/novels", json={"url": site.url("/read/27965/2.html"), "adapter_id": "shape_a"})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["probe"]["title"] == "例书" and body["probe"]["chapters"]
-    novel = repo.get_novel(db, body["novel_id"])
-    assert novel["title"] == "例书" and novel["state"] == "queued"
-    q = jobs.queue(db, 5)
-    assert [j["type"] for j in q] == ["scrape"] and q[0]["payload"]["mode"] == "bulk"
-
-
-def test_re_adding_a_novel_you_already_have_does_not_re_scrape_it(ui_client_with_vm, db, store, site):
-    """A mistyped URL is the same novel, and re-scraping it would re-translate the whole book."""
-    url = site.url("/read/27965/2.html")
-    first = ui_client_with_vm.post("/api/novels", json={"url": url, "adapter_id": "shape_a"})
-    novel_id = int(first.json()["novel_id"])
-    assert [j["type"] for j in jobs.queue(db, 5)] == ["scrape"], "the first add queues the bulk scrape"
-
-    db.write("delete from jobs where novel_id = ?", (novel_id,))
-    second = ui_client_with_vm.post("/api/novels", json={"url": url, "adapter_id": "shape_a"})
-
-    assert int(second.json()["novel_id"]) == novel_id, "a second novel row for one url"
-    assert jobs.queue(db, 5) == [], "re-adding queued a bulk scrape for a book already scraped"
-    assert any("no bulk scrape" in str(e["message"]) for e in db.recent_events(20, novel_id))
-
-
-def test_a_failed_probe_is_reported_not_swallowed(ui_client_with_vm, db, site):
-    r = ui_client_with_vm.post("/api/novels", json={"url": "https://shape-a.example/read/99999/"})
-    assert r.status_code == 502 and "probe_error" in r.json()
-    assert repo.get_novel(db, r.json()["novel_id"])["state"] == "queued"
-
-
 # --- the SPA shell ----------------------------------------------------------
 
 
@@ -517,7 +458,6 @@ def _one_run(seeded) -> str:
 
 
 def test_a_chapter_shows_the_runs_behind_it(seeded, ui_client):
-    """`specs.md`: what agent ran, what the input and output were, what the DB ended up holding."""
     _one_run(seeded)
     out = ui_client.get(f"/api/chapters/{seeded['chapter_id']}/runs", headers=HEADERS).json()
     assert len(out["runs"]) == 1

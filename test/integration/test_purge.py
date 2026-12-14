@@ -113,7 +113,6 @@ def test_purging_leaves_alone_what_the_novel_does_not_own(ui_client, db, store, 
         ("shape-a", "1.0.0", "[]", "active", "agent", 1.0, adapter_path),
     )
     repo.claim_site(db, "shape-a.example", 240)
-    repo.allowlist_add(db, "shape-a.example")
 
     ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": True})
     out = ui_client.delete(f"/api/novels/{novel_id}")
@@ -125,7 +124,6 @@ def test_purging_leaves_alone_what_the_novel_does_not_own(ui_client, db, store, 
     )
     assert db.conn.execute("select count(*) from adapters").fetchone()[0] == 1
     assert db.conn.execute("select count(*) from site_contacts").fetchone()[0] == 1
-    assert db.conn.execute("select count(*) from allowlist").fetchone()[0] == 1
     assert repo.get_novel(db, other) is not None
 
 

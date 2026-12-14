@@ -65,12 +65,13 @@ VERSIONS = ("0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4")
 
 
 def build_env(tmp_path: Path, **overrides) -> Path:
-    """A guest-build env file with the four wiring names present and the two secrets as given."""
+    """A guest-build env file with the wiring names present and the two secrets as given."""
     values = {
         "ARMARIUM_VM_IP": "192.0.2.91",
         "ARMARIUM_OPS_SUBNET": "192.0.2.0/24",
         "ARMARIUM_GUEST_PORT": "8790",
         "ARMARIUM_SUBMIT_PORT": "8791",
+        "ARMARIUM_GUEST_PROXY": "http://127.0.0.1:8888",
         "ARMARIUM_SUBMIT_URL": "http://192.0.2.1:8791",
         "ARMARIUM_SUBMIT_TOKEN": "a-token-long-enough-to-satisfy-the-guard",
         "ARMARIUM_LLM_API_KEY": "a-model-key-long-enough",

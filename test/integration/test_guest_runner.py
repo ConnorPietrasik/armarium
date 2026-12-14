@@ -486,11 +486,10 @@ def test_a_site_that_is_only_slow_is_not_reported_as_a_refusal(tmp_path):
             raise Blocked(url, None, "ReadTimeout: timed out")
 
     class SlowGuest(Guest):
-        def fetcher(self):
+        def fetcher(self, adapter=None, *, site: str = ""):
             return NoAnswer()
 
     slow = SlowGuest(token="t", state_dir=tmp_path / "slow")
-    slow.allowlist = ["shape-a.example"]
     with pytest.raises(guest_agent.GuestError) as got:
         slow.scrape(
             {

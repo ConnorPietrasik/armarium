@@ -11,7 +11,6 @@ from app import jobs, repo
 from app.doctor import (
     check_agent_model_key,
     check_agent_router,
-    check_allowlist,
     check_vm,
     check_vm_firewall,
 )
@@ -255,7 +254,6 @@ def test_the_worker_tells_the_guest_how_long_a_visit_may_take(db, store, vm, vm_
 
 def test_a_scrape_job_that_names_its_pages_gets_those_pages(db, store, vm, vm_client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
-    repo.allowlist_add(db, "127.0.0.1", note="test fixture site")
     jobs.enqueue(
         db,
         "scrape",
@@ -321,7 +319,6 @@ def _submit(submit_server, novel_id, *, title, author="示例作者", number=1):
 
 
 def test_a_site_that_turns_out_to_be_a_different_novel_is_flagged(db, store, submit_server):
-    """`specs.md`'s third site glitch: "suddenly giving a totally different novel"."""
     novel_id = repo.create_novel(db, "http://127.0.0.1/read/27965/", title="例书", author="示例作者")
 
     out = _submit(submit_server, novel_id, title="别的小说", author="别的作者")
@@ -421,32 +418,6 @@ def test_blocked_scrape_is_reported_as_blocked_not_retried_forever(db, vm, vm_cl
     assert repo.get_novel(db, novel_id)
 
 
-# --- allowlist --------------------------------------------------------------
-
-
-def test_allowlist_is_owned_by_the_db_and_pushed_to_the_guest(db, vm_client, vm):
-    repo.allowlist_add(db, "shape-a.example")
-    repo.allowlist_add(db, "dl-one.example")
-    out = vm_client.push_allowlist(["shape-a.example", "dl-one.example"], note="test push")
-    assert out["applied"] == ["dl-one.example", "shape-a.example"]
-    assert out["sha256"] == vm.allowlist_sha256
-    assert "127.0.0.1" in vm.proxy_conf.read_text(), "the proxy config names the allowlist"
-    assert any("test push" in j["message"] for j in vm.journal)
-
-
-def test_doctor_sees_allowlist_drift_as_a_warning(db, vm, vm_client):
-    repo.allowlist_add(db, "shape-a.example")
-    vm_client.push_allowlist(["shape-a.example"])
-    cfg = Config(db_path=db.path, submit_token="vm-token", vm_ip="127.0.0.1", vm_port=vm.port)
-    assert check_allowlist(cfg, db, vm_client).state == "ok"
-
-    vm.faults["drift_allowlist"] = True
-    repo.allowlist_add(db, "dl-one.example")
-    vm_client.push_allowlist(["shape-a.example", "dl-one.example"])
-    drift = check_allowlist(cfg, db, vm_client)
-    assert drift.state == "warn" and "drift" in drift.detail
-
-
 def test_doctor_names_a_missing_machine_token_before_it_names_the_guest(db, vm, vm_client):
     """The token is the one empty setting every other check survives."""
     from app.doctor import check_submit_token
@@ -463,18 +434,6 @@ def test_doctor_names_a_missing_machine_token_before_it_names_the_guest(db, vm, 
     assert check_submit_token(good, vm=vm_client).state == "ok", "the guest answered, so it holds this value"
 
 
-def test_doctor_says_when_no_site_is_allowed_yet(db):
-    """In sync and configured are two facts, and a fresh install passes only one of them."""
-    from app.doctor import check_allowlist_configured
-
-    empty = check_allowlist_configured(db)
-    assert empty.state == "warn" and "Operations" in empty.detail
-
-    repo.allowlist_add(db, "shape-a.example")
-    out = check_allowlist_configured(db)
-    assert out.state == "ok" and "1 domain" in out.detail
-
-
 def test_doctor_reads_the_guest_firewall_report(vm, vm_client):
     active, egress = check_vm_firewall(vm_client)
     assert active.state == "ok" and egress.state == "ok"
@@ -484,33 +443,6 @@ def test_doctor_reads_the_guest_firewall_report(vm, vm_client):
 def test_doctor_reports_a_dead_vm(db):
     dead = VMClient("127.0.0.1", 1, "token", timeout=2.0)
     assert check_vm(dead).state == "fail"
-
-
-def test_the_worker_pushes_the_allowlist_the_guest_is_missing(db, store, vm, vm_client, tmp_path):
-    from app.worker import Worker
-
-    repo.allowlist_add(db, "www.shape-a.example")
-    repo.allowlist_add(db, "dl-one.example")
-    assert "dl-one.example" not in vm.allowlist, "the guest has not been given this"
-
-    worker = Worker(db, store, vm=vm_client, purpose="scrape")
-    assert worker.sync_allowlist() is not None, "the digests differ, so it pushes"
-    assert sorted(vm.allowlist) == ["dl-one.example", "www.shape-a.example"]
-    assert worker.sync_allowlist() is None, "the second pass agrees and says nothing"
-    pushed = db.conn.execute("select message from events where type = 'allowlist' and message like 'pushed%'").fetchall()
-    assert len(pushed) == 1, "the push is an event an operator can see; the no-op is not"
-    assert "2 domain(s)" in (pushed[0]["message"] or "")
-
-
-def test_an_unreachable_guest_does_not_stop_the_worker(db, store, tmp_path):
-    from app.worker import Worker
-
-    repo.allowlist_add(db, "www.shape-a.example")
-    dead = VMClient("127.0.0.1", 1, "vm-token")
-    worker = Worker(db, store, vm=dead, purpose="scrape")
-    assert worker.sync_allowlist() is None
-    row = db.conn.execute("select message from events where type = 'allowlist' order by id desc limit 1").fetchone()
-    assert row and "sync skipped" in row["message"]
 
 
 def test_every_dispatch_names_the_adapter_the_novel_was_recorded_with(db, store, vm, vm_client):
@@ -538,7 +470,6 @@ def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(db, s
     install(db, store, site_id="shape_a", source=source, version="1.0.0", hosts=("127.0.0.1",))
     url = "http://127.0.0.1:9/read/27965/"
     novel_id = repo.create_novel(db, url, adapter_id="shape_a")
-    repo.allowlist_add(db, "127.0.0.1")
     db.set_setting("site_request_gap_s", 3600)
     job = jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
     assert vm.adapters == {}, "the box is fresh: nothing loaded, exactly what a rebuild looks like"
@@ -564,17 +495,7 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
             self.status = status
 
         def healthz(self) -> dict:
-            from app.scrape_contract import allowlist_sha256
-
-            return {
-                "adapter_digests": {"shape_a": "0" * 64},
-                "allowlist_sha256": allowlist_sha256(["127.0.0.1"]),
-            }
-
-        def push_allowlist(self, rows, note: str = "") -> dict:
-            from app.scrape_contract import allowlist_sha256
-
-            return {"sha256": allowlist_sha256(list(rows))}
+            return {"adapter_digests": {"shape_a": "0" * 64}}
 
         def dispatch_scrape(self, **kwargs) -> dict:
             raise VMError("this box refuses", status=self.status)

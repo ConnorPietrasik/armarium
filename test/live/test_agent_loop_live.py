@@ -53,7 +53,7 @@ def live(tmp_path_factory):
     token = _env("ARMARIUM_SUBMIT_TOKEN")
     host_addr = _env("ARMARIUM_HOST_ADDR", "192.168.122.1")
     submit_port = int(_env("ARMARIUM_SUBMIT_PORT", "8791"))
-    from test.live.live_provider import live_provider
+    from test.live.live_provider import VM_READ_S, live_provider
 
     lp = live_provider()
     base = lp.base_url if lp else ""
@@ -63,7 +63,7 @@ def live(tmp_path_factory):
             "(ARMARIUM_ROUTER_BASE_URL, or a provider row in ARMARIUM_DB)"
         )
 
-    vm = VMClient(vm_ip, vm_port, token, timeout=8.0)
+    vm = VMClient(vm_ip, vm_port, token, timeout=VM_READ_S)
     try:
         health = vm.healthz()
     except Exception as e:
@@ -216,7 +216,9 @@ def test_one_chapter_is_translated_reviewed_and_made_final(live):
         f"the loop did not close in {passes} pass(es) over {time.time() - started:.0f}s\n{_report(db, novel_id, chapter_id)}"
     )
 
-    runs = [dict(r) for r in db.conn.execute("select * from agent_runs order by dispatched_at").fetchall()]
+    # the chapter going final queues the librarian, which may already be running by the time this
+    # loop breaks; the test drives that pass and asserts it separately, below
+    runs = [r for r in _runs(db) if r["role"] != "librarian"]
     assert [r["role"] for r in runs][:2] == ["translator", "reviewer"], runs
     assert all(r["state"] == "done" for r in runs), runs
     assert all(int(r["tokens_out"] or 0) > 0 for r in runs), [(r["role"], r["tokens_in"], r["tokens_out"]) for r in runs]

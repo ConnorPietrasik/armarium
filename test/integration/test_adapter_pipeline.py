@@ -315,6 +315,41 @@ def test_a_second_adapter_for_one_site_supersedes_the_first(pipe, tmp_path):
     )
 
 
+def test_the_doctor_reports_an_installed_adapter_without_the_processes_own_registry(tmp_path, monkeypatch):
+    """The doctor's process holds no adapters of its own: the check must read the registry its own
+    load filled, or an active row crashes the OK message it never gets to print."""
+    from app import adapters_runtime, doctor
+    from app.env import Config
+
+    monkeypatch.setattr(adapters_runtime, "REGISTRY", adapters_runtime.Registry())
+    db = DB.open(tmp_path / "doctor.sqlite3")
+    db.init()
+    store = Store.open(tmp_path / "store")
+    adapters_runtime.install(db, store, site_id="shape_a", source=SHAPE_A_SOURCE, version="1.0.0", hosts=("127.0.0.1",))
+    cfg = Config(db_path=db.path, store_root=str(tmp_path / "store"), adapter_dir=str(tmp_path / "adapters"))
+    check = doctor.check_adapter_registry(cfg, db, store)
+    assert check.state == doctor.OK, check.detail
+    assert "shape_a@1.0.0" in check.detail, check.detail
+
+
+def test_a_ui_process_loads_the_installed_adapters_at_startup(db, store, monkeypatch):
+    """The registry a process holds starts empty — the pipeline materialises in the worker, not here.
+    A novel added after a UI restart must find the installed adapter instead of queueing a second
+    model round for a site the system already reads."""
+    from adapters.registry import Registry
+    from app import adapters_runtime
+    from app.api import ui as ui_mod
+    from app.api.security import EdgeGuard
+
+    # The session's registry holds shape_a for every other test's sake; a fresh process does not.
+    fresh = Registry()
+    monkeypatch.setattr(ui_mod, "REGISTRY", fresh)
+    adapters_runtime.install(db, store, site_id="shape_a", source=SHAPE_A_SOURCE, version="1.0.0", hosts=("shape-a.example",))
+    assert fresh.for_host("shape-a.example") is None
+    ui_mod.create_ui_app(db, store, EdgeGuard(None))
+    assert fresh.for_host("shape-a.example") is not None, "the panel must see what the table says is active"
+
+
 def test_activated_adapter_reaches_the_guest_by_digest(pipe):
     """The adapter is *in* the box, not merely decided: health reports the digest it loaded."""
     vm = pipe["vm"]
@@ -402,22 +437,25 @@ def test_a_one_page_sample_is_not_a_verdict(pipe):
     assert vm.healthz().get("adapter_digests") == {}, "the guest was handed an adapter nobody graded"
 
 
-def test_a_site_the_guest_may_not_visit_is_told_that_way(pipe, monkeypatch):
-    """The egress list is the operator's door, so the refusal has to name it."""
+def test_a_site_that_blocks_the_evidence_pass_is_parked_not_retried(pipe, monkeypatch):
+    """The site said no, so the draft fails with the host named — the refusal is the site's, and the
+    queue is not spun."""
     from app.vm_client import VMError
 
-    def refused(*_a, **_kw):
-        raise VMError(f"409: {pipe['url']} is not on the site allowlist")
+    def blocked(*_a, **_kw):
+        # what VMClient raises when the guest answers a /dispatch/evidence with a 409
+        body = '{"error": "403 ' + pipe["url"] + ' the site refused us"}'
+        raise VMError(f"the site ended the visit: {body}", status=409)
 
-    monkeypatch.setattr(pipe["worker"].vm, "fetch_pages", refused)
+    monkeypatch.setattr(pipe["worker"].vm, "fetch_pages", blocked)
     _start(pipe)
     pipe["worker"].tick(max_jobs=1)
 
     novel = repo.get_novel(pipe["db"], pipe["novel_id"])
     assert novel["state"] == "failed", novel["error"]
     assert pipe["host"] in (novel["error"] or ""), novel["error"]
-    assert "Operations" in (novel["error"] or ""), novel["error"]
-    assert _queue(pipe["db"]) == [], "a refused host was retried instead of parked"
+    assert "guest refused" not in (novel["error"] or ""), novel["error"]
+    assert _queue(pipe["db"]) == [], "a blocked site was retried instead of parked"
 
 
 def test_a_draft_that_writes_nothing_parks_the_novel_instead_of_leaving_it_drafting(pipe):

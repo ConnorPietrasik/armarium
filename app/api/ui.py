@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 
 from adapters import REGISTRY
-from app import adapter_loop, adapters_runtime, jobs, purge, repo
+from app import adapter_loop, adapters_runtime, jobs, purge, repo, scrape_contract
 from app import worker as worker_mod
 from app.api.security import EdgeGuard, GuardError
 from app.db import DB
@@ -96,7 +96,16 @@ def create_ui_app(
 ) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, title="armarium")
     library_base = Path(library_root) if library_root.strip() else root_beside(store.root)
-    expect = loop_counts if loop_counts is not None else Config.from_env().loop_counts()
+    cfg = Config.from_env()
+    expect = loop_counts if loop_counts is not None else cfg.loop_counts()
+    # This process's registry starts empty, so load what the table says is active: a novel added
+    # after a UI restart must find the installed adapter, not queue a second model round.
+    try:
+        adapters_runtime.materialize(db, store, cfg.adapter_dir, REGISTRY, write=False)
+    except Exception as e:
+        # One unreadable adapter file is the doctor's finding to make, not a reason for the panel
+        # not to come up.
+        db.event("adapter", f"the installed adapters could not be loaded here: {type(e).__name__}: {e}")
 
     def worker_state() -> dict:
         """How fresh the queue is, how much of it is beating, and how much was asked to beat.
@@ -177,41 +186,22 @@ def create_ui_app(
             return JSONResponse({"error": "url required"}, status_code=422)
         adapter_id = str(body.get("adapter_id") or "").strip() or None
         host = (urlparse(url).hostname or "").strip().lower()
-        allowed = {str(r["domain"]) for r in repo.allowlist_rows(db)}
-        host_allowed = host in allowed or any(host.endswith("." + d) for d in allowed)
-        allowlist_note = (
-            {"host": host, "allowed": True}
-            if host_allowed
-            else {
-                "host": host,
-                "allowed": False,
-                "hint": f"{host} is not on the site allowlist; the guest's proxy will refuse it. "
-                "Add the domain in Operations — adding a novel does not allow its host, on purpose",
-            }
-        )
         if adapter_id is None:
             known = REGISTRY.for_host(host)
             adapter_id = known.site_id if known is not None else None
         if adapter_id is None:
-            site_id = adapter_loop.site_id_for(url)
+            site_id = scrape_contract.site_id_for(url)
             novel_id = repo.create_novel(db, url, state="drafting", adapter_id=site_id)
             adapter_loop.enqueue_draft(db, novel_id=novel_id, url=url, site_id=site_id)
             db.event(
                 "adapter",
-                f"no adapter claims {host}: queued a draft as {site_id} "
-                "(the novel waits for a second model to accept it)"
-                + (
-                    ""
-                    if host_allowed
-                    else f" — and {host} is not on the site allowlist, so add it in Operations or the evidence pass will be refused"
-                ),
+                f"no adapter claims {host}: queued a draft as {site_id} (the novel waits for a second model to accept it)",
                 novel_id=novel_id,
             )
             return {
                 "novel_id": novel_id,
                 "probe": None,
                 "adapter": {"site_id": site_id, "state": "drafting", "host": host},
-                "allowlist": allowlist_note,
             }
         novel_id = repo.create_novel(db, url, state="probing", adapter_id=adapter_id)
         # Before the probe upserts anything: a re-added URL is the same novel, and re-scraping it
@@ -257,7 +247,6 @@ def create_ui_app(
             return {
                 "novel_id": novel_id,
                 "probe": {k: probe.get(k) for k in ("title", "author", "chapters", "bulk_links", "warnings")},
-                "allowlist": allowlist_note,
             }
         return {"novel_id": novel_id, "probe": None, "note": "no VM configured: recorded, not probed"}
 
@@ -710,7 +699,7 @@ def create_ui_app(
         )
         return {"ok": True, "slug": merged.slug, "sha256": new_digest, "locked": list(merged.locked)}
 
-    # --- settings / allowlist / doctor ------------------------------------
+    # --- settings / doctor -------------------------------------------------
     _SETTINGS_KEYS = (
         "provider",
         "fix_rounds",
@@ -751,36 +740,6 @@ def create_ui_app(
         db.set_setting("preflight", res.as_dict())
         db.event("preflight", res.reason)
         return JSONResponse(res.as_dict(), status_code=200 if res.ok else 409)
-
-    @app.get("/api/allowlist")
-    async def allowlist():
-        return [dict(r) for r in repo.allowlist_rows(db)]
-
-    @app.post("/api/allowlist")
-    def allowlist_add(payload: dict):
-        body = payload if isinstance(payload, dict) else {}
-        domain = str(body.get("domain") or "")
-        if not domain:
-            return JSONResponse({"error": "domain required"}, status_code=422)
-        added = repo.allowlist_add(db, domain, str(body.get("note") or ""))
-        pushed = None
-        if vm is not None:
-            try:
-                pushed = vm.push_allowlist([str(r["domain"]) for r in repo.allowlist_rows(db)], note=f"ui add {domain}")
-            except VMError as e:
-                return JSONResponse({"added": added, "push_error": e.reason}, status_code=502)
-        return {"added": added, "pushed": pushed}
-
-    @app.delete("/api/allowlist")
-    def allowlist_remove(domain: str):
-        removed = repo.allowlist_remove(db, domain)
-        pushed = None
-        if vm is not None:
-            try:
-                pushed = vm.push_allowlist([str(r["domain"]) for r in repo.allowlist_rows(db)], note=f"ui remove {domain}")
-            except VMError as e:
-                return JSONResponse({"removed": removed, "push_error": e.reason}, status_code=502)
-        return {"removed": removed, "pushed": pushed}
 
     @app.get("/api/doctor")
     def doctor():

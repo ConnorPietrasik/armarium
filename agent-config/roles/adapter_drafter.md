@@ -71,20 +71,19 @@ missing, write the adapter without it and put the request in the report.
    keep them distinct from the body — `app.text.html_extract` already marks them, and dropping
    that mark loses the difference between the story and the author's shopping list.
 5. **Declare `hosts`.** `hosts` is every host your code will fetch, including a
-   download host; the guest refuses anything not on its allowlist, so an undeclared host is a
+   download host; the guest can reach any host, so an undeclared one is a
    scrape that fails three layers away from its cause.
 6. **`bulk_links()` returns nothing when there is no file.** An empty tuple is a correct answer.
    A constructed URL is not: download links carry per-novel tokens and must be read off the page.
 7. **Deterministic and self-contained.** No clock, no randomness, no environment variables, no
    global state. The checker runs your module twice against the same pages and expects the same
    answer; so does every later re-scrape.
-8. **Do not set `needs_browser = True`.** This build fetches with plain HTTP — there is no browser
-   in the box and nothing to render a page with — so the flag is not a request for one, it is a
-   statement that every chapter would come back empty, and the checker refuses the draft outright.
-   If the pages you were given show that the text only exists after JavaScript runs, that is the
-   finding: write it in `report.md`, say which page proves it, and leave the flag false. A parked
-   novel that says "this site needs the browser tier, which does not exist yet" is the right
-   answer; a redraft round spent discovering it is a round that cost the site its request bound.
+8. **Set `needs_browser = True` only when the text does not exist until JavaScript runs.** The
+   fetcher then renders each page through the box's browser for you, so the flag is a request the
+   box grants — and on a box without a browser it is a refusal of the draft. The bulk file is never
+   rendered, whatever the flag says. If the pages you were given show that the text only exists
+   after JavaScript runs and the evidence has no text in it either, that is the finding: write it
+   in `report.md`, say which page proves it, and leave the flag false.
 
 ## When the evidence is not enough
 

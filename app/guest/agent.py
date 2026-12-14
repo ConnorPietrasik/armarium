@@ -28,14 +28,19 @@ from adapters.registry import sha256 as adapter_sha256
 from app import env, guest_evidence, scrape_contract, translate_contract
 from app.env import DEFAULT_GUEST_PORT, GUEST_AGENT_CONFIG
 from app.fetch import HttpFetcher
+from app.guest.browser import BrowserBusy, Chromium, NoBrowser
 from app.pacing import Pacer
 
-AGENT_VERSION = "1.7.3"
+AGENT_VERSION = "1.9.0"
 FIREWALL_UNIT = "armarium-nft.service"
 KEY_PLACEHOLDER = "$ARMARIUM_LLM_API_KEY"
 KEY_ENV = "ARMARIUM_LLM_API_KEY"
 PI_ENV_NAMES = ("PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME", "SHELL", "TERM")
 KEEP_FAILED_RUNS = 3
+# A submit is the guest handing over work that already cost money, so the app being slow must not
+# throw it away: the connect is short and the read rides the net, the same rule as the app's client.
+SUBMIT_CONNECT_S = 10.0
+SUBMIT_READ_S = 6 * 3600.0
 AT = chr(64)
 MODEL_PLACEHOLDER = f"{AT}ARMARIUM_PI_MODEL{AT}"
 BASE_PLACEHOLDER = f"{AT}ARMARIUM_ROUTER_BASE_URL{AT}"
@@ -79,20 +84,16 @@ class GuestError(RuntimeError):
 
 @dataclass
 class Guest:
-    """The guest's whole world: a token, an allowlist, a pacer and a proxy config file."""
+    """The guest's whole world: a token, a pacer, and the agents it runs."""
 
     token: str
     submit_url: str = ""
     proxy: str | None = None
     state_dir: Path = field(default_factory=lambda: Path("/var/lib/armarium"))
-    proxy_conf: Path | None = None
-    allowlist: list[str] = field(default_factory=list)
     port: int = 0
     firewall_state_path: Path = Path("/run/armarium/firewall-state.json")
     router_conf: Path | None = None
-    reload_requests_stuck: str | None = None
     sleep: object = time.sleep
-    site_base: str = ""
     #: --- translation agents -------------------------------------------------
     pi_bin: str = "pi"
     config_root: Path = Path(GUEST_AGENT_CONFIG)
@@ -101,11 +102,11 @@ class Guest:
     api_key: str = ""
     agent_concurrency: int = 2
     pi_env_extra: Mapping[str, str] = field(default_factory=dict)
+    browser: Chromium | None = None
 
     def __post_init__(self) -> None:
         self.state_dir = Path(self.state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.proxy_conf = self.proxy_conf or self.state_dir / "proxy-allowlist.json"
         self.pacing_path = self.state_dir / "pacing.json"
         self.pacer = Pacer.load(self.pacing_path)
         self.started = time.time()
@@ -119,12 +120,8 @@ class Guest:
         self.agent_root = Path(self.agent_root or self.state_dir / "agents")
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.agent_root.mkdir(parents=True, exist_ok=True)
+        self.browser = self.browser or Chromium(proxy=self.proxy or "", profiles=self.state_dir / "browsers")
         self._lock = threading.Lock()
-        if self.proxy_conf.exists():
-            try:
-                self.allowlist = list(json.loads(self.proxy_conf.read_text())["domains"])
-            except ValueError, KeyError, OSError:
-                self.allowlist = []
         self.router_conf = Path(self.router_conf or self.state_dir / "router-exception.json")
         self.router: dict = {}
         if self.router_conf.exists():
@@ -248,21 +245,6 @@ class Guest:
             "pushed_utc": str(self.router.get("pushed_utc") or ""),
         }
 
-    # --- allowlist --------------------------------------------------------
-
-    sha = staticmethod(scrape_contract.allowlist_sha256)
-
-    def apply_allowlist(self, domains: list[str], note: str = "") -> dict:
-        """Rewrite the proxy's config and reload it: never a VM restart, never a re-sync."""
-        before = sorted(self.allowlist)
-        wanted = sorted({d.strip().lower() for d in domains if d.strip()})
-        with self._lock:
-            applied = self._write_proxy_conf(wanted, note)
-        reloaded = _reload_proxy()
-        message = f"allowlist rewritten: {len(before)} -> {len(applied)} domains" + (f" ({note})" if note else "")
-        self._log("armarium-proxy", message)
-        return {"applied": applied, "sha256": self.sha(applied), "reloaded": reloaded, "restart": False}
-
     # --- adapters ---------------------------------------------------------
 
     def apply_adapter(self, site_id: str, source: str, digest: str = "", *, note: str = "") -> dict:
@@ -303,7 +285,10 @@ class Guest:
         if not url:
             raise GuestError("evidence request names no url", status=422)
         try:
-            with self.fetcher() as fetch:
+            # no adapter yet, so the profile is named after the site the pages come from: the same
+            # site id the drafted adapter will carry, so the evidence renders warm the profile the
+            # scrape will reuse
+            with self.fetcher(site=scrape_contract.site_id_for(url)) as fetch:
                 out = guest_evidence.gather(
                     fetch,
                     url,
@@ -314,6 +299,8 @@ class Guest:
                 )
         except guest_evidence.Refused as e:
             raise GuestError(str(e), status=409) from e
+        except ValueError as e:
+            raise GuestError(str(e), status=422) from e
         self._log("evidence", f"{url}: {len(out.get('pages') or [])} page(s) for a draft")
         return out
 
@@ -326,35 +313,10 @@ class Guest:
                 url=str(payload.get("url") or ""),
                 site_id=str(payload.get("site_id") or ""),
                 timeout_s=float(timeout_s or payload.get("timeout_s") or 0) or guest_evidence.DEFAULT_CHECK_TIMEOUT_S,
+                rendering=self.browser.installed,
             )
         except ValueError as e:
             raise GuestError(str(e), status=422) from e
-
-    def _write_proxy_conf(self, applied: list[str], note: str) -> list[str]:
-        """Write the proxy's config, then adopt what the file actually says."""
-        payload = json.dumps(
-            {
-                "listen": (self.proxy or "http://127.0.0.1:8888").split("://", 1)[-1],
-                "dns_via_proxy": True,
-                "default": "deny",
-                "domains": applied,
-                "sha256": self.sha(applied),
-                "note": note,
-            },
-            indent=1,
-        )
-        try:
-            self.proxy_conf.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_write(self.proxy_conf, payload, mode=0o644)
-            os.chmod(self.proxy_conf, 0o644)
-            back = json.loads(self.proxy_conf.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            raise GuestError(f"cannot write the proxy allowlist at {self.proxy_conf}: {e}") from e
-        adopted = [str(d) for d in back.get("domains") or []]
-        if adopted != applied:
-            raise GuestError(f"proxy allowlist read back as {adopted}, expected {applied}")
-        self.allowlist = adopted
-        return adopted
 
     def _log(self, unit: str, message: str) -> None:
         """stdout is journald's; the list is what /guest/healthz shows an operator."""
@@ -364,11 +326,14 @@ class Guest:
 
     # --- fetching ---------------------------------------------------------
 
-    def fetcher(self) -> HttpFetcher:
-        allow = tuple(self.allowlist)
-        if not allow and self.site_base:
-            allow = (scrape_contract.host_of(self.site_base),)
-        return HttpFetcher(allowlist=allow, proxy=self.proxy, enforce=True)
+    def fetcher(self, adapter=None, *, site: str = "") -> HttpFetcher:
+        return HttpFetcher(
+            proxy=self.proxy,
+            browser=self.browser,
+            needs_browser=bool(getattr(adapter, "needs_browser", False)),
+            site=site or str(getattr(adapter, "site_id", "") or ""),
+            user_agent=str(getattr(adapter, "user_agent", "") or ""),
+        )
 
     # --- the four endpoints ------------------------------------------------
 
@@ -378,14 +343,12 @@ class Guest:
             "agent_version": AGENT_VERSION,
             "adapters": {sid: a.adapter_version for sid, a in REGISTRY.items()},
             "adapter_digests": REGISTRY.digests(),
-            "domains": len(self.allowlist),
-            "allowlist_sha256": self.sha(self.allowlist),
-            "proxy": str(self.proxy_conf),
             "router": self.router_state(),
             "pacer": self.pacer.to_dict(),
             "firewall": self.firewall_state(),
             "agents": {
                 "pi": shutil.which(self.pi_bin) or "not installed",
+                "browser": (shutil.which(self.browser.bin) if self.browser else "") or "not installed",
                 "key": bool(self.api_key),
                 "key_sha256": scrape_contract.key_sha256(self.api_key),
                 "config": str(self.config_root),
@@ -655,7 +618,12 @@ class Guest:
                 r = httpx.post(
                     submit_to,
                     json=result,
-                    timeout=60.0,
+                    timeout=httpx.Timeout(
+                        connect=SUBMIT_CONNECT_S,
+                        read=SUBMIT_READ_S,
+                        write=SUBMIT_READ_S,
+                        pool=SUBMIT_CONNECT_S,
+                    ),
                     headers={"Authorization": f"Bearer {self.token}"},
                 )
             except httpx.HTTPError as e:
@@ -697,7 +665,7 @@ class Guest:
         """
         self.probes.append(url)
         adapter = _adapter_for(url, adapter_id)
-        with self.fetcher() as fetch:
+        with self.fetcher(adapter) as fetch:
             host = scrape_contract.host_of(url)
             if host:
                 self.pacer.settle(host)
@@ -716,7 +684,7 @@ class Guest:
                 status=409,
             )
         try:
-            with self.fetcher() as fetch:
+            with self.fetcher(adapter) as fetch:
                 body = scrape_contract.run_scrape(adapter, fetch, payload, pacer=self.pacer, sleep=self.sleep)
         except Blocked as e:
             said = "the site did not answer" if e.status is None else "the site refused us"
@@ -728,7 +696,12 @@ class Guest:
             r = httpx.post(
                 f"{submit_to}/machine/scrape",
                 json=body,
-                timeout=600.0,
+                timeout=httpx.Timeout(
+                    connect=SUBMIT_CONNECT_S,
+                    read=SUBMIT_READ_S,
+                    write=SUBMIT_READ_S,
+                    pool=SUBMIT_CONNECT_S,
+                ),
                 headers={"Authorization": f"Bearer {self.token}"},
             )
         except httpx.HTTPError as e:
@@ -797,25 +770,6 @@ def _adapter_for(url: str, adapter_id: str | None = None):
     )
 
 
-GUEST_MARKER = Path("/etc/armarium/guest.env")
-
-
-def _reload_proxy() -> bool:
-    """Ask the image's systemd to reload the proxy after an allowlist rewrite."""
-    if not GUEST_MARKER.exists() or not shutil.which("systemctl"):
-        return True
-    try:
-        r = subprocess.run(
-            ["systemctl", "try-reload-or-restart", "armarium-proxy.service"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except subprocess.TimeoutExpired:
-        return False
-    return r.returncode == 0
-
-
 class _Handler(BaseHTTPRequestHandler):
     server_version = f"armarium-guest/{AGENT_VERSION}"
     protocol_version = "HTTP/1.1"
@@ -867,12 +821,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             body = self._body()
-            if self.path == "/guest/allowlist":
-                self._send(
-                    200,
-                    self.guest.apply_allowlist(list(body.get("domains") or []), str(body.get("note") or "")),
-                )
-            elif self.path == "/guest/router":
+            if self.path == "/guest/router":
                 self._send(
                     200,
                     self.guest.apply_router(
@@ -911,6 +860,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(404, {"error": "no such route"})
         except GuestError as e:
             self._send(e.status, {"error": e.reason})
+        except (NoBrowser, BrowserBusy) as e:
+            self._send(503, {"error": str(e)})
         except (Blocked, FetchError) as e:
             self._send(409, {"error": str(e)})
 
@@ -934,10 +885,6 @@ class _Server(ThreadingHTTPServer):
 def from_env() -> Guest:
     state = os.environ.get("ARMARIUM_GUEST_STATE") or "/var/lib/armarium"
     proxy = (os.environ.get("ARMARIUM_GUEST_PROXY") or "").strip() or None
-    allow: list[str] = []
-    seed = (os.environ.get("ARMARIUM_GUEST_ALLOWLIST") or "").strip()
-    if seed:
-        allow = [d.strip().lower() for d in seed.split(",") if d.strip()]
     router_file = (os.environ.get("ARMARIUM_ROUTER_EXCEPTION") or "").strip()
     config = (os.environ.get("ARMARIUM_GUEST_AGENT_CONFIG") or "").strip()
     try:
@@ -950,7 +897,6 @@ def from_env() -> Guest:
         submit_url=(os.environ.get("ARMARIUM_SUBMIT_URL") or "").strip(),
         proxy=proxy,
         state_dir=Path(state),
-        allowlist=allow,
         pi_bin=(os.environ.get("ARMARIUM_GUEST_PI_BIN") or "pi").strip() or "pi",
         config_root=Path(config) if config else Path(GUEST_AGENT_CONFIG),
         api_key=(os.environ.get("ARMARIUM_LLM_API_KEY") or "").strip(),
@@ -970,7 +916,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--submit-url", default=None)
     ap.add_argument("--proxy", default=None)
     ap.add_argument("--state-dir", default=None)
-    ap.add_argument("--allowlist", default="", help="comma-separated seed domains")
     ap.add_argument("--print-version", action="store_true")
     args = ap.parse_args(argv)
     if args.print_version:
@@ -994,8 +939,6 @@ def main(argv: list[str] | None = None) -> int:
         guest.state_dir = Path(args.state_dir)
         guest.pacing_path = guest.state_dir / "pacing.json"
         guest.pacer = Pacer.load(guest.pacing_path)
-    if args.allowlist:
-        guest.allowlist = [d.strip().lower() for d in args.allowlist.split(",") if d.strip()]
     if not guest.token:
         print("ARMARIUM_SUBMIT_TOKEN is empty: every request would be refused (401 anyway)", file=sys.stderr)
         return 2

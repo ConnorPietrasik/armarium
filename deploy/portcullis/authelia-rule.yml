@@ -9,7 +9,7 @@
 #
 # Why a pair, and why the order: with no explicit rules the wildcard `two_factor` admits ANY
 # authenticated user on the domain to whatever is behind the route. Armarium's UI queues scrapes of
-# third-party sites, edits the site allowlist (which opens egress from the scraper VM), reads the queue
+# third-party sites, reads the queue
 # and quarantines adapters, so "authenticated" is not the bar — `admins` is. The app re-checks the group
 # on every route including the SSE stream: this rule is the policy, the app is the proof of it.
 - domain: armarium.pietrasik.top

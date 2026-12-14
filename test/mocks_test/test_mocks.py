@@ -18,9 +18,9 @@ CHAPTER_URL = f"/read/{BOOK_ID}/2.html"
 LANDING = f"/txt/dl-{BOOK_ID}.html"
 
 
-def get(site: MockSite, path: str, *, referer: str | None = None, allow=("127.0.0.1",)) -> bytes:
+def get(site: MockSite, path: str, *, referer: str | None = None) -> bytes:
     headers = {"referer": referer} if referer else None
-    with HttpFetcher(allowlist=allow) as fetch:
+    with HttpFetcher() as fetch:
         return fetch.fetch(site.url(path), headers=headers).body
 
 
@@ -32,7 +32,7 @@ def download_links(site: MockSite) -> list[str]:
 
 def fetch_url(site: MockSite, url: str, *, referer: str | None = None):
     headers = {"referer": referer} if referer else None
-    with HttpFetcher(allowlist=("127.0.0.1",)) as fetch:
+    with HttpFetcher() as fetch:
         return fetch.fetch(url, headers=headers)
 
 
@@ -271,32 +271,6 @@ def test_the_vm_probes_the_router_with_its_own_key(tmp_path, site, router):
         assert unreachable["ok"] is False and "could not reach" in unreachable["reason"], unreachable
 
 
-def test_vm_writes_the_proxy_config_and_a_journal_line_per_change(site, tmp_path):
-    with MockVM(site=site, state_dir=tmp_path, allowlist=()) as vm:
-        out = vm.apply_allowlist(["SHAPE-A.EXAMPLE", "dl-one.example"], note="ui add")
-        assert out["applied"] == ["dl-one.example", "shape-a.example"], "normalised, sorted"
-        assert "shape-a.example" in vm.proxy_conf.read_text()
-        assert vm.journal[-1]["unit"] == "armarium-proxy"
-        assert "ui add" in vm.journal[-1]["message"]
-        assert vm.journal[-1]["sha256"] == vm.allowlist_sha256
-
-
-def test_vm_refuses_to_fetch_what_is_not_allowlisted(site, tmp_path):
-    with MockVM(site=site, state_dir=tmp_path, allowlist=("example.com",)) as vm:
-        with pytest.raises(Exception) as exc:
-            vm.scrape({"novel_id": 1, "url": site.url(CHAPTER_URL), "mode": "chapter"})
-        assert "allow" in str(exc.value).lower() or "not allowed" in str(exc.value).lower()
-
-
-def test_an_empty_allowlist_denies_everything_rather_than_permitting_it(site, tmp_path):
-    with MockVM(site=site, state_dir=tmp_path, allowlist=()) as vm:
-        assert vm.allowlist == []
-        with pytest.raises(Exception) as exc:
-            vm.scrape({"novel_id": 1, "url": site.url(CHAPTER_URL), "mode": "chapter"})
-        assert "no site allowlist" in str(exc.value), str(exc.value)
-        assert vm.allowlist == []
-
-
 def test_vm_healthz_reports_firewall_state_for_the_doctor(site, tmp_path):
     with MockVM(site=site, state_dir=tmp_path) as vm:
         info = vm.healthz()
@@ -305,7 +279,6 @@ def test_vm_healthz_reports_firewall_state_for_the_doctor(site, tmp_path):
         assert egress["deny_private"] and egress["deny_direct_80_443"] and egress["proxy_only"]
         assert egress["router_exception"] == "none" and info["router"] == {"pushed": False}
         assert egress["app_exception"]
-        assert info["allowlist_sha256"] == vm.allowlist_sha256
 
         vm.apply_router("router.example", ["203.0.113.7"], 443)
         info = vm.healthz()

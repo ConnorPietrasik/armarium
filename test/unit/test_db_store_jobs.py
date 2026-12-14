@@ -23,7 +23,6 @@ def test_schema_matches_the_design_and_defaults_are_seeded(db):
         "jobs",
         "sessions",
         "events",
-        "allowlist",
         "settings",
         "adapters",
         "library_index",
@@ -245,15 +244,9 @@ def test_claim_respects_the_run_window_without_losing_jobs(db, novel, chapter):
     assert jobs.claim(db, "w", window={"start": "22:00", "end": "08:00"}, ts=_at(23, 0)) is not None
 
 
-def test_settings_roundtrip_and_allowlist_events(db):
+def test_settings_roundtrip(db):
     db.set_setting("fix_rounds", 9)
     assert db.setting("fix_rounds") == 9
-    assert repo.allowlist_add(db, "SHAPE-A.EXAMPLE") is True
-    assert repo.allowlist_add(db, "shape-a.example") is False
-    assert [r["domain"] for r in repo.allowlist_rows(db)] == ["shape-a.example"]
-    assert repo.allowlist_remove(db, "shape-a.example") is True
-    kinds = [r["type"] for r in db.recent_events(10)]
-    assert "allowlist" in kinds, "every allowlist change is an event row"
 
 
 def _at(hour: int, minute: int) -> float:

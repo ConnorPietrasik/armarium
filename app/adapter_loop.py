@@ -27,30 +27,13 @@ class Pipeline(Exception):
     """The pipeline cannot continue and says why. Surfaced as a park reason, never a traceback."""
 
 
-def site_id_for(url: str) -> str:
-    """A deterministic site id from a URL's host: `shape-a.example` -> `shape_a_example`."""
-    host = host_of(url)
-    if not host:
-        raise Pipeline(f"{url!r} names no host")
-    slug = re.sub(r"[^a-z0-9]+", "_", host).strip("_")
-    if not slug or slug[0].isdigit():
-        slug = f"site_{slug}"
-    return slug[:48]
-
-
 # --- evidence --------------------------------------------------------------
 
 
-def _refused(url: str, detail: str) -> Pipeline:
-    """Why the box would not fetch it, in the words an operator can act on."""
+def _no_evidence(url: str, detail: str) -> Pipeline:
+    """Why the evidence pass could not fetch it, in the words an operator can act on."""
     host = host_of(url)
-    text = str(detail or "")
-    if "allowlist" in text.lower():
-        text = (
-            f"the guest is not allowed to visit {host or 'this host'} — the site allowlist is the "
-            "operator's, not the pipeline's: add the domain in Operations, then queue the draft again"
-        )
-    return Pipeline(f"evidence: {text[:300]}")
+    return Pipeline(f"could not gather evidence from {host or url}: {str(detail or '')[:240]}")
 
 
 def gather(
@@ -76,15 +59,10 @@ def gather(
     try:
         out = vm.fetch_pages(url, limit=limit, budget_s=budget)
     except VMError as e:
-        raise _refused(url, e.detail) from e
+        raise _no_evidence(url, e.detail) from e
     pages = [p for p in (out.get("pages") or []) if isinstance(p, dict)]
     if not any(p.get("text") for p in pages):
         why = str(out.get("stopped") or out.get("error") or "no page carried any text")
-        joined = " ".join(
-            [why] + [str(p.get("error") or "") for p in pages] + [str(f.get("detail") or "") for f in (out.get("failures") or [])]
-        )
-        if "allowlist" in joined.lower():
-            raise _refused(url, why)
         raise Pipeline(f"the guest reached the site and brought back nothing readable: {why}")
     _, path = store.put_text(
         EVIDENCE_KIND,

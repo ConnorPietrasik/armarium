@@ -44,21 +44,6 @@ if nft list table inet armarium >/dev/null 2>&1; then
 else
   out "    NO TABLE inet armarium: this guest has no egress confinement."
 fi
-out "--- allowlist the app last pushed"
-conf=/var/lib/armarium/proxy-allowlist.json
-if [[ -r $conf ]]; then
-  python3 -c '
-import json, sys
-try:
-    c = json.load(open(sys.argv[1], encoding="utf-8"))
-    d = c.get("domains") or []
-    print(f"    {len(d)} domain(s), sha {c.get(chr(34)+chr(34)) if False else (c.get(chr(115)+chr(104)+chr(97)+chr(50)+chr(53)+chr(54)) or chr(45))}")
-    print(f"    domains: {\", \".join(d) if d else chr(45)}")
-except Exception as e:
-    print(f"    unreadable: {type(e).__name__}: {e}")' "$conf"
-else
-  out "    (no $conf: the app has never pushed a list)"
-fi
 out "--- agent, answering itself"
 port="$(env_get ARMARIUM_GUEST_PORT)"
 token="$(env_get ARMARIUM_SUBMIT_TOKEN)"

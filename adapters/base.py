@@ -37,9 +37,12 @@ class Fetched:
 
 
 class Fetcher(Protocol):
-    """Injected by the caller (scraper VM). browser=True means "drive the per-site chromium profile for this URL"."""
+    """Injected by the caller (scraper VM). `browser=None` means "whatever this site needs"; `False` means bytes, not a DOM."""
 
-    def fetch(self, url: str, *, headers: dict[str, str] | None = None, browser: bool = False) -> Fetched: ...
+    def fetch(self, url: str, *, headers: dict[str, str] | None = None, browser: bool | None = None) -> Fetched: ...
+    def bytes_only(self) -> Fetcher:
+        """This fetcher, never rendering."""
+        ...
 
 
 # What an unmeasured fetch is assumed to weigh. A chapter loop measures its own after the
@@ -169,14 +172,16 @@ class Adapter(Protocol):
     hosts: tuple[str, ...]
     user_agent: str
     needs_browser: bool = False
-    transforms: tuple[Step, ...] = ()
+    transforms: tuple[Step, ...]
     body_tag: str
     body_attrs: tuple[tuple[str, str], ...]
 
     def matches(self, url: str) -> bool: ...
     def probe(self, fetch: Fetcher, url: str) -> ProbeResult: ...
     def chapter(self, fetch: Fetcher, ref: ChapterRef) -> Chapter: ...
+    def bulk_links(self, fetch: Fetcher, meta: NovelMeta) -> tuple[BulkLink, ...]: ...
     def bulk(self, fetch: Fetcher, meta: NovelMeta) -> BulkDownload | None: ...
+    def bulk_chapters(self, bulk: BulkDownload) -> list[Chapter]: ...
 
 
 def host_of(url: str) -> str:

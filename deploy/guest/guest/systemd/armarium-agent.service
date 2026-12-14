@@ -20,7 +20,7 @@ KillSignal=SIGTERM
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-# the agent writes its proxy config, pacing state and journal here
+# the agent writes its pacing state and journal here
 ReadWritePaths=/var/lib/armarium
 # how many agent runs fit in this box; build.sh overrides it from a drop-in sized to the guest's RAM
 MemoryMax=3G

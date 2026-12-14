@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from app import vm_client
+from app import guest_evidence, vm_client
 from app.vm_client import VMClient, VMError
 
 POSTED: list[dict] = []
@@ -44,34 +44,41 @@ def test_no_call_waits_hours_to_connect():
     number that decides that, and it is short whatever the call is prepared to wait for an answer."""
     c = client()
     c.healthz()
-    c.push_allowlist(["x.example"])
     c.dispatch_scrape(novel_id=1, url="http://x/read/1/")
     c.dispatch_translate({"job_id": "j"})
-    assert len(POSTED) == 4
+    assert len(POSTED) == 3
     for call in POSTED:
         assert timeouts(call).connect <= 15.0, (call["url"], timeouts(call))
 
 
-def test_work_calls_wait_hours_and_admin_calls_do_not():
-    """A bulk download or an agent run legitimately takes hours and the guest bounds its own work.
-    Writing an allowlist does not, and neither is the panel waiting on a page."""
+def test_every_read_rides_the_net_unless_the_guest_bounds_the_work():
+    """A bulk download or an agent run legitimately takes hours and the guest bounds its own work. So
+    does nothing else get to cap a read: the quick calls used to, and a cap under the guest's own
+    bound turns a job that finished into a job that failed."""
     c = client()
     c.dispatch_scrape(novel_id=1, url="http://x/read/1/")
     assert timeouts(POSTED[-1]).read == vm_client.SAFETY_NET_S
     assert timeouts(POSTED[-1]).write == vm_client.SAFETY_NET_S, "the write rides with the read: the pushes are megabytes"
 
-    c.push_allowlist(["x.example"])
-    assert timeouts(POSTED[-1]).read == vm_client.ADMIN_S
+    quick = (
+        ("router push", lambda: c.push_router("router.example", ["203.0.113.9"])),
+        ("adapter push", lambda: c.push_adapter("shape_a", "src", "digest")),
+        ("probe", lambda: c.probe("http://x/read/1/")),
+        ("evidence", lambda: c.fetch_pages("http://x/read/1/")),
+    )
+    for name, call in quick:
+        call()
+        assert timeouts(POSTED[-1]).read == vm_client.SAFETY_NET_S, f"{name} capped its read: {POSTED[-1]['url']}"
 
-    c.push_router("router.example", ["203.0.113.9"])
-    assert timeouts(POSTED[-1]).read == vm_client.ADMIN_S
 
-
-def test_a_probe_is_bounded_well_below_the_safety_net():
-    """One chapter-list page. The panel is waiting on this, and so is the poll that follows it."""
-    client().probe("http://x/read/1/")
-    assert vm_client.PROBE_S < vm_client.SAFETY_NET_S / 10
-    assert timeouts(POSTED[-1]).read == vm_client.PROBE_S
+def test_no_call_waits_less_long_than_the_guest_works_for():
+    """The rule the 60s adapter push broke: waiting less than the thing being waited for can only
+    ever turn a completed job into a failed one."""
+    c = client()
+    c.push_adapter("shape_a", "src", "digest")
+    assert timeouts(POSTED[-1]).read > guest_evidence.DEFAULT_CHECK_TIMEOUT_S
+    c.check_adapter("shape_a", "src", [], timeout_s=180.0)
+    assert timeouts(POSTED[-1]).read > 180.0, "and the bound-plus-slack calls still clear their own bound"
 
 
 def test_a_call_the_guest_bounds_itself_is_given_that_bound_plus_slack():

@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app import agent_result, repo, translate_contract
+from app import agent_result, translate_contract
 from app.api.security import bearer, token_ok
 from app.db import DB
 from app.ingest import IngestError, ScrapePayload
@@ -31,7 +31,6 @@ def create_submit_app(db: DB, store: Store, submit_token: str, vm=None) -> FastA
             return bad
         return {
             "ok": True,
-            "domains": len(repo.allowlist_rows(db)),
             "queue": db.conn.execute("select count(*) n from jobs where state = 'ready'").fetchone()["n"],
         }
 

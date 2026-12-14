@@ -576,27 +576,6 @@ def novel_library(db: DB, novel_id: int) -> str:
     return str((row and row["library_path"]) or "")
 
 
-# --- allowlist ------------------------------------------------------------
-
-
-def allowlist_rows(db: DB) -> list[sqlite3.Row]:
-    return list(db.conn.execute("select * from allowlist order by domain"))
-
-
-def allowlist_add(db: DB, domain: str, note: str = "") -> bool:
-    domain = domain.strip().lower().lstrip(".")
-    before = db.conn.execute("select 1 from allowlist where domain = ?", (domain,)).fetchone()
-    db.write("insert or ignore into allowlist(domain, note, added_at) values(?,?,?)", (domain, note, now()))
-    db.event("allowlist", f"add {domain}" if not before else f"add {domain} (already present)")
-    return not before
-
-
-def allowlist_remove(db: DB, domain: str) -> bool:
-    gone = db.changed("delete from allowlist where lower(domain) = ?", (domain.strip().lower(),))
-    db.event("allowlist", f"remove {domain} ({gone})")
-    return bool(gone)
-
-
 # --- adapters -------------------------------------------------------------
 
 

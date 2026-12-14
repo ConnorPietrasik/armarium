@@ -95,10 +95,8 @@ async function library() {
           bits.push(`nothing can read ${r.adapter.host} yet — an adapter is being drafted as `
             + `${r.adapter.site_id}, and this novel waits for a second model to accept it`);
         else bits.push("recorded, not probed");
-        const denied = r.allowlist && r.allowlist.allowed === false;
-        if (denied) bits.push(r.allowlist.hint);
         out.textContent = bits.join(" — ");
-        out.className = denied ? "small state-fail" : "muted small";
+        out.className = "muted small";
         $("#add-url").value = "";
         setTimeout(() => route(), 900);
       } catch (e) { out.textContent = e.message; }
@@ -658,7 +656,7 @@ async function showArtifact(ev, jobId, a) {
 /* --- operations ------------------------------------------------------------ */
 
 async function ops() {
-  const [q, allow, settings] = await Promise.all([api("/api/queue"), api("/api/allowlist"), api("/api/settings")]);
+  const [q, settings] = await Promise.all([api("/api/queue"), api("/api/settings")]);
   const counts = q.counts || {};
   const beat = q.worker_age_s === null || q.worker_age_s === undefined
     ? h("span", { class: "muted small" }, "no queue loop has reported a heartbeat")
@@ -768,32 +766,6 @@ async function ops() {
           "no caps: output = the model's whole context window minus the prompt, previous chapters go in whole, and no thinking parameter is ever sent — each model answers at its own template's default."),
         h("div", { class: "muted small" },
           "model work is refused until preflight is green — nothing is ever silently translated somewhere else"))),
-
-    h("h2", {}, "site allowlist"),
-    h("div", { class: "panel", style: "max-width:760px" },
-      h("table", {}, allow.map((a) => h("tr", {},
-        h("td", {}, a.domain), h("td", { class: "muted" }, a.note || ""),
-        h("td", {}, h("button", {
-          class: "mini",
-          onclick: async () => { await api(`/api/allowlist?domain=${encodeURIComponent(a.domain)}`, { method: "DELETE" }); ops().then(view().replaceChildren); },
-        }, "remove"))))),
-      h("form", {
-        class: "row",
-        onsubmit: async (ev) => {
-          ev.preventDefault();
-          const r = await api("/api/allowlist", { body: { domain: $("#al").value, note: $("#al-note").value } });
-          $("#al").value = "";
-          $("#al-out").textContent = r.push_error
-            ? `saved, but the VM refused: ${r.push_error}`
-            : `saved and pushed to the VM (restart ${r.pushed && r.pushed.restart ? "yes" : "no"})`;
-          ops().then(view().replaceChildren);
-        },
-      },
-        h("input", { id: "al", placeholder: "novel-site.example", required: "" }),
-        h("input", { id: "al-note", placeholder: "why" }),
-        h("button", {}, "add and push"),
-        h("span", { id: "al-out", class: "muted small" }, "")),
-      h("div", { class: "muted small" }, "the guest resolves and connects to nothing outside this list")),
 
     h("h2", {}, "doctor (read-only)"),
     h("div", { class: "panel" },

@@ -8,6 +8,12 @@ import sqlite3
 from typing import NamedTuple
 
 from app.llm import ROLES
+from app.translate_contract import DEFAULT_TIMEOUT_S
+
+# How long a live test will wait on the guest for one call. The guest bounds its own work, so this
+# is that bound plus slack: a test that cuts a real run off measures the test, not the pipeline. The
+# live suite ran with 8s here and failed a chapter that had finished four minutes later.
+VM_READ_S = DEFAULT_TIMEOUT_S + 300.0
 
 
 class LiveProvider(NamedTuple):

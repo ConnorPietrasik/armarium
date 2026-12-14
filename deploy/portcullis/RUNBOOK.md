@@ -28,7 +28,7 @@ Gains: panel Services view (a host process can’t get the `panel.manage` label)
 
 ## Container won’t fix
 
-`app/adapter_loop.check` runs model-written Python unconditionally in the app process — the local run always happens, the guest run is best-effort. It runs in a child with only an AST name gate (`adapters/registry.check_source`) and an env allowlist: no seccomp, netns or filesystem confinement, so it can open the DB and make outbound requests. A container does not fix that, because the app needs egress to the model router and the guest and the container inherits both. Fix it with a throwaway no-egress sandbox, or move the check into the guest.
+`app/adapter_loop.check` runs model-written Python on every draft — the local run always happens, the guest run is best-effort. It runs in a child with none of the app's secrets and only an AST name gate (`adapters/registry.check_source`): no seccomp, netns or filesystem confinement, so it can open the DB and make outbound requests. A container does not fix that, because the app needs egress to the model router and the guest and the container inherits both. Fix it with a throwaway no-egress sandbox, or move the check into the guest.
 
 ## Container won’t change
 

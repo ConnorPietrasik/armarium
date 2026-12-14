@@ -21,7 +21,6 @@ from app import (
     agent_loop,
     jobs,
     repo,
-    scrape_contract,
     translate_contract,
 )
 from app.db import DB
@@ -466,7 +465,6 @@ class Worker:
                 jobs.release_stale(self.db, stale_s)
                 if self.purpose == "scrape":
                     self.schedule_polls()
-                self.sync_allowlist()
                 self.sync_adapters()
                 got = self.tick()
                 if time.monotonic() - beat >= self.HEARTBEAT_S:
@@ -735,10 +733,6 @@ class Worker:
         """Why this scrape cannot run on the box yet, or None if it can."""
         if self.vm is None:
             return None
-        host = repo.site_host(url)
-        enabled = [str(r["domain"]) for r in repo.allowlist_rows(self.db)]
-        if enabled and host and host not in enabled:
-            return f"{host} is not on the site allowlist: add it in Operations before anything scrapes it"
         try:
             health = self.vm.healthz()
         except VMError as e:
@@ -748,9 +742,6 @@ class Worker:
             pushed = (self.sync_adapters() or {}).get("pushed") or []
             if site_id not in pushed:
                 return f"{site_id} is not loaded in the scraper VM and pushing it did not take"
-        want = scrape_contract.allowlist_sha256(enabled)
-        if str(health.get("allowlist_sha256") or "") != want and self.sync_allowlist() is None:
-            return "the scraper VM does not have this site allowlist and pushing it did not take"
         return None
 
     def scrape_url(self, job: Job, novel: dict | None = None) -> str:
@@ -797,26 +788,6 @@ class Worker:
             "status": f"{note or mode}: submitted {out.get('chapters')} chapter(s)",
             "reason": None if out.get("submitted") else "VM did not submit",
         }
-
-    def sync_allowlist(self) -> dict | None:
-        """Push the database's domain list to the guest when the guest disagrees about it."""
-        if self.vm is None:
-            return None
-        rows = [str(r["domain"]) for r in repo.allowlist_rows(self.db)]
-        want = scrape_contract.allowlist_sha256(rows)
-        try:
-            if str(self.vm.healthz().get("allowlist_sha256") or "") == want:
-                return None
-            out = self.vm.push_allowlist(rows, note="worker sync")
-        except VMError as e:
-            self.db.event("allowlist", f"sync skipped: {e.reason}", novel_id=None)
-            return None
-        self.db.event(
-            "allowlist",
-            f"pushed {len(rows)} domain(s), digest {str(out.get('sha256') or '')[:12]}",
-            novel_id=None,
-        )
-        return out
 
     def sync_adapters(self) -> dict | None:
         """Push every active adapter the guest is missing or holding stale."""

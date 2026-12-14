@@ -28,8 +28,8 @@ load_env "$ENV_FILE"
 : "${ARMARIUM_GUEST_PROXY:?ARMARIUM_GUEST_PROXY (http://127.0.0.1:PORT)}"
 
 GATEWAY="${ARMARIUM_EDGE_GATEWAY:-${ARMARIUM_OPS_SUBNET%%.*.*.*}.1}"
-PROXY_PORT="${ARMARIUM_GUEST_PROXY##*:}"
 PROXY_UID="$(id -u armarium-proxy)"
+PY="${PYTHON:-/usr/bin/python}"
 
 EGRESS_PORTS="${ARMARIUM_EGRESS_PORTS:-80 443}"
 case "${EGRESS_PORTS//[, 0-9]/}" in
@@ -38,6 +38,29 @@ case "${EGRESS_PORTS//[, 0-9]/}" in
      exit 1 ;;
 esac
 EGRESS_SET="$(printf '%s' "$EGRESS_PORTS" | tr -s ' ,' ',' | sed 's/^,//; s/,$//')"
+
+# The proxy may reach the web and not your own addresses: with no domain list in front of it, this
+# is the boundary. `ARMARIUM_EGRESS_PRIVATE` names the exceptions and is empty in the image — only
+# deploy/guest/local-loop.sh sets it, for the mock site it serves on the host. Loopback is accepted
+# above this rule, so the agent still reaches the proxy.
+PRIVATE_SET="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 0.0.0.0/8"
+PRIVATE_OK="${ARMARIUM_EGRESS_PRIVATE:-}"
+PRIVATE_RULES=""
+# set -f: the value is word-split on purpose, and a `*` in it must stay a `*` for the validator to refuse
+set -f
+for _cidr in $PRIVATE_OK; do
+  # The same parser nft would have to trust, here before install: a ruleset that fails to install is
+  # a guest with no egress confinement, not a cosmetic error.
+  # IPv4 only: the rules below match `ip daddr`, and an IPv6 CIDR here would be a ruleset nft refuses.
+  if ! "$PY" -c 'import ipaddress, sys; n = ipaddress.ip_network(sys.argv[1]); sys.exit(0 if n.version == 4 else 1)' "$_cidr" 2>/dev/null; then
+    echo "armarium-nft: ARMARIUM_EGRESS_PRIVATE must be IPv4 CIDRs, got: $_cidr" >&2
+    set +f
+    exit 1
+  fi
+  PRIVATE_RULES+="add rule inet armarium output meta skuid $PROXY_UID tcp dport { $EGRESS_SET } ip daddr $_cidr accept
+"
+done
+set +f
 SUBMIT_HOST="${ARMARIUM_SUBMIT_HOST:?ARMARIUM_SUBMIT_HOST (the app address, for /machine/*)}"
 : "${ARMARIUM_SUBMIT_PORT:?ARMARIUM_SUBMIT_PORT (the app submit listener port)}"
 SUBMIT_PORT="$ARMARIUM_SUBMIT_PORT"
@@ -50,7 +73,7 @@ ROUTER_RULE=""
 ROUTER_DESC=""
 ROUTER_SHA=""
 if [[ -s $ROUTER_FILE ]]; then
-  if ! ROUTER_PARSED="$(PYTHONPATH=/opt/armarium /usr/bin/python - "$ROUTER_FILE" <<'PY'
+  if ! ROUTER_PARSED="$(PYTHONPATH="${PYTHONPATH:-/opt/armarium}" "$PY" - "$ROUTER_FILE" <<'PY'
 import ipaddress, json, sys
 from app.scrape_contract import router_sha256
 
@@ -79,7 +102,10 @@ PY
   fi
 fi
 
-HOSTS_PIN="$(/usr/bin/python - /etc/hosts "${ROUTER_HOST:-}" "${ROUTER_ADDRS:-}" <<'PY'
+# Render mode installs nothing, the hosts pin included.
+HOSTS_PIN="none"
+if [[ -z ${ARMARIUM_NFT_RENDER:-} ]]; then
+HOSTS_PIN="$("$PY" - /etc/hosts "${ROUTER_HOST:-}" "${ROUTER_ADDRS:-}" <<'PY'
 import sys
 
 path, host = sys.argv[1], sys.argv[2].strip()
@@ -115,10 +141,11 @@ except OSError as e:
 print("none" if not (host and addrs) else f"{host} -> {', '.join(addrs)}")
 PY
 )"
+fi
 
 router_file_sha() {
   [[ -s $ROUTER_FILE ]] || return 0
-  PYTHONPATH=/opt/armarium /usr/bin/python - "$ROUTER_FILE" <<'PY' 2>/dev/null || true
+  PYTHONPATH="${PYTHONPATH:-/opt/armarium}" "$PY" - "$ROUTER_FILE" <<'PY' 2>/dev/null || true
 import ipaddress, json, sys
 from app.scrape_contract import router_sha256
 
@@ -152,7 +179,7 @@ nft_finish() {
 }
 
 if [[ ${ARMARIUM_NFT_REASON:-} == push && -n $ROUTER_SHA && -r $STATE_DIR/firewall-state.json ]]; then
-  INSTALLED_SHA="$(/usr/bin/python - "$STATE_DIR/firewall-state.json" <<'PY' 2>/dev/null
+  INSTALLED_SHA="$("$PY" - "$STATE_DIR/firewall-state.json" <<'PY' 2>/dev/null
 import json, sys
 print(json.load(open(sys.argv[1], encoding="utf-8")).get("egress", {}).get("router_sha256") or "")
 PY
@@ -173,6 +200,9 @@ table inet armarium {
     }
     counter egress_drop {
         comment "connections the guest tried to open outside the proxy and the app"
+    }
+    counter private_drop {
+        comment "connections the proxy asked for on an address that is this network"
     }
 
     chain input {
@@ -203,9 +233,13 @@ add rule inet armarium output ip daddr $GATEWAY udp dport 53 accept
 add rule inet armarium output ip daddr $GATEWAY tcp dport 53 accept
 # the one thing the agent itself may reach: the app submit listener
 add rule inet armarium output ip daddr $SUBMIT_HOST tcp dport $SUBMIT_PORT accept
-# everything else that leaves is the proxy's, on web ports only
-add rule inet armarium output meta skuid $PROXY_UID tcp dport { $EGRESS_SET } accept
+# the model router, at the literal addresses the app pushed. This is above the drop because a home
+# router is often a private address itself: drop first and the agents lose the model.
 ${ROUTER_RULE}
+${PRIVATE_RULES}
+# your own addresses are dropped before the proxy's egress accept: that pair is the whole boundary
+add rule inet armarium output ip daddr { $PRIVATE_SET } counter name private_drop drop
+add rule inet armarium output meta skuid $PROXY_UID tcp dport { $EGRESS_SET } accept
 add rule inet armarium output counter name egress_drop drop
 NFT
 if [[ -n ${ARMARIUM_NFT_RENDER:-} ]]; then
@@ -237,7 +271,7 @@ FIREWALL_ROUTER="$ROUTER_STATE" \
 FIREWALL_ROUTER_SHA="$ROUTER_SHA" \
 FIREWALL_AGENT_UID="$AGENT_UID" \
 FIREWALL_HOSTS_PIN="$HOSTS_PIN" \
-  /usr/bin/python - <<'PY'
+  "$PY" - <<'PY'
 import datetime, json, os
 
 drop = os.environ["FIREWALL_POLICY"] == "drop"
@@ -276,7 +310,7 @@ with open(path, "w", encoding="utf-8") as fh:
 PY
 chmod 0640 "$STATE_DIR/firewall-state.json"
 chown root:armarium "$STATE_DIR/firewall-state.json"
-/usr/bin/python -m json.tool "$STATE_DIR/firewall-state.json" >/dev/null 2>&1 \
+"$PY" -m json.tool "$STATE_DIR/firewall-state.json" >/dev/null 2>&1 \
   || echo "armarium-nft: WARNING: wrote an unreadable state file at $STATE_DIR/firewall-state.json" >&2
 
 nft_finish "$ROUTER_SHA"

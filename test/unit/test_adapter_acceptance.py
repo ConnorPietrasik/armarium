@@ -206,13 +206,22 @@ def test_an_unsafe_draft_is_refused_before_it_is_loaded(evidence_a):
     assert out["findings"][0]["kind"] == "unsafe", out["findings"]
 
 
-def test_an_adapter_that_needs_a_browser_this_guest_lacks_is_refused(evidence_a):
+def test_a_needs_browser_adapter_is_judged_by_the_box_that_fetches(evidence_a):
+    """The app's copy of the check replays bytes and has no browser, so it must not veto; the guest's is the verdict."""
     seed = evidence_a["pages"][0]["url"]
-    out = accept_adapter(
-        _broken(SHAPE_A_SOURCE, "needs_browser = False", "needs_browser = True"), evidence_a["pages"], seed_url=seed, site_id="shape_a"
-    )
-    assert not out["ok"]
-    assert any(f["kind"] == "browser" and f["blocking"] for f in out["findings"]), out["findings"]
+    source = _broken(SHAPE_A_SOURCE, "needs_browser = False", "needs_browser = True")
+
+    assert accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a")["ok"]
+
+    can = accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a", rendering=True)
+    assert can["ok"], can["findings"]
+
+    cannot = accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a", rendering=False)
+    assert not cannot["ok"]
+    assert any(f["kind"] == "browser" and f["blocking"] for f in cannot["findings"]), cannot["findings"]
+
+    isolated = guest_evidence.run_check(source, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False, rendering=False)
+    assert not isolated["ok"] and any(f["kind"] == "browser" for f in isolated["findings"]), isolated
 
 
 def test_an_adapter_that_finds_no_novel_is_refused(evidence_a):

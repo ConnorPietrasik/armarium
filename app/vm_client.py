@@ -16,12 +16,14 @@ from app import scrape_contract, translate_contract
 # chapter that costs money twice; the write rides with the read, because the pushes are megabytes of
 # JSON. `SAFETY_NET_S` is only what catches a guest that took the call and never answered; it is not
 # a budget anyone should plan around.
+#
+# So nothing here caps a read on its own. A call whose guest-side bound is known asks for that bound
+# plus slack (`check_adapter`, `model_probe`), because waiting longer than the thing being waited
+# for can only ever turn a finished job into a failed one. Everything else rides the net: a quick
+# call is not a reason for a short read.
 CONNECT_S = 10.0
 SAFETY_NET_S = 6 * 3600.0
-# The guest's quick calls answer by writing a small file.
-ADMIN_S = 60.0
-# One chapter-list page, through the proxy.
-PROBE_S = 300.0
+# A liveness probe, not a job: nothing is in flight to protect.
 HEALTHZ_S = 5.0
 
 
@@ -97,7 +99,7 @@ class VMClient:
         return r.json() if r.content else {}
 
     def push_router(self, host: str, addrs: list[str], port: int = 443, *, note: str = "") -> dict:
-        return self._post("/guest/router", {"host": host, "addrs": addrs, "port": port, "note": note}, read_s=ADMIN_S)
+        return self._post("/guest/router", {"host": host, "addrs": addrs, "port": port, "note": note})
 
     def model_probe(self, models_url: str) -> dict:
         """Ask the guest to call the model router with the key **it** holds, and report the answer."""
@@ -113,7 +115,6 @@ class VMClient:
         return self._post(
             "/guest/adapter",
             {"site_id": site_id, "source": source, "digest": digest, "note": note},
-            read_s=ADMIN_S,
         )
 
     def fetch_pages(self, url: str, *, limit: int | None = None, budget_s: float | None = None) -> dict:
@@ -153,7 +154,6 @@ class VMClient:
         return self._post(
             "/dispatch/probe",
             {"url": url, "adapter": adapter, "session_id": session_id},
-            read_s=PROBE_S,
         )
 
     def dispatch_scrape(
@@ -185,6 +185,3 @@ class VMClient:
         if submit_to:
             payload["submit_to"] = submit_to
         return self._post("/dispatch/scrape", payload)
-
-    def push_allowlist(self, domains: list[str], *, note: str = "") -> dict:
-        return self._post("/guest/allowlist", {"domains": domains, "note": note}, read_s=ADMIN_S)

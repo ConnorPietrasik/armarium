@@ -33,12 +33,12 @@ def live(tmp_path_factory):
     """A booted guest, a submit listener to post home to, and a worker whose only job type is scrape."""
     import uvicorn
 
-    from app import repo
     from app.api.submit import create_submit_app
     from app.db import DB
     from app.store import Store
     from app.vm_client import VMClient
     from app.worker import Worker
+    from test.live.live_provider import VM_READ_S
 
     vm_ip = _env("ARMARIUM_VM_IP") or _env("ARMARIUM_GUEST_ADDR")
     vm_port = int(_env("ARMARIUM_GUEST_PORT", "8790"))
@@ -48,7 +48,7 @@ def live(tmp_path_factory):
     if not (vm_ip and token):
         pytest.skip("needs ARMARIUM_VM_IP and ARMARIUM_SUBMIT_TOKEN")
 
-    vm = VMClient(vm_ip, vm_port, token, timeout=8.0)
+    vm = VMClient(vm_ip, vm_port, token, timeout=VM_READ_S)
     try:
         health = vm.healthz()
     except Exception as e:
@@ -76,7 +76,6 @@ def live(tmp_path_factory):
     from urllib.parse import urlparse
 
     host = urlparse(SITE).netloc
-    repo.allowlist_add(db, host, note="live site test")
     worker = Worker(
         db,
         store,
@@ -87,23 +86,9 @@ def live(tmp_path_factory):
         purpose="scrape",
         log=lambda m: db.event("worker", m),
     )
-    for _ in range(20):
-        worker.sync_allowlist()
-        if (vm.healthz().get("allowlist_sha256") or "") == _digest(host):
-            break
-        time.sleep(1)
-    else:
-        pytest.fail(f"the guest would not take {host} onto its allowlist")
-
     yield {"db": db, "store": store, "vm": vm, "worker": worker, "host": host}
     server.should_exit = True
     thread.join(timeout=10)
-
-
-def _digest(*hosts: str) -> str:
-    from app import scrape_contract
-
-    return scrape_contract.allowlist_sha256(list(hosts))
 
 
 def test_one_bounded_visit_to_a_real_paginated_site(live):
@@ -125,6 +110,10 @@ def test_one_bounded_visit_to_a_real_paginated_site(live):
     assert not probe["bulk_links"], "there is nothing to download here, and the adapter must say so"
 
     novel_id = repo.create_novel(db, url=SITE, adapter_id=ADAPTER, title=probe["title"], state="ready")
+    # The refusal at the end is only observable if the gap outlasts the visit. At the default 240s a
+    # live visit takes far longer than that, so the window has always closed by the last assertion
+    # and the worker asks again — correct, and proof of nothing.
+    db.set_setting("site_request_gap_s", 86400)
     jobs.enqueue(
         db,
         "scrape",

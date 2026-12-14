@@ -60,11 +60,11 @@ The three keys:
 * The scraper VM has a one-way submit API and can not read/write the novel DB or store.
 * The scraper agent can not see the panel token and doesn’t need it ever.
 * The scraper VM can reach the model API on the router at all times (https://llm.pietrasik.top/v1). It can not address anything else on the LAN (blackholed in its guest firewall - SSRF/LAN-pivot defence). The app does not need any internet egress either (the only host-local upstream is the LLM router), deny it there as well.
-* The guest firewall drops all direct outbound traffic to 80/443 entirely. So there is only one way to reach a public IP from the VM - through the guest proxy, which enforces an allowlist of novel site domains (and a blanket deny of private ranges) too. This allowlist will be stored in a table in the app’s SQLite database and editable in the UI. Changes will be pushed to the guest by the app over the existing dispatch channel (already authenticated by ARMARIUM_SUBMIT_TOKEN) and the guest will rewrite its proxy’s config and reload it (not restart the VM, not re-sync anything). The seed set in the guest image will apply on first boot and then the DB will be the authority. Doctor will compare the allowlist applied in the guest to the DB row and WARN on drift. Every allowlist change will also be an events row plus a journald line in the guest.
+* The guest firewall drops all direct outbound traffic to 80/443 entirely, so the only way out is the guest proxy - which carries no policy of its own. What bounds it is the ruleset: a `private_drop` rule before the proxy's egress accept, covering RFC1918, loopback, link-local and 0/8, with `ARMARIUM_EGRESS_PRIVATE` as the only exception and `deploy/guest/local-loop.sh` as the only thing that sets it. There is no domain allowlist: the guest may reach any novel site, and the reason to add one back is a site that needs it, not a site that was not thought about.
 * One app process, nothing privileged. There’s no path from the app to panel-do (those actions are panel->host)
 * All cleanup actions go through one release path
 * Job claiming in the DB - crash during a chapter can’t corrupt a novel, replay is safe
-* No caps - the same rule as Servitor’s DESIGN.md: the only real boundaries are the VM, the slot uid, the egress allowlist and the keys. Anything that looks like a limit - translation concurrency, number of fix rounds, run window - is a setting you can edit, not a ceiling the app enforces against you. The counters (tokens in/out) exist to be read. Not to enforce anything. The only exception is site-politeness pacing, and it exists to protect the IP of your home server from getting flagged and blocked by sites you want to scrape, not as a cap on you.
+* No caps - the same rule as Servitor’s DESIGN.md: the only real boundaries are the VM, the slot uid, the guest's egress ruleset and the keys. Anything that looks like a limit - translation concurrency, number of fix rounds, run window - is a setting you can edit, not a ceiling the app enforces against you. The counters (tokens in/out) exist to be read. Not to enforce anything. The only exception is site-politeness pacing, and it exists to protect the IP of your home server from getting flagged and blocked by sites you want to scrape, not as a cap on you.
 
 ## Components
 
@@ -74,7 +74,7 @@ The three keys:
 * agent-config/ - the role table (`roles.json`) and the role briefs (`roles/*.md`) shipped read-only into the image at `/opt/armarium/agent-config`. These are the prompt contracts: translator, reviewer, fixer, librarian, adapter_drafter, adapter_reviewer. A brief change reaches a running guest only through an image rebuild.
 * app/library/ - the cast files and their half of the code: `entries.py` (a card, its `locked:` fields), `index.py` (the cache rebuilt from files), `ledger.py` (the create-only librarian), `rename.py` (a rename that reaches into stored chapters), `reconcile.py` (the operator CLI).
 * Chapter-number and title parsing (including Chinese numerals - 第123章, 第一千二百三十四章 -> int) is done by code, in `app/text/numerals.py`.
-* deploy/guest/ - build.sh, image.qcow2, sync.sh, doctor.sh, update.sh, nftables.conf (clone of servitor’s)
+* deploy/guest/ - build.sh, pins.json, the guest's own files (`guest/`: proxy, nftables policy, systemd units), local-loop.sh
 * deploy/portcullis/ - RUNBOOK.md (the containerisation question), traefik-dynamic/, authelia-rule.yml, fragments.md
 * test/ - tests for everything else
 
@@ -95,14 +95,12 @@ create table jobs (id, type, novel_id, chapter_id, payload_json, priority, state
 create table site_contacts (host, last_at, next_at, fetches, last_job_id);
 create table sessions (id, kind, novel_id, adapter_id, pi_session_id, state, created_at, finished_at, exit_code, provenance_json);
 create table events (id, novel_id, chapter_id, type, message, created_at);
-create table allowlist (id, domain, note, added_at, applied_at);
 create table settings (key, value_json, updated_at);
 create table adapters (id, site_id, adapter_version, hosts_json, state, source, pi_session_id, model, created_at, diff_path);
 create table library_index (novel_id, term, target, kind, literal, aliases_json, slug, gender, role, locked, first_seen, last_seen, mentions, sha256, path, updated_at);
 create table agent_runs (job_id, role, novel_id, chapter_id, revision_id, library_digest, job_path, events_path, state, queue_job_id, translation_id, files_json, problems_json, directives_json, reason, tokens_in, tokens_out, reasoning_tokens, dispatched_at, finished_at);
 -- This table is read by the chapter page (`GET /api/chapters/{id}/runs`): it is the record of what each
 -- agent was shown and answered, which is what an operator looks at when a chapter will not converge.
-create table meta (key, value);
 ```
 
 
@@ -123,10 +121,11 @@ Text is small: a few thousand chapters will be a few hundred megabytes. The fat 
 
 ## Sizing
 
-Armarium's guest is sized by `deploy/guest/pins.json` — one profile. The agent's own cgroup ceiling is a
+Armarium's guest is sized by `deploy/guest/pins.json`. The agent's own cgroup ceiling is a
 build-time drop-in, `/etc/systemd/system/armarium-agent.service.d/30-memory.conf`, sized as the guest's RAM
 minus about a gigabyte. That ceiling covers the whole `armarium-agent.service`, so it is shared: with
-`agent_concurrency` at 2 each `pi` run gets half of it. `agent_concurrency` in the UI, `ARMARIUM_GUEST_CONCURRENCY`
+`agent_concurrency` at 2 each `pi` run gets half of it, and a chromium render from the browser tier
+shares the same ceiling. `agent_concurrency` in the UI, `ARMARIUM_GUEST_CONCURRENCY`
 in the image and that ceiling are three numbers that all have to move together — raising the concurrency
 without the memory is a run the OOM killer takes, which is a chapter that costs money twice.
 
@@ -156,7 +155,7 @@ So a 3k chapter is read in ten minutes and the gap is drawn around two minutes. 
 
 At that gap a visit fits a couple of chapters inside the 420-second visit budget, and a site may be asked once per `site_request_gap_s`; together that is roughly 30 chapters an hour, against a reading pace of 6. Beating the reader is the only thing the rate has to do.
 
-This is per-domain - different domains on the allowlist are independent and crawling 5 of them simultaneously costs nobody any reputation.
+This is per-domain - different domains are independent and crawling 5 of them simultaneously costs nobody any reputation.
 
 This is all important because the VM’s egress IP is the same IP as the home server, the residential one that has all the other self-hosted services too.
 
@@ -171,9 +170,9 @@ Scrape queue ordering must be in reading order: always lowest unfinished chapter
 * site_id
 * matches(url)
 * probe(first_chapter_url) -> NovelMeta + chapter links in order
-* chapter(url) -> Chapter(title, number, html|browser_flag)
+* chapter(url) -> Chapter(title, number, html)
 * bulk(novel) -> bytes? - the whole novel as a file when the site offers it
-* needs_browser flag - JS/bot wall, then the VM will drive a chromium (with uBlock Origin) with a profile which is per-SITE not per-slot
+* needs_browser flag - JS/bot wall, so the guest renders the page with headless chromium through its own proxy, one profile per site
 * extractor tests against generated pages (`test/mocks/synthetic_site.py`), no site and no capture needed
 
 There will be three types of fetch: “plain python http”, “use the scraper VM to fetch this URL with the browser profile” and “download a bulk file of the whole novel”
@@ -261,7 +260,7 @@ Both kinds are blocking findings.
 * Adapters: list, provenance (Pi session id, model version, timestamp), diff view, pin-to-last-good button
 * Per-novel token counter (input/output tokens)
 
-Static React SPA served by the app (same port). Progress will go over SSE (requires flushInterval and no response timeout in the route file)
+Vanilla JS SPA, no build step, served by the app (same port). Progress goes over SSE (requires flushInterval and no response timeout in the route file)
 
 ## Portcullis integration
 
@@ -290,9 +289,6 @@ from `ARMARIUM_PANEL_ENV`.
 | ARMARIUM_SUBMIT_TOKEN | app env **and** the guest image (both halves verify it) | credential for the machine API in both directions (doesn’t have access to model or panel API). Generated by setup.sh |
 | ARMARIUM_DB, ARMARIUM_STORE | .env | paths to SQLite DB and on-disk file store |
 
-The guest proxy’s allowlist of domains is a table in the app’s SQLite database, editable in the UI (with the domain name, a note and the time it was added).
-
-Every change to the allowlist from the app will also get recorded as an event log row and as a journald log line in the guest.
 
 ## Doctor — GREEN
 
@@ -307,7 +303,6 @@ The following checks pass:
 * VM firewall running (guest nftables)
 * VM firewall EGRESS denies RFC1918 / edge subnet except the app / link-local (and has exactly the allowed router exception)
 * VM egress rule present
-* Allowlist of novel site domains applied in the guest matches the DB row
 * Run one scraper session for an installed adapter, against the generated shapes and then against one real page through the guest
 * Call the model router end-to-end
 
@@ -348,12 +343,11 @@ The following checks pass:
 | What language are we scraping? What language do we translate to? Is Radiance good enough or should we use an API? | Chinese->English with extensible languages and language-specific translator prompt sets. Radiance for now. |
 | Do we explain the language in the prompt? | No, the prompt is only the task spec. We assume the translation model is an expert in the source language |
 | How do you author new site adapters? Only you or agents draft and you approve? | Agent-authored, automatically. |
-| Should scraping be allowed on any site, or only an allowlist? | Allowlist of novel sites |
+| Should scraping be allowed on any site, or only an allowlist? | Any novel site. The guest's own addresses are dropped by its ruleset; that is the boundary, not a list. |
 | Do you want to export novels as ePub/zip in the first version? | No |
 | How do you want to configure GPU allocation for the seat which does the translation? | Out of scope (handled in panel). Armarium never touches this |
 | What limits do you want on scraping/translation speed? | None - everything that looks like a limit is a setting you can change. The only pacing is the politeness setting per site (to not get the server IP blocked) |
 | How do we configure the LLM translation API? | A configurable OpenAI-compatible base URL and model name - changeable without redeploy (Settings view) |
 | Do we publish a translation right away and review it later? Or review before publishing? | You are a single user. The convergence loop will handle translation accuracy automatically. |
 | What kind of scale do you expect? How many novels? How many chapters in a novel? Updates per day? | Be faster than the reader’s reading speed. |
-| Is the guest’s domain allowlist a reviewed file in the repo (synced one-way, same way Servitor’s config gets synced) or should it be edited in the UI? | It is stored in a table in the app’s SQLite DB and editable in the UI. |
 | What’s the backup policy for /models/armarium/store? | No backup tooling (accepted risk) |

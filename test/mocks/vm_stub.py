@@ -55,17 +55,18 @@ class MockVM:
         token: str = "vm-token",
         adapter: Any = None,
         state_dir: Path | None = None,
-        allowlist: tuple[str, ...] = (),
         model_key: str = "mock-model-key",
+        rendering: bool = True,
     ) -> None:
         self.token = token
         self.site = site
         self.model_key = model_key
         self.adapter = adapter or REGISTRY["shape_a"]
-        self.allowlist = list(allowlist)
+        # The image ships chromium, so the mock box says it can render; the no-browser world is a
+        # test's to ask for, not the default the suite should drift into.
+        self.rendering = rendering
         self.state_dir = state_dir or Path("/tmp/armarium-vm")
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.proxy_conf = self.state_dir / "proxy-allowlist.json"
         self.router_exception: dict | None = None
         self.router_installed: dict | None = None
         self.router_lag_s = 0.0
@@ -92,7 +93,6 @@ class MockVM:
         self.pi_error: str = ""
         self.faults: dict[str, Any] = {
             "reject_token": False,
-            "drift_allowlist": False,
             "fail_scrape": None,
             "no_submit": False,
             "no_agent_submit": False,
@@ -133,10 +133,6 @@ class MockVM:
     @property
     def host(self) -> str:
         return "127.0.0.1"
-
-    @property
-    def allowlist_sha256(self) -> str:
-        return scrape_contract.allowlist_sha256(self.allowlist)
 
     def _settle_router(self) -> None:
         """Install a pushed exception once the reload lag has passed — the path unit, in miniature."""
@@ -272,7 +268,7 @@ class MockVM:
     # --- guest behaviour --------------------------------------------------
 
     def _fetcher(self) -> HttpFetcher:
-        return HttpFetcher(allowlist=tuple(self.allowlist), enforce=True)
+        return HttpFetcher()
 
     def last_probe(self) -> dict | None:
         return self._last_probe
@@ -356,6 +352,7 @@ class MockVM:
             url=str(payload.get("url") or ""),
             site_id=str(payload.get("site_id") or ""),
             timeout_s=float(payload.get("timeout_s") or 0) or guest_evidence.DEFAULT_CHECK_TIMEOUT_S,
+            rendering=self.rendering,
         )
         self.journal.append(
             {
@@ -542,36 +539,6 @@ class MockVM:
         if not self.faults["no_agent_submit"]:
             shutil.rmtree(work, ignore_errors=True)
 
-    def apply_allowlist(self, domains: list[str], note: str = "") -> dict:
-        before = sorted(self.allowlist)
-        applied = sorted({d.strip().lower() for d in domains if d.strip()})
-        if self.faults["drift_allowlist"]:
-            applied = applied[:-1]
-        self.allowlist = applied
-        self.proxy_conf.write_text(
-            json.dumps(
-                {
-                    "listen": "127.0.0.1:8888",
-                    "dns_via_proxy": True,
-                    "default": "deny",
-                    "domains": applied,
-                    "sha256": self.allowlist_sha256,
-                    "note": note,
-                },
-                indent=1,
-            ),
-            encoding="utf-8",
-        )
-        self.journal.append(
-            {
-                "ts": time.time(),
-                "unit": "armarium-proxy",
-                "message": f"allowlist rewritten: {len(before)} -> {len(applied)} domains" + (f" ({note})" if note else ""),
-                "sha256": self.allowlist_sha256,
-            }
-        )
-        return {"applied": applied, "sha256": self.allowlist_sha256, "reloaded": True, "restart": False}
-
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -612,8 +579,6 @@ class _Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "agent_version": vm.agent_version,
-                    "allowlist_sha256": vm.allowlist_sha256,
-                    "domains": len(vm.allowlist),
                     "router": vm.router_state(),
                     "agents": {
                         "router": vm.router_state(),
@@ -636,8 +601,6 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(401, {"error": "bad token"})
         body = self._body()
         try:
-            if self.path == "/guest/allowlist":
-                return self._send(200, vm.apply_allowlist(body.get("domains") or [], body.get("note", "")))
             if self.path == "/guest/router":
                 return self._send(
                     200,

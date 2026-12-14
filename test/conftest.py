@@ -102,15 +102,6 @@ def novel(db) -> int:
     return repo.create_novel(db, "https://shape-a.example/read/27965/", title="例书", author="示例作者")
 
 
-def chapter_fixture_text() -> str:
-    """The committed pilot chapter, extracted (same code path as a live fetch)."""
-    from app.text.html_extract import extract_blocks
-
-    html = pilot_like(book_id=BOOK_ID).text(pilot_like(book_id=BOOK_ID).sample)
-    body = extract_blocks(html, tag="span", attrs=(("id", "Content"),))
-    return body.markdown()
-
-
 @pytest.fixture
 def chapter(db, store, novel) -> tuple[int, int]:
     """A novel + one extracted chapter (chapter 1), as ingest would leave it."""
@@ -135,7 +126,3 @@ def chapter(db, store, novel) -> tuple[int, int]:
     repo.set_current_revision(db, chapter_id, rev, content_hash=digest, word_count=word_count(text))
     repo.set_chapter_state(db, chapter_id, "extracted")
     return novel, chapter_id
-
-
-def book_url(site: MockSite, n: int = 2) -> str:
-    return site.url(f"/read/{BOOK_ID}/{n}.html")

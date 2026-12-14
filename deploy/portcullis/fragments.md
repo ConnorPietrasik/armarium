@@ -150,7 +150,7 @@ else
 fi
 ```
 
-The section skips on no checkout/no libvirt/no defined domain. It won't re-derive what `app.doctor` already certifies (guest nft state, allowlist digest, adapter registry, guest address) — deriving that on the panel would create a second definition of what those mean. And it won't translate the app doctor's own FAIL into `bad` because the panel doctor has a rollback attached to it.
+The section skips on no checkout/no libvirt/no defined domain. It won't re-derive what `app.doctor` already certifies (guest nft state, adapter registry, guest address) — deriving that on the panel would create a second definition of what those mean. And it won't translate the app doctor's own FAIL into `bad` because the panel doctor has a rollback attached to it.
 
 ## 5. `panel-do` actions
 
@@ -162,7 +162,7 @@ The five Armarium actions are written in portcullis's own `panel-do/main.go`, be
 |---|---|---|
 | `armarium-status` | `virsh domstate armarium-guest`, `GET /healthz` on the app (`worker_age_s` included) | — (degrades to a string on probe error; status is a viewer, not a gate). No credential in the request (`/healthz` is the one route the edge gate exempts — unlike servitor status, this doesn't need a secret on argv or stdin) |
 | `armarium-doctor` | `deploy/doctor.sh --host` (app doctor + the host part, which needs root) | — (every check that can't run here says skip) |
-| `armarium-sync` | `deploy/sync.sh` (allowlist + active adapters by digest, only what differs) | the guest doesn't answer |
+| `armarium-sync` | `deploy/sync.sh` (active adapters by digest, only what differs) | the guest doesn't answer |
 | `armarium-update` | `deploy/update.sh` | any agent run is in flight, or worker heartbeat doesn't become fresh |
 | `armarium-vm-restart` | `virsh reboot armarium-guest` | — (safe by construction, the guest has nothing persistent to lose and the app re-pushes whatever a reboot costs it) |
 

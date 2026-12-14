@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -14,16 +15,20 @@ DEFAULT_TIMEOUT = 25.0
 
 
 class BrowserDriver(Protocol):
-    def render(self, url: str, *, profile: str, wait_for: str | None = None) -> tuple[int, str, dict[str, str]]: ...
+    """Renders a page and returns the DOM. Implementations live in the guest (`app/guest/browser.py`)."""
+
+    def render(self, url: str, *, site: str = "", user_agent: str = "") -> bytes: ...
 
 
 @dataclass
 class HttpFetcher:
-    allowlist: tuple[str, ...] = ()
-    enforce: bool = False
     timeout: float = DEFAULT_TIMEOUT
     proxy: str | None = None
     browser: BrowserDriver | None = None
+    #: what the adapter in hand says about this site, so a drafter's adapter need not repeat it
+    needs_browser: bool = False
+    site: str = ""
+    user_agent: str = ""
     max_redirects: int = 5
     recorded: list[dict] = field(default_factory=list)
 
@@ -43,19 +48,13 @@ class HttpFetcher:
         self.close()
 
     def _check(self, url: str) -> None:
-        host = host_of(url)
-        if not host:
+        if not host_of(url):
             raise FetchError(url, None, "no host in url")
-        if not (self.enforce or self.allowlist):
-            return
-        if not any(host == a or host.endswith("." + a.lstrip(".")) for a in self.allowlist):
-            named = "not on the site allowlist" if self.allowlist else "refused: no site allowlist is applied"
-            raise FetchError(url, None, f"host {host} {named}")
 
-    def fetch(self, url: str, *, headers: dict[str, str] | None = None, browser: bool = False) -> Fetched:
+    def fetch(self, url: str, *, headers: dict[str, str] | None = None, browser: bool | None = None) -> Fetched:
         self._check(url)
-        if browser:
-            return self._fetch_browser(url, headers or {})
+        if browser if browser is not None else self.needs_browser:
+            return self._fetch_browser(url, headers)
         t0 = time.monotonic()
         try:
             r = self._client.get(url, headers=headers)
@@ -66,10 +65,18 @@ class HttpFetcher:
             raise Blocked(url, r.status_code, r.text[:160])
         return Fetched(url=url, status=r.status_code, body=r.content, headers=dict(r.headers), via="http")
 
-    def _fetch_browser(self, url: str, headers: dict[str, str]) -> Fetched:
+    def bytes_only(self) -> HttpFetcher:
+        """This fetcher, never rendering: a bulk file is bytes, not a DOM. Shares the client, so it
+        is not closed separately."""
+        clone = copy.copy(self)
+        clone.needs_browser = False
+        return clone
+
+    def _fetch_browser(self, url: str, headers: dict[str, str] | None) -> Fetched:
         if self.browser is None:
-            raise FetchError(url, None, "browser tier needs a BrowserDriver (scraper VM only)")
-        status, html, resp_headers = self.browser.render(url, profile=host_of(url))
-        if status in (401, 403, 429):
-            raise Blocked(url, status, html[:160])
-        return Fetched(url=url, status=status, body=html.encode("utf-8"), headers=resp_headers, via="browser")
+            raise FetchError(url, None, "this page needs a browser and this box has no browser driver")
+        # A renderer carries a user agent and nothing else, so the one header an adapter can mean
+        # here is the one it gets; the rest chrome sets for itself.
+        named = {str(k).lower(): v for k, v in (headers or {}).items()}
+        ua = str(named.get("user-agent") or self.user_agent)
+        return Fetched(url=url, status=0, body=self.browser.render(url, site=self.site, user_agent=ua), via="browser")

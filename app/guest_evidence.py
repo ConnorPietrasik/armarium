@@ -105,7 +105,7 @@ def _child_env() -> dict[str, str]:
     return env
 
 
-def _run_in_child(src: str, pages: list[dict], *, seed: str, site_id: str, timeout_s: float) -> dict:
+def _run_in_child(src: str, pages: list[dict], *, seed: str, site_id: str, timeout_s: float, rendering: bool | None = None) -> dict:
     """Run the check in a child process that was handed none of this program's secrets."""
     child_timeout = max(5.0, float(timeout_s) - _CHILD_MARGIN_S)
     request = json.dumps(
@@ -115,6 +115,7 @@ def _run_in_child(src: str, pages: list[dict], *, seed: str, site_id: str, timeo
             "url": seed,
             "site_id": site_id,
             "timeout_s": child_timeout,
+            "rendering": rendering,
         }
     )
     with tempfile.TemporaryDirectory(prefix="armarium-check-") as tmp:
@@ -153,6 +154,7 @@ def run_check(
     site_id: str = "",
     timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
     isolated: bool = True,
+    rendering: bool | None = None,
 ) -> dict:
     """Execute a drafted adapter over the pages it was written from, with a bound on the answer."""
     src = str(source or "")
@@ -164,7 +166,14 @@ def run_check(
     seed = str(url or (pages[0].get("url") if pages else "") or "")
     if isolated:
         with _slots:
-            return _run_in_child(src, pages, seed=seed, site_id=str(site_id or ""), timeout_s=timeout_s)
+            return _run_in_child(
+                src,
+                pages,
+                seed=seed,
+                site_id=str(site_id or ""),
+                timeout_s=timeout_s,
+                rendering=rendering,
+            )
     with _slots:
         box: list[tuple[str, Any]] = []
 
@@ -173,7 +182,13 @@ def run_check(
                 box.append(
                     (
                         "ok",
-                        scrape_contract.accept_adapter(src, pages, seed_url=seed, site_id=str(site_id or "")),
+                        scrape_contract.accept_adapter(
+                            src,
+                            pages,
+                            seed_url=seed,
+                            site_id=str(site_id or ""),
+                            rendering=rendering,
+                        ),
                     )
                 )
             except BaseException as e:
@@ -205,6 +220,7 @@ def main() -> int:
         site_id=str(req.get("site_id") or ""),
         timeout_s=float(req.get("timeout_s") or DEFAULT_CHECK_TIMEOUT_S),
         isolated=False,
+        rendering=req.get("rendering"),
     )
     sys.stdout.write(json.dumps(out, ensure_ascii=True, default=str))
     sys.stdout.flush()

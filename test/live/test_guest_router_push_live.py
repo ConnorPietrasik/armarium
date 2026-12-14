@@ -11,6 +11,7 @@ from app import scrape_contract
 from app.db import DB
 from app.env import Config
 from app.vm_client import VMClient
+from test.live.live_provider import VM_READ_S
 
 pytestmark = [
     pytest.mark.live,
@@ -33,7 +34,7 @@ def test_a_burst_of_router_push_ends_on_the_router_that_was_pushed_last(tmp_path
     cfg = Config.from_env()
     if not cfg.vm_ip:
         pytest.skip("ARMARIUM_VM_IP is not set")
-    vm = VMClient(cfg.vm_ip, cfg.vm_port or cfg.port, cfg.submit_token, timeout=8.0)
+    vm = VMClient(cfg.vm_ip, cfg.vm_port or cfg.port, cfg.submit_token, timeout=VM_READ_S)
     try:
         vm.healthz()
     except Exception as e:

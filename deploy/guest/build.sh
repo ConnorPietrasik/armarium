@@ -12,6 +12,12 @@ for tool in qemu-img rsync curl losetup mkfs.ext4 blkid chroot tar zstd; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
 done
 
+case "${1:-}" in
+  "") ;;
+  --dev) DEV=1 ;;
+  *) echo "usage: build.sh [--dev] — --dev sizes the guest to this host instead of pins.json" >&2; exit 2 ;;
+esac
+
 json() { python3 -c "import json,sys; d=json.load(open('$PINS')); print(d$1)"; }
 BASE_URL="$(json "['arch_bootstrap']['url']")"
 BASE_SHA="$(json "['arch_bootstrap']['sha256']")"
@@ -24,7 +30,17 @@ PI_PKG="$(json "['pi']['package']")"
 PI_VERSION="$(json "['pi']['version']")"
 
 MEM_KB="$(awk '/MemAvailable/ {print $2}' /proc/meminfo)"
-if ((RAM_MB * 1024 > MEM_KB - 2097152)); then
+if [[ ${DEV:-0} == 1 ]]; then
+  # pins.json describes the server this ships to. A dev box runs the guest beside everything else it
+  # does, so take the most memory that fits with 2 GB spare and leave the host two cores.
+  RAM_MB=$(((MEM_KB / 1024 - 2048) / 1024 * 1024))
+  ((RAM_MB < 2048)) && RAM_MB=2048
+  VCPUS=$(($(nproc) - 2))
+  ((VCPUS < 2)) && VCPUS=2
+  echo "==> sizing: --dev, ${RAM_MB} MB / ${VCPUS} vCPU on this host (pins ask for more; the guest"
+  echo "    will not be the profile the server gets, and the manifest records which this was)"
+fi
+if [[ ${DEV:-0} != 1 ]] && ((RAM_MB * 1024 > MEM_KB - 2097152)); then
   echo "note: pins want ${RAM_MB} MB for the guest and this host has only $((MEM_KB / 1024)) MB" >&2
   echo "      available — the guest will not fit on this host at run time" >&2
 fi
@@ -34,6 +50,7 @@ eval "$(python3 "$HERE/parse_env.py" "$ENV_FILE")"
 : "${ARMARIUM_OPS_SUBNET:?ARMARIUM_OPS_SUBNET missing in $ENV_FILE}"
 : "${ARMARIUM_GUEST_PORT:?ARMARIUM_GUEST_PORT missing in $ENV_FILE}"
 : "${ARMARIUM_SUBMIT_PORT:?ARMARIUM_SUBMIT_PORT missing in $ENV_FILE}"
+: "${ARMARIUM_GUEST_PROXY:?ARMARIUM_GUEST_PROXY (http://127.0.0.1:PORT — the listen port baked into the image) missing in $ENV_FILE}"
 
 for secret in ARMARIUM_SUBMIT_TOKEN ARMARIUM_LLM_API_KEY; do
   if [[ -z ${!secret:-} ]]; then
@@ -186,7 +203,7 @@ GUEST_MODULES=(
   app/library/__init__.py app/library/entries.py app/library/index.py app/library/layout.py
   app/text/__init__.py app/text/encoding.py app/text/normalize.py
   app/text/html_extract.py app/text/split.py app/text/numerals.py
-  app/guest/__init__.py app/guest/agent.py
+  app/guest/__init__.py app/guest/agent.py app/guest/browser.py
   adapters/__init__.py adapters/base.py adapters/registry.py
 )
 mkdir -p "$WORK/disk/opt/armarium"
@@ -206,6 +223,8 @@ chmod 0755 "$WORK/disk/usr/local/bin/armarium-proxy.py" \
   "$WORK/disk/usr/local/bin/armarium-agent-smoke.sh" \
   "$WORK/disk/usr/local/sbin/armarium-nftables.sh" "$WORK/disk/usr/local/sbin/armarium-bootreport.sh"
 rsync -a --chown=0:0 "$GUEST_SRC/systemd/" "$WORK/disk/etc/systemd/system/"
+# the proxy listens where guest.env says it does, and only build.sh knows that port
+sed -i "s/@PROXYPORT@/${ARMARIUM_GUEST_PROXY##*:}/" "$WORK/disk/etc/systemd/system/armarium-proxy.service"
 
 AGENT_MEM_MB=$(( RAM_MB > 2048 ? RAM_MB - 1024 : 1024 ))
 install -d -m 0755 "$WORK/disk/etc/systemd/system/armarium-agent.service.d"
@@ -306,19 +325,6 @@ if [ "$own" != "root:armarium" ]; then
   echo "FATAL: guest.env is owned $own, not root:armarium" >&2
   exit 1
 fi
-
-cat >"$WORK/disk/var/lib/armarium/proxy-allowlist.json" <<'SEED'
-{"listen": "127.0.0.1:PROXYPORT", "dns_via_proxy": true, "default": "deny",
- "domains": [], "sha256": "", "note": "seeded empty by build.sh: the app pushes the real list"}
-SEED
-sed -i "s/PROXYPORT/${ARMARIUM_GUEST_PROXY##*:}/" "$WORK/disk/var/lib/armarium/proxy-allowlist.json"
-chroot "$WORK/disk" /usr/bin/chown armarium:armarium-proxy /var/lib/armarium/proxy-allowlist.json </dev/null
-own="$(chroot "$WORK/disk" /usr/bin/stat -c '%U:%G' /var/lib/armarium/proxy-allowlist.json </dev/null)"
-if [ "$own" != "armarium:armarium-proxy" ]; then
-  echo "FATAL: proxy-allowlist.json is owned $own, not armarium:armarium-proxy" >&2
-  exit 1
-fi
-chmod 0640 "$WORK/disk/var/lib/armarium/proxy-allowlist.json"
 
 sed -e "s/@GUEST_ADDR@/$ARMARIUM_VM_IP\/$((${GUEST_NET##*/}))/g" \
     -e "s/@GUEST_GW@/$GUEST_GW/g" -e "s/@GUEST_DNS@/$GUEST_DNS/g" \
@@ -466,9 +472,9 @@ done
 printf '%s\n' "${SHIPPED_PAIRS[@]}" >"$WORK/shipped.tsv"
 
 python3 - "$IMAGES/manifest.json" "$IMAGE" "$VERSION" "$ROOT_UUID" "$WORK/pkglist.txt" "$WORK/shipped.tsv" "$REPO" \
-  "$RAM_MB" "$VCPUS" "$DISK_GB" "$NODE_BUILT" "$PI_BUILT" "$PI_PKG" "$PI_VERSION" "$ARMARIUM_VM_IP" "$GUEST_GW" <<'PY'
+  "$RAM_MB" "$VCPUS" "$DISK_GB" "$NODE_BUILT" "$PI_BUILT" "$PI_PKG" "$PI_VERSION" "$ARMARIUM_VM_IP" "$GUEST_GW" "${DEV:-0}" <<'PY'
 import datetime, hashlib, json, pathlib, sys
-out, image, version, uuid, pkglist, shipped, repo, ram, vcpus, disk, node, pi, pi_pkg, pi_ver, guest_ip, guest_gw = sys.argv[1:17]
+out, image, version, uuid, pkglist, shipped, repo, ram, vcpus, disk, node, pi, pi_pkg, pi_ver, guest_ip, guest_gw, dev = sys.argv[1:18]
 files = {}
 for line in pathlib.Path(shipped).read_text().splitlines():
     guest, _, source = line.partition("\t")
@@ -483,7 +489,7 @@ pathlib.Path(out).write_text(json.dumps({
     "root_uuid": uuid,
     "boot_files": [image[:-6] + ".vmlinuz", image[:-6] + ".initramfs.img"],
     "packages": [l.strip() for l in pathlib.Path(pkglist).read_text().splitlines() if l.strip()],
-    "sizes": {"ram_mb": int(ram), "vcpus": int(vcpus), "disk_gb": int(disk)},
+    "sizes": {"ram_mb": int(ram), "vcpus": int(vcpus), "disk_gb": int(disk), "dev_sizing": bool(int(sys.argv[17]))},
     "guest": {"addr": guest_ip, "gateway": guest_gw},
     "agent_runtime": {"node": node, "pi": pi, "package": pi_pkg, "pinned": pi_ver},
     "shipped": files,

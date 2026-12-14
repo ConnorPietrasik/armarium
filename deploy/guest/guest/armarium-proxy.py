@@ -1,90 +1,31 @@
 #!/usr/bin/python3
-"""The scraper VM's egress proxy: the only way anything leaves the guest."""
+"""The scraper VM's egress proxy: the only way anything leaves the guest.
+
+It carries no policy of its own. The guest firewall grants web egress to this uid and nowhere
+else, so this is where that grant lands; what it may reach is the firewall's business
+(`armarium-nftables.sh` drops the private ranges). Its value now is that every request the box
+makes is one journald line.
+"""
 
 from __future__ import annotations
 
 import contextlib
 import http.server
-import json
 import os
 import selectors
 import socket
 import socketserver
 import sys
-import threading
-from pathlib import Path
 
-DEFAULT_CONF = "/var/lib/armarium/proxy-allowlist.json"
+DEFAULT_LISTEN = "127.0.0.1:8888"
 BUFSIZE = 65536
-
-
-class Allowlist:
-    """The gate's memory: the domain list, its hash, and the file's stamp."""
-
-    def __init__(self, path: Path) -> None:
-        self.path, self.stamp, self.domains, self.sha = path, None, [], ""
-        self.lock = threading.Lock()
-        self.complained: str | None = None
-
-    def _cannot_read(self, why: str) -> tuple[list[str], str]:
-        """Deny everything, and say why once per change of state."""
-        if self.complained != why:
-            self.complained = why
-            print(
-                f"armarium-proxy: CANNOT READ {self.path}: {why} — denying all egress",
-                file=sys.stderr,
-                flush=True,
-            )
-        return [], ""
-
-    def load(self) -> tuple[list[str], str]:
-        try:
-            st = self.path.stat()
-        except OSError as e:
-            return self._cannot_read(str(e))
-        with self.lock:
-            if st.st_mtime_ns != self.stamp:
-                try:
-                    conf = json.loads(self.path.read_text(encoding="utf-8"))
-                except (ValueError, OSError) as e:
-                    self._cannot_read(str(e))
-                else:
-                    if self.complained is not None:
-                        print(f"armarium-proxy: {self.path} readable again", file=sys.stderr, flush=True)
-                        self.complained = None
-                    self.domains = [str(d).strip().lower() for d in conf.get("domains") or []]
-                    self.sha = str(conf.get("sha256") or "")
-                self.stamp = st.st_mtime_ns
-            return self.domains, self.sha
-
-    def allows(self, host: str) -> bool:
-        host = host.strip().lower().strip(".")
-        return any(host == d or host.endswith("." + d) for d in self.domains if d)
 
 
 class Proxy(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    allow: Allowlist
 
     def log_message(self, fmt: str, *args) -> None:
         print(f"armarium-proxy: {fmt % args}", file=sys.stderr, flush=True)
-
-    # --- the gate ---------------------------------------------------------
-
-    def _gate(self, host: str, port: int) -> bool:
-        domains, sha = self.allow.load()
-        if self.allow.allows(host):
-            self.log_message("allow %s:%s (%d domains, %s)", host, port, len(domains), sha or "-")
-            return True
-        self.log_message("deny %s:%s (not on the allowlist of %d)", host, port, len(domains))
-        return False
-
-    def _refuse(self, host: str, port: int) -> None:
-        body = (f"armarium-proxy: {host}:{port} is not on the site allowlist\n").encode()
-        self.send_response(403)
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
 
     # --- verbs ------------------------------------------------------------
 
@@ -94,9 +35,6 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             target = (host, int(port or 443))
         except ValueError:
             self.send_error(400, "bad CONNECT target")
-            return
-        if not self._gate(host, target[1]):
-            self._refuse(host, target[1])
             return
         try:
             remote = socket.create_connection(target, timeout=30)
@@ -122,9 +60,6 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         port = u.port or 80
         if not host:
             self.send_error(400, "not an absolute URI (this proxy is for CONNECT and http://)")
-            return
-        if not self._gate(host, port):
-            self._refuse(host, port)
             return
         try:
             remote = socket.create_connection((host, port), timeout=30)
@@ -180,26 +115,15 @@ class Server(socketserver.ThreadingTCPServer):
         super().handle_error(request, client_address)
 
 
-def main(argv: list[str]) -> int:
-    conf = Path(argv[1] if len(argv) > 1 else os.environ.get("ARMARIUM_GUEST_PROXY_CONF", DEFAULT_CONF))
-    allow = Allowlist(conf)
-    domains, _ = allow.load()
-    try:
-        listen = json.loads(conf.read_text(encoding="utf-8")).get("listen") or "127.0.0.1:8888"
-    except OSError, ValueError:
-        listen = os.environ.get("ARMARIUM_GUEST_PROXY_LISTEN", "127.0.0.1:8888")
+def main() -> int:
+    listen = os.environ.get("ARMARIUM_GUEST_PROXY_LISTEN") or DEFAULT_LISTEN
     host, _, port = str(listen).rpartition(":")
     if host not in ("127.0.0.1", "localhost", ""):
         print(f"armarium-proxy: refusing to bind {host}: loopback only", file=sys.stderr)
         return 2
-    Server.allow = allow  # type: ignore[attr-defined]
-    Proxy.allow = allow
-    srv = Server(("127.0.0.1", int(port or 8888)), Proxy)
-    print(
-        f"armarium-proxy: 127.0.0.1:{port}, {len(domains)} domain(s), config {conf}",
-        file=sys.stderr,
-        flush=True,
-    )
+    port = int(port or 8888)
+    srv = Server(("127.0.0.1", port), Proxy)
+    print(f"armarium-proxy: 127.0.0.1:{port}, no policy of its own", file=sys.stderr, flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -210,4 +134,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    raise SystemExit(main())

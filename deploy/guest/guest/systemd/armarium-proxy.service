@@ -8,7 +8,7 @@ Wants=network-online.target
 Type=simple
 User=armarium-proxy
 Group=armarium-proxy
-ExecStart=/usr/bin/python /usr/local/bin/armarium-proxy.py /var/lib/armarium/proxy-allowlist.json
+ExecStart=/usr/bin/python /usr/local/bin/armarium-proxy.py
 Restart=always
 RestartSec=2
 NoNewPrivileges=yes
@@ -21,9 +21,8 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 MemoryDenyWriteExecute=no
 CapabilityBoundingSet=
-ReadOnlyPaths=/var/lib/armarium/proxy-allowlist.json
-# no ExecReload: the proxy re-reads the file itself
-Environment=ARMARIUM_GUEST_PROXY_CONF=/var/lib/armarium/proxy-allowlist.json
+# the proxy carries no policy: the firewall decides what it may reach, this only says where it listens
+Environment=ARMARIUM_GUEST_PROXY_LISTEN=127.0.0.1:@PROXYPORT@
 
 [Install]
 WantedBy=multi-user.target

@@ -38,11 +38,8 @@ def worker(db, store, vm, submit_server, router, monkeypatch):
 
 def add_novel(db, site, vm_client_url=None) -> int:
     """What POST /api/novels does after a VM probe: chapters recorded, bulk scrape queued."""
-    from urllib.parse import urlsplit
-
     novel_id = repo.create_novel(db, f"http://127.0.0.1:1{BOOK}", title="例书")
     db.conn.execute("update novels set url = ? where id = ?", (site.url(BOOK), novel_id))
-    repo.allowlist_add(db, urlsplit(site.url(BOOK)).hostname or "127.0.0.1")
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": site.url(BOOK), "mode": "bulk"})
     return novel_id
 

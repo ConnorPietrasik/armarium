@@ -40,7 +40,7 @@ The app needs no internet egress; it talks to exactly two things, the model rout
 There is only one app process, it does not need to be privileged. All cleanup is done through one release path. The job claim logic in the database prevents a crash in the middle of a chapter from breaking the novel.
 
 No hard-coded “limits” in the app. The one exception is how often we ask a site for something: `site_request_gap_s` (default 4 minutes) is a **setting in the database**, tracked per host in the `site_contacts` ledger, plus per-site jitter, because a rate limit the guest kept would be forgotten by the next rebuild, and it is the server's IP that gets blocked, not this program's. `scrape_batch` (25 pages) and `scrape_visit_budget_s` (420 s) bound one visit to a site. Everything else - context, output length, fix rounds, concurrency - is configurable, and nothing throttles a translation.
-The VM, the slot uid in it, the egress domain allowlist, and the keys are the actual limits.
+The VM, the slot uid in it, the guest's egress ruleset, and the keys are the actual limits.
 
 The translation pipeline is a `pi` agent run in the scraper VM for each of the roles: translator, reviewer, fixer, librarian. The app is the only component that writes to the database, the store or the library files. A job is a directory and the checks on the results are bytes.
 
@@ -49,9 +49,9 @@ The translation pipeline is a `pi` agent run in the scraper VM for each of the r
 ```
 make venv        # creates .venv
 make check       # check that no contract is violated
-make test        # 376 tests that don’t require VM, model or network
+make test        # unit and mock tests - no VM, model or network
 make test-live   # needs ARMARIUM_LIVE=1 plus a booted guest and a real router; never part of `make test`
-make integration # 328 tests that don’t require VM, model or network (mock site, mock router, mock VM)
+make integration # integration tests - mock site, mock router, mock VM
 make lint        # python lint
 make doctor-local  # checks things locally that don’t require server/VM/model access
 ```

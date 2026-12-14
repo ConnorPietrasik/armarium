@@ -87,5 +87,5 @@ def ui_client_with_vm(db, store, vm, submit_server, monkeypatch):
 def vm(site, tmp_path):
     from test.mocks.vm_stub import MockVM
 
-    with MockVM(site=site, token="vm-token", state_dir=tmp_path / "vm", allowlist=("127.0.0.1",)) as machine:
+    with MockVM(site=site, token="vm-token", state_dir=tmp_path / "vm") as machine:
         yield machine

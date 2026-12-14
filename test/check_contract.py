@@ -28,7 +28,6 @@ FORBIDDEN = {
     "/opt/armarium": "the install root comes from ARMARIUM_DB / ARMARIUM_STORE / ARMARIUM_REPO_ENV",
     "llm.pietrasik.top": "the router address is a setting, changed in the UI",
 }
-ENV_PREFIX = "ARMARIUM_"
 ENV_RE = re.compile(r"\b(ARMARIUM_[A-Z0-9_]+)\b")
 
 

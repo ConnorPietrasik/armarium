@@ -10,8 +10,6 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
-SCHEMA_VERSION = 2
-
 SCHEMA = """
 create table if not exists novels (
   id integer primary key,
@@ -151,14 +149,6 @@ create table if not exists events (
   created_at real not null
 );
 
-create table if not exists allowlist (
-  id integer primary key,
-  domain text not null unique,
-  note text,
-  added_at real not null,
-  applied_at real                               -- last time the guest confirmed it
-);
-
 create table if not exists settings (
   key text primary key,
   value_json text not null,
@@ -239,26 +229,7 @@ create index if not exists agent_runs_chapter on agent_runs (chapter_id, role, d
 -- submit listener means an HTTP 500 where the answer should have been "no such job". `id` is the
 -- rowid and therefore already unique; this index is what lets sqlite believe it.
 create unique index if not exists jobs_id on jobs (id);
-
-create table if not exists meta (key text primary key, value text);
 """
-
-ADDABLE_COLUMNS: list[tuple[str, str, str]] = [
-    ("site_contacts", "next_at", "real"),
-    ("novels", "status", "text"),
-    ("novels", "complete", "integer not null default 0"),
-    ("novels", "bulk_path", "text"),
-    ("novels", "bulk_sha256", "text"),
-    ("novels", "bulk_bytes", "integer"),
-    ("translations", "tokens_in", "integer not null default 0"),
-    ("translations", "tokens_out", "integer not null default 0"),
-    ("novels", "library_path", "text"),
-    ("library_index", "kind", "text not null default 'term'"),
-    ("library_index", "literal", "text"),
-    ("novels", "archived", "integer not null default 0"),
-    ("agent_runs", "queue_job_id", "integer"),
-    ("jobs", "not_before", "real"),
-]
 
 DEFAULT_SETTINGS: dict[str, object] = {
     "provider": {
@@ -340,32 +311,10 @@ class DB:
             raise
         return db
 
-    def _missing_columns(self) -> list[tuple[str, str, str]]:
-        pending = []
-        for table, column, decl in ADDABLE_COLUMNS:
-            have = {r["name"] for r in self.conn.execute(f"pragma table_info({table})")}
-            if have and column not in have:
-                pending.append((table, column, decl))
-        return pending
-
-    def migrate(self) -> None:
-        # The ui, submit and worker processes all open this file in the same second: unchecked, two
-        # of them can both see a column missing and both add it, and the loser dies on boot with
-        # "duplicate column name". The re-check under a write transaction is what makes it one.
-        pending = self._missing_columns()
-        if pending:
-            with self.write_transaction():
-                for table, column, decl in self._missing_columns():
-                    self.conn.execute(f"alter table {table} add column {column} {decl}")
-
     def init(self) -> None:
         # executescript() commits on its own, so it cannot go inside transaction()
         self.conn.executescript(SCHEMA)
-        self.migrate()
         with self.transaction("immediate"):
-            got = self.conn.execute("select value from meta where key = 'schema_version'").fetchone()
-            if got is None:
-                self.conn.execute("insert into meta(key, value) values('schema_version', ?)", (str(SCHEMA_VERSION),))
             for k, v in DEFAULT_SETTINGS.items():
                 self.conn.execute(
                     "insert or ignore into settings(key, value_json, updated_at) values(?,?,?)",

@@ -308,7 +308,7 @@ def check_vm(vm: VMClient | None) -> Check:
         return Check("vm", FAIL, e.reason)
     if not info.get("ok"):
         return Check("vm", FAIL, f"healthz: {info}")
-    return Check("vm", OK, f"{vm.base} up, {info.get('domains', '?')} allowlisted domain(s)")
+    return Check("vm", OK, f"{vm.base} up, agent {info.get('agent_version', '?')}")
 
 
 def check_vm_firewall(vm: VMClient | None) -> tuple[Check, Check]:
@@ -329,23 +329,6 @@ def check_vm_firewall(vm: VMClient | None) -> tuple[Check, Check]:
     deny_ok = bool(egress.get("deny_private")) and bool(egress.get("deny_direct_80_443"))
     detail = f"router exception {egress.get('router_exception', 'none')}, app {egress.get('app_exception', 'none')}"
     return (active, Check("vm_firewall_egress", OK if deny_ok else FAIL, detail))
-
-
-def check_allowlist(cfg: Config, db: DB, vm: VMClient | None) -> Check:
-    rows = [str(r["domain"]) for r in repo.allowlist_rows(db)]
-    if vm is None:
-        return Check("allowlist_sync", SKIP, f"DB holds {len(rows)} domain(s); no VM to compare")
-    try:
-        info = vm.healthz()
-    except VMError as e:
-        return Check("allowlist_sync", FAIL, e.reason)
-    want = scrape_contract.allowlist_sha256(rows)
-    got = info.get("allowlist_sha256", "")
-    if not got:
-        return Check("allowlist_sync", WARN, "guest reported no allowlist hash")
-    if got != want:
-        return Check("allowlist_sync", WARN, f"drift: DB {len(rows)} domain(s) != applied in guest")
-    return Check("allowlist_sync", OK, f"{len(rows)} domain(s) applied in the guest")
 
 
 def check_submit_token(cfg: Config, *, vm: VMClient | None = None) -> Check:
@@ -377,19 +360,6 @@ def check_submit_token(cfg: Config, *, vm: VMClient | None = None) -> Check:
             f"set locally; the guest did not confirm it ({e.reason[:120]}) — check_vm names the box",
         )
     return Check("submit_token", OK, "set, and the guest authenticates with the same value")
-
-
-def check_allowlist_configured(db: DB) -> Check:
-    """Is any site allowed at all? Separate from `allowlist_sync` on purpose."""
-    rows = [str(r["domain"]) for r in repo.allowlist_rows(db)]
-    if not rows:
-        return Check(
-            "allowlist_configured",
-            WARN,
-            "no site is allowed yet: the guest's proxy denies every host, so add the site's domain in "
-            "Operations before adding a novel — adding a novel does not allow its host, deliberately",
-        )
-    return Check("allowlist_configured", OK, f"{len(rows)} domain(s) allowed")
 
 
 def check_agent_version(vm: VMClient | None) -> Check:
@@ -530,7 +500,10 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
         return Check("adapter_registry", WARN, "no object store: no adapter can be installed")
     try:
         rows = adapters_runtime.active_rows(db)
-        out = adapters_runtime.materialize(db, store, cfg.adapter_dir, adapters_runtime.Registry(), write=False)
+        # A registry of this call's own: the doctor's process holds none, and what the table can load
+        # is exactly what this load just proved.
+        registry = adapters_runtime.Registry()
+        out = adapters_runtime.materialize(db, store, cfg.adapter_dir, registry, write=False)
     except Exception as e:
         return Check("adapter_registry", FAIL, f"{type(e).__name__}: {e}")
     active = {str(r["site_id"]) for r in rows if str(r["state"]) == "active"}
@@ -557,7 +530,7 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
     missing = sorted(active - set(out["loaded"]))
     if missing:
         return Check("adapter_registry", FAIL, f"active but not loaded: {', '.join(missing)}")
-    loaded = ", ".join(f"{sid}@{adapters_runtime.REGISTRY[sid].adapter_version}" for sid in out["loaded"])
+    loaded = ", ".join(f"{sid}@{registry[sid].adapter_version}" for sid in out["loaded"])
     return Check("adapter_registry", OK, f"{len(out['loaded'])} installed: {loaded}")
 
 
@@ -622,8 +595,6 @@ def run(
     rep.add_check(check_vm(vm))
     for c in check_vm_firewall(vm):
         rep.add_check(c)
-    rep.add_check(check_allowlist(cfg, db, vm))
-    rep.add_check(check_allowlist_configured(db))
     rep.add_check(check_agent_router(provider, vm))
     rep.add_check(check_agent_model_key(vm, provider))
     rep.add_check(check_agent_version(vm))
