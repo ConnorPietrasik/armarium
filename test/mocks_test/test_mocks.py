@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import httpx
@@ -290,3 +291,24 @@ def test_vm_healthz_reports_firewall_state_for_the_doctor(site, tmp_path):
             "pushed_utc": info["router"]["pushed_utc"],
         }
         assert info["firewall"]["egress"]["router_exception"] == "443 to 203.0.113.7 (router.example)"
+
+
+def test_vm_healthz_reports_adapters_the_way_the_guest_does(site, tmp_path):
+    """The doctor reads these keys; a list where the guest says dict would survive a len() and fail in production."""
+    source = (Path(__file__).resolve().parents[2] / "adapters" / "examples" / "shape_a.py").read_text(encoding="utf-8")
+    version = re.search(r'ADAPTER_VERSION = "([^"]+)"', source).group(1)
+    with MockVM(site=site, state_dir=tmp_path) as vm:
+        info = vm.healthz()
+        assert info["adapters"] == {} and info["refused_adapters"] == {}, info
+
+        vm.apply_adapter("shape_a", source)
+        info = vm.healthz()
+        assert info["adapters"] == {"shape_a": version}, info["adapters"]
+        assert info["adapter_digests"].get("shape_a"), info["adapter_digests"]
+
+        vm.refused_adapters["goodsite"] = ["adapter has no bulk_chapters()"]
+        assert vm.healthz()["refused_adapters"] == {"goodsite": ["adapter has no bulk_chapters()"]}
+
+        vm.refused_adapters["shape_a"] = ["boot refused"]
+        vm.apply_adapter("shape_a", source)
+        assert "shape_a" not in vm.healthz()["refused_adapters"], "a refusal clears when the adapter loads, as in the guest"

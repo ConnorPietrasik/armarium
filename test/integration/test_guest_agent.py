@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from pathlib import Path
 
@@ -16,6 +17,10 @@ from app.guest.agent import Guest
 from app.vm_client import VMClient, VMError
 
 BOOK_URL = "/read/27965/2.html"
+EXAMPLES = Path(__file__).resolve().parents[2] / "adapters" / "examples"
+_SHAPE_A = (EXAMPLES / "shape_a.py").read_text(encoding="utf-8")
+GOODSITE = _SHAPE_A.replace('SITE_ID = "shape_a"', 'SITE_ID = "goodsite"', 1)
+assert GOODSITE != _SHAPE_A, 'shape_a.py no longer sets SITE_ID = "shape_a"'
 
 
 @pytest.fixture
@@ -36,6 +41,19 @@ def client(agent) -> VMClient:
     return VMClient("127.0.0.1", agent.port, "vm-token")
 
 
+@pytest.fixture(autouse=True)
+def no_leftover_goodsite():
+    from adapters import REGISTRY
+
+    def clean():
+        REGISTRY.drop("goodsite")
+        sys.modules.pop("armarium_adapter_goodsite", None)
+
+    clean()
+    yield
+    clean()
+
+
 # --- the listener itself ----------------------------------------------------
 
 
@@ -45,6 +63,47 @@ def test_healthz_names_the_agent_and_the_adapters(client):
     from adapters import REGISTRY
 
     assert out["adapters"] == {s: a.adapter_version for s, a in REGISTRY.items()}, "the guest carries the adapter code"
+
+
+def test_an_adapter_file_that_will_not_load_is_reported_at_boot(tmp_path):
+    """healthz lists only what loaded, so the refusal has to be somewhere an operator reads or the site looks never installed."""
+    state = tmp_path / "guest-state"
+    (state / "adapters").mkdir(parents=True)
+    (state / "adapters" / "goodsite.py").write_text("class adapter: site_id = ", encoding="utf-8")
+
+    guest = Guest(token="vm-token", proxy=None, state_dir=state)
+    said = [e["message"] for e in guest.journal if e["unit"] == "adapters"]
+    assert any("goodsite refused at boot" in m for m in said), said
+
+    health = guest.healthz()
+    assert "goodsite" not in health["adapters"]
+    assert health["refused_adapters"]["goodsite"], health["refused_adapters"]
+
+
+def test_a_boot_refusal_is_forgiven_once_the_adapter_loads(tmp_path):
+    """Otherwise the doctor goes on failing a box that is now running the site."""
+    state = tmp_path / "guest-state"
+    (state / "adapters").mkdir(parents=True)
+    (state / "adapters" / "goodsite.py").write_text("class adapter: site_id = ", encoding="utf-8")
+
+    guest = Guest(token="vm-token", proxy=None, state_dir=state)
+    assert guest.healthz()["refused_adapters"]["goodsite"]
+    guest.apply_adapter("goodsite", GOODSITE)
+    health = guest.healthz()
+    assert "goodsite" in health["adapters"] and not health["refused_adapters"], health["refused_adapters"]
+
+
+def test_a_refusal_is_forgiven_once_its_file_is_gone(tmp_path):
+    """A hand-deleted file must clear from healthz without a restart, or the doctor fails a box that is already healthy."""
+    state = tmp_path / "guest-state"
+    (state / "adapters").mkdir(parents=True)
+    bad = state / "adapters" / "goodsite.py"
+    bad.write_text("class adapter: site_id = ", encoding="utf-8")
+
+    guest = Guest(token="vm-token", proxy=None, state_dir=state)
+    assert guest.healthz()["refused_adapters"]["goodsite"]
+    bad.unlink()
+    assert not guest.healthz()["refused_adapters"]
 
 
 def test_the_agent_refuses_a_bad_machine_token(site, agent):

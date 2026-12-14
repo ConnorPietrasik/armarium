@@ -73,6 +73,8 @@ class MockVM:
         self.evidence_calls = 0
         self.evidence_limits: list[int] = []
         self.adapters: dict[str, str] = {}
+        self.adapter_versions: dict[str, str] = {}
+        self.refused_adapters: dict[str, list[str]] = {}
         self.adapter_sources: dict[str, str] = {}
         self.pacer_path = self.state_dir / "pacing.json"
         # Seeded: how many chapters fit in a visit is a draw, and a double that changes
@@ -378,6 +380,8 @@ class MockVM:
         except AdapterRejected as e:
             raise ValueError("; ".join(e.problems)) from e
         self.adapters[site_id] = mine
+        self.adapter_versions[site_id] = adapter.adapter_version
+        self.refused_adapters.pop(site_id, None)
         self.adapter_sources[site_id] = source
         self.journal.append({"ts": time.time(), "unit": "adapters", "message": f"{site_id} loaded ({mine[:12]})"})
         return {
@@ -589,8 +593,9 @@ class _Handler(BaseHTTPRequestHandler):
                     },
                     "pacer": str(vm.pacer_path),
                     "firewall": vm.firewall(),
-                    "adapters": sorted(vm.adapters),
+                    "adapters": dict(vm.adapter_versions),
                     "adapter_digests": dict(vm.adapters),
+                    "refused_adapters": dict(vm.refused_adapters),
                 },
             )
         return self._send(404, {"error": "not found"})

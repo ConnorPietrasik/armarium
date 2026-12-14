@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
 import importlib.util
 import re
@@ -10,6 +11,7 @@ import sys
 import threading
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 from adapters.base import Adapter
 
@@ -64,6 +66,7 @@ FORBIDDEN_NAMES: frozenset[str] = frozenset(
         "__loader__",
         "__package__",
         "__spec__",
+        "breakpoint",
         "eval",
         "exec",
         "getattr",
@@ -112,6 +115,11 @@ REQUIRED_ATTRS: tuple[str, ...] = (
 REQUIRED_METHODS: tuple[str, ...] = ("matches", "probe", "chapter", "bulk_links", "bulk", "bulk_chapters")
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
+
+# The names missing from the builtins an adapter's own module runs with: `code = compile` loads a name
+# instead of calling it, which check_source cannot see. `__import__` stays, or nothing imports.
+_SCRUBBED = (FORBIDDEN_NAMES | FORBIDDEN_CALLS) - {"__import__"}
+_ADAPTER_BUILTINS: dict[str, object] = {name: value for name, value in vars(builtins).items() if name not in _SCRUBBED}
 
 
 class AdapterRejected(RuntimeError):
@@ -262,27 +270,41 @@ class Registry:
             raise AdapterRejected(site_id, [f"site_id {site_id!r} is not a lowercase identifier"])
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader(f"armarium_adapter_{site_id}", loader=None))
         module.__dict__["__name__"] = f"armarium_adapter_{site_id}"
+        module.__dict__["__builtins__"] = dict(_ADAPTER_BUILTINS)
         try:
             exec(compile(source, f"<adapter:{site_id}>", "exec"), module.__dict__)
         except Exception as e:
+            if isinstance(e, NameError) and e.name in _SCRUBBED:
+                raise AdapterRejected(
+                    site_id, [f"name {e.name!r}, which an adapter may not use (if this is a variable name, rename it)"]
+                ) from e
             raise AdapterRejected(site_id, [f"executing the module raised {type(e).__name__}: {e}"]) from e
+        adapter = self.register(module, site_id, sha256(source))
         sys.modules[module.__name__] = module
-        return self.register(module, site_id, sha256(source))
+        return adapter
 
-    def load_dir(self, directory: Path) -> list[str]:
-        loaded: list[str] = []
+    def load_dir(self, directory: Path) -> dict[str, Any]:
+        """`{"loaded": [stem], "refused": {stem: [problems]}}`; a refusal is reported, not skipped."""
+        out: dict[str, Any] = {"loaded": [], "refused": {}}
         if not directory.is_dir():
-            return loaded
+            return out
         for path in sorted(directory.glob("*.py")):
             if path.name.startswith("_"):
                 continue
-            source = path.read_text(encoding="utf-8")
+            try:
+                source = path.read_text(encoding="utf-8")
+            except (OSError, ValueError) as e:
+                out["refused"][path.stem] = [f"unreadable: {type(e).__name__}: {e}"]
+                continue
             try:
                 self.load_text(path.stem, source)
-            except AdapterRejected:
-                continue
-            loaded.append(path.stem)
-        return loaded
+            except AdapterRejected as e:
+                out["refused"][path.stem] = list(e.problems)
+            except Exception as e:  # one bad file must not take the boot with it
+                out["refused"][path.stem] = [f"loading raised {type(e).__name__}: {e}"]
+            else:
+                out["loaded"].append(path.stem)
+        return out
 
 
 def _source_of(module: ModuleType) -> str:

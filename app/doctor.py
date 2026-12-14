@@ -311,6 +311,21 @@ def check_vm(vm: VMClient | None) -> Check:
     return Check("vm", OK, f"{vm.base} up, agent {info.get('agent_version', '?')}")
 
 
+def check_guest_adapters(vm: VMClient | None) -> Check:
+    """What the box refused to load at boot: the table says a site has an adapter, the guest says it cannot run one."""
+    if vm is None:
+        return Check("vm_adapters", SKIP, "no VM")
+    try:
+        info = vm.healthz() or {}
+    except VMError as e:
+        return Check("vm_adapters", SKIP, f"the guest did not answer healthz: {e.reason}")
+    refused = info.get("refused_adapters") or {}
+    if not refused:
+        return Check("vm_adapters", OK, f"{len(info.get('adapters') or {})} adapter(s) loaded")
+    worst = "; ".join(f"{site}: {', '.join(problems)}" for site, problems in sorted(refused.items()))
+    return Check("vm_adapters", FAIL, f"the box refuses {len(refused)} adapter(s) - {worst}")
+
+
 def check_vm_firewall(vm: VMClient | None) -> tuple[Check, Check]:
     if vm is None:
         return (Check("vm_firewall", SKIP, "no VM"), Check("vm_firewall_egress", SKIP, "no VM"))
@@ -599,6 +614,7 @@ def run(
     rep.add_check(check_agent_model_key(vm, provider))
     rep.add_check(check_agent_version(vm))
     rep.add_check(check_adapter_registry(cfg, db, store))
+    rep.add_check(check_guest_adapters(vm))
 
     want_host = (not local) if host is None else host
     if want_host:

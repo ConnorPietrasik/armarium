@@ -31,7 +31,7 @@ from app.fetch import HttpFetcher
 from app.guest.browser import BrowserBusy, Chromium, NoBrowser
 from app.pacing import Pacer
 
-AGENT_VERSION = "1.9.0"
+AGENT_VERSION = "1.10.0"
 FIREWALL_UNIT = "armarium-nft.service"
 KEY_PLACEHOLDER = "$ARMARIUM_LLM_API_KEY"
 KEY_ENV = "ARMARIUM_LLM_API_KEY"
@@ -116,7 +116,9 @@ class Guest:
         self.agent_runs: list[dict] = []
         self._agent_slots = threading.Semaphore(max(1, int(self.agent_concurrency)))
         self.jobs_dir = Path(self.jobs_dir or self.state_dir / "jobs")
-        self.loaded_adapters = REGISTRY.load_dir(self.state_dir / "adapters")
+        self.refused_adapters: dict[str, list[str]] = REGISTRY.load_dir(self.state_dir / "adapters")["refused"]
+        for site_id, problems in self.refused_adapters.items():
+            self._log("adapters", f"{site_id} refused at boot: {'; '.join(problems)}")
         self.agent_root = Path(self.agent_root or self.state_dir / "agents")
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.agent_root.mkdir(parents=True, exist_ok=True)
@@ -259,6 +261,7 @@ class Guest:
             adapter = REGISTRY.load_text(site_id, source)
         except AdapterRejected as e:
             raise GuestError("; ".join(e.problems), status=422) from e
+        self.refused_adapters.pop(site_id, None)
         target = self.state_dir / "adapters"
         target.mkdir(parents=True, exist_ok=True)
         try:
@@ -319,7 +322,7 @@ class Guest:
             raise GuestError(str(e), status=422) from e
 
     def _log(self, unit: str, message: str) -> None:
-        """stdout is journald's; the list is what /guest/healthz shows an operator."""
+        """journald gets the line; the ring is the last 200 of them."""
         self.journal.append({"ts": time.time(), "unit": unit, "message": message})
         self.journal = self.journal[-200:]
         print(f"{unit}: {message}", file=sys.stderr, flush=True)
@@ -338,11 +341,13 @@ class Guest:
     # --- the four endpoints ------------------------------------------------
 
     def healthz(self) -> dict:
+        directory = self.state_dir / "adapters"
         return {
             "ok": True,
             "agent_version": AGENT_VERSION,
             "adapters": {sid: a.adapter_version for sid, a in REGISTRY.items()},
             "adapter_digests": REGISTRY.digests(),
+            "refused_adapters": {s: p for s, p in self.refused_adapters.items() if (directory / f"{s}.py").exists()},
             "router": self.router_state(),
             "pacer": self.pacer.to_dict(),
             "firewall": self.firewall_state(),

@@ -605,3 +605,18 @@ def test_the_doctor_compares_the_agents_version_with_the_ones_is_dispatching(vm,
     assert silent.state == "warn" and "no agent_version" in silent.detail, silent.detail
 
     assert check_agent_version(None).state == "skip"
+
+
+def test_the_doctor_names_an_adapter_the_guest_refused(vm, vm_client):
+    """The guest keeps a boot refusal in its journal alone, so healthz is the only place the box can say it."""
+    from app.doctor import check_guest_adapters
+
+    ok = check_guest_adapters(vm_client)
+    assert ok.state == "ok", ok.detail
+
+    vm.refused_adapters["goodsite"] = ["adapter has no bulk_chapters()"]
+    refused = check_guest_adapters(vm_client)
+    assert refused.state == "fail" and "goodsite" in refused.detail, refused.detail
+    assert "bulk_chapters" in refused.detail, refused.detail
+
+    assert check_guest_adapters(None).state == "skip"
