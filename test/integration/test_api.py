@@ -401,6 +401,7 @@ def test_adding_a_novel_can_name_the_adapter(db, ui_client_with_vm, site):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["novel_id"] and body["probe"]["title"] == "例书"
+    assert isinstance(body["probe"]["chapters"], int), "the library line prints this as a count"
     row = db.conn.execute("select adapter_id from novels where id = ?", (body["novel_id"],)).fetchone()
     assert row["adapter_id"] == "shape_a", "stored: later dispatches name it instead of guessing"
     assert jobs.queue(db, 5), "the scrape job is queued"

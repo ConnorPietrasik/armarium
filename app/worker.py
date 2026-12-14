@@ -769,7 +769,6 @@ class Worker:
                 limit=int(self.db.setting("scrape_batch") or 0) or None,
                 budget_s=int(self.db.setting("scrape_visit_budget_s") or 0) or None,
                 submit_to=self.submit_url,
-                session_id=job.payload.get("session_id"),
             )
         except VMError as e:
             self.db.event("scrape", f"{note or mode} dispatch failed: {e.reason}", job.novel_id)

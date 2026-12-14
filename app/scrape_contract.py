@@ -180,7 +180,6 @@ def run_scrape(
         "novel_id": payload.get("novel_id"),
         "source_url": pr.meta.source_url,
         "adapter": f"{adapter.site_id}@{adapter.adapter_version}",
-        "session_id": payload.get("session_id"),
         "meta": {
             "title": pr.meta.title,
             "author": pr.meta.author,

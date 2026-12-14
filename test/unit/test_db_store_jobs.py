@@ -21,7 +21,6 @@ def test_schema_matches_the_design_and_defaults_are_seeded(db):
         "annotations",
         "review_findings",
         "jobs",
-        "sessions",
         "events",
         "settings",
         "adapters",

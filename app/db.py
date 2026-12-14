@@ -127,19 +127,6 @@ create table if not exists site_contacts (
   last_job_id integer
 );
 
-create table if not exists sessions (
-  id integer primary key,
-  kind text not null,                           -- adapter-authoring|scrape-batch
-  novel_id integer references novels(id) on delete cascade,
-  adapter_id text,
-  pi_session_id text,
-  state text not null default 'running',
-  created_at real not null,
-  finished_at real,
-  exit_code integer,
-  provenance_json text
-);
-
 create table if not exists events (
   id integer primary key,
   novel_id integer references novels(id) on delete cascade,

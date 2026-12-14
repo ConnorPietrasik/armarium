@@ -37,7 +37,7 @@ The scraper VM only has a one-way API to send data to the app. It can’t read o
 The scraper VM never gets a panel token. The scraper VM can reach the model router at all times but it can’t access any other machine on the LAN.
 The app needs no internet egress; it talks to exactly two things, the model router and the scraper VM, both reachable on the LAN; only the guest can reach a novel site.
 
-There is only one app process, it does not need to be privileged. All cleanup is done through one release path. The job claim logic in the database prevents a crash in the middle of a chapter from breaking the novel.
+There are three app processes — `ui`, `submit` and `worker` — and none of them is privileged. All cleanup is done through one release path. The job claim logic in the database prevents a crash in the middle of a chapter from breaking the novel.
 
 No hard-coded “limits” in the app. The one exception is how often we ask a site for something: `site_request_gap_s` (default 4 minutes) is a **setting in the database**, tracked per host in the `site_contacts` ledger, plus per-site jitter, because a rate limit the guest kept would be forgotten by the next rebuild, and it is the server's IP that gets blocked, not this program's. `scrape_batch` (25 pages) and `scrape_visit_budget_s` (420 s) bound one visit to a site. Everything else - context, output length, fix rounds, concurrency - is configurable, and nothing throttles a translation.
 The VM, the slot uid in it, the guest's egress ruleset, and the keys are the actual limits.

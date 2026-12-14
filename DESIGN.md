@@ -61,7 +61,7 @@ The three keys:
 * The scraper agent can not see the panel token and doesn’t need it ever.
 * The scraper VM can reach the model API on the router at all times (https://llm.pietrasik.top/v1). It can not address anything else on the LAN (blackholed in its guest firewall - SSRF/LAN-pivot defence). The app does not need any internet egress either (the only host-local upstream is the LLM router), deny it there as well.
 * The guest firewall drops all direct outbound traffic to 80/443 entirely, so the only way out is the guest proxy - which carries no policy of its own. What bounds it is the ruleset: a `private_drop` rule before the proxy's egress accept, covering RFC1918, loopback, link-local and 0/8, with `ARMARIUM_EGRESS_PRIVATE` as the only exception and `deploy/guest/local-loop.sh` as the only thing that sets it. There is no domain allowlist: the guest may reach any novel site, and the reason to add one back is a site that needs it, not a site that was not thought about.
-* One app process, nothing privileged. There’s no path from the app to panel-do (those actions are panel->host)
+* Three app processes, none of them privileged. There’s no path from the app to panel-do (those actions are panel->host)
 * All cleanup actions go through one release path
 * Job claiming in the DB - crash during a chapter can’t corrupt a novel, replay is safe
 * No caps - the same rule as Servitor’s DESIGN.md: the only real boundaries are the VM, the slot uid, the guest's egress ruleset and the keys. Anything that looks like a limit - translation concurrency, number of fix rounds, run window - is a setting you can edit, not a ceiling the app enforces against you. The counters (tokens in/out) exist to be read. Not to enforce anything. The only exception is site-politeness pacing, and it exists to protect the IP of your home server from getting flagged and blocked by sites you want to scrape, not as a cap on you.
@@ -93,7 +93,6 @@ create table annotations (id, translation_id, span_start, span_end, kind, note);
 create table review_findings (id, translation_id, iteration, severity, kind, span_start, span_end, detail, resolved);
 create table jobs (id, type, novel_id, chapter_id, payload_json, priority, state, claimed_by, claimed_at, attempts, last_error, not_before, created_at, finished_at);
 create table site_contacts (host, last_at, next_at, fetches, last_job_id);
-create table sessions (id, kind, novel_id, adapter_id, pi_session_id, state, created_at, finished_at, exit_code, provenance_json);
 create table events (id, novel_id, chapter_id, type, message, created_at);
 create table settings (key, value_json, updated_at);
 create table adapters (id, site_id, adapter_version, hosts_json, state, source, pi_session_id, model, created_at, diff_path);
@@ -310,16 +309,18 @@ The following checks pass:
 
 | need | do |
 |------|----|
-| status | panel → armarium-status |
-| planned reboot of VM | panel → armarium-vm-restart |
-| config sync | panel → armarium-sync |
-| doctor | panel → armarium-doctor |
+| status | the UI’s doctor page → `GET /api/doctor` |
+| planned reboot of VM | `virsh reboot armarium-guest` |
+| config sync | `make sync` |
+| doctor | `sudo make doctor` for the host half, `GET /api/doctor` for the app half |
 | add a novel | paste URL into the UI |
 | retry a failed chapter | button on chapter page |
 | see what an agent was shown, answered and refused for | “show the runs” on the chapter page → `GET /api/chapters/{id}/runs` for the `agent_runs` rows themselves, then `GET /api/agent-runs/{job_id}/artifact?name=…` for the job directory it was handed (`job.json`), pi’s own event stream (`events.jsonl`) and any answer kept under `model_output/` instead of stored. The client names an artifact and never a path: the route resolves the name against that run’s own row and refuses anything outside the store |
 | rename a name everywhere | “Rename…” on the card → `POST /api/novels/{id}/library/rename`, which re-renders stored chapters and says what it touched |
 | rotate keys | edit both .env files, make update, then armarium-sync |
 | rebuild the guest image | `sudo -E unshare -m deploy/guest/build.sh`, then `virsh undefine/define/start`, then `make sync`. Any change under `app/guest/`, `adapters/`, `agent-config/` or `deploy/guest/` needs this — `make update` restarts the guest but never rebuilds it |
+
+The first four rows are commands because this repo ships no panel actions: the buttons (`armarium-status`, `-doctor`, `-sync`, `-vm-restart`) are what `deploy/portcullis/fragments.md` §5 asks the panel for.
 
 ## Tests
 

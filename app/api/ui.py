@@ -246,7 +246,13 @@ def create_ui_app(
             repo.set_novel_state(db, novel_id, "queued", progress="probed")
             return {
                 "novel_id": novel_id,
-                "probe": {k: probe.get(k) for k in ("title", "author", "chapters", "bulk_links", "warnings")},
+                "probe": {
+                    "title": probe.get("title"),
+                    "author": probe.get("author"),
+                    "chapters": len(probe.get("chapters") or []),
+                    "bulk_links": list(probe.get("bulk_links") or []),
+                    "warnings": list(probe.get("warnings") or []),
+                },
             }
         return {"novel_id": novel_id, "probe": None, "note": "no VM configured: recorded, not probed"}
 

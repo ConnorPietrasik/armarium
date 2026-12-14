@@ -37,7 +37,6 @@ class ScrapePayload:
     meta: dict[str, Any] = field(default_factory=dict)
     chapters: list[dict] = field(default_factory=list)
     bulk_b64: str | None = None
-    session_id: str | None = None
     pacing: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -58,7 +57,6 @@ class ScrapePayload:
             meta=dict(data.get("meta") or {}),
             chapters=list(chapters),
             bulk_b64=data.get("bulk_b64"),
-            session_id=data.get("session_id"),
             pacing=dict(data.get("pacing") or {}),
         )
         if not out.novel_id and not out.source_url:
@@ -121,13 +119,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
     if payload.adapter:
         site_id, _, version = payload.adapter.partition("@")
         repo.record_adapter(db, site_id or payload.adapter, version or "unknown", source="repo")
-    if payload.session_id:
-        db.write(
-            "insert into sessions(kind, novel_id, adapter_id, pi_session_id, state, created_at) "
-            "values('scrape-batch', ?, ?, ?, 'finished', ?)",
-            (novel_id, payload.adapter, payload.session_id, repo.now()),
-        )
-
     bulk_digest = None
     bulk_bytes = payload.decode_raw()
     if bulk_bytes:

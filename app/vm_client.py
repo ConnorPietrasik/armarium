@@ -149,11 +149,11 @@ class VMClient:
             scrape_refused=False,
         )
 
-    def probe(self, url: str, adapter: str | None = None, *, session_id: str | None = None) -> dict:
-        """Ask the VM to probe a novel URL (probe + a dry run of a few paragraphs)."""
+    def probe(self, url: str, adapter: str | None = None) -> dict:
+        """Ask the VM to probe a novel URL: its title, its chapter list in order, and any bulk link."""
         return self._post(
             "/dispatch/probe",
-            {"url": url, "adapter": adapter, "session_id": session_id},
+            {"url": url, "adapter": adapter},
         )
 
     def dispatch_scrape(
@@ -166,7 +166,6 @@ class VMClient:
         chapters: list[int] | None = None,
         limit: int | None = None,
         submit_to: str | None = None,
-        session_id: str | None = None,
         budget_s: int | None = None,
     ) -> dict:
         payload: dict[str, Any] = {
@@ -174,7 +173,6 @@ class VMClient:
             "url": url,
             "adapter": adapter,
             "mode": mode,
-            "session_id": session_id,
         }
         if chapters:
             payload["chapters"] = chapters
