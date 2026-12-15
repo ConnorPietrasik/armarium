@@ -78,7 +78,7 @@ a { color: var(--accent); }
 }
 .chip.final, .chip.ok, .chip.ready { color: var(--ok); border-color: #2c4a33; }
 .chip.stalled, .chip.running, .chip.probing, .chip.flag { color: var(--warn); border-color: #4a4029; }
-.chip.rejected, .chip.blocked, .chip.failed, .chip.parked { color: var(--fail); border-color: #4a2c2c; }
+.chip.rejected, .chip.blocked, .chip.failed, .chip.parked, .chip.quarantined { color: var(--fail); border-color: #4a2c2c; }
 .chip.extracted, .chip.translating, .chip.scraping { color: #79a7d0; border-color: #2b3a4a; }
 
 table { border-collapse: collapse; width: 100%; font-size: 13.5px; }

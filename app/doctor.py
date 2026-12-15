@@ -522,17 +522,6 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
     except Exception as e:
         return Check("adapter_registry", FAIL, f"{type(e).__name__}: {e}")
     active = {str(r["site_id"]) for r in rows if str(r["state"]) == "active"}
-    seen: dict[str, int] = {}
-    for row in rows:
-        if str(row["state"]) == "active":
-            seen[str(row["site_id"])] = seen.get(str(row["site_id"]), 0) + 1
-    twins = sorted(site for site, n in seen.items() if n > 1)
-    if twins:
-        return Check(
-            "adapter_registry",
-            FAIL,
-            f"{len(twins)} site(s) with more than one active adapter row: {', '.join(twins)} — one site can only be one source at a time",
-        )
     if not active:
         return Check(
             "adapter_registry",

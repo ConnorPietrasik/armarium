@@ -23,7 +23,7 @@ KINDS = (
 )
 
 
-PURGE_KINDS = tuple(k for k in KINDS if k != "adapters")
+PURGE_KINDS = tuple(k for k in KINDS if k != "adapters")  # an adapter is site knowledge, stored at scope 0
 
 
 def _novel_dir(root: Path, kind: str, novel_id: int) -> Path:
@@ -87,6 +87,13 @@ class Store:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
         return digest, str(p)
+
+    def forget(self, path: str) -> None:
+        """Delete one object no row points at any more. Outside the store is a bug, not a no-op."""
+        p = Path(path).resolve()
+        if not p.is_relative_to(self.root.resolve()):
+            raise ValueError(f"refusing to delete {path!r}: it is outside the store {self.root}")
+        p.unlink(missing_ok=True)
 
     def read_bytes(self, path: str, *, gzipped: bool = False) -> bytes:
         data = Path(path).read_bytes()

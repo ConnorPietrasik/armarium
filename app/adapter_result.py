@@ -102,7 +102,7 @@ def apply_draft(
         adapter_loop.park(db, novel_id, rounds=round_, findings=blocking, site_id=site_id, reason="rounds exhausted")
         nxt = "parked"
     else:
-        adapter_loop.enqueue_draft(
+        queued = adapter_loop.enqueue_draft(
             db,
             novel_id=novel_id,
             url=url,
@@ -112,7 +112,7 @@ def apply_draft(
             findings=blocking,
             prior_draft=draft_path,
         )
-        nxt = "redraft"
+        nxt = "redraft" if queued is not None else "no redraft: the site is out of service"
 
     said = f"round {round_}: " + ("checks passed" if checks.get("ok") else f"{len(blocking)} blocking finding(s)") + f" -> {nxt}"
     _close(db, stored, queue_id, ok=True)
@@ -213,7 +213,7 @@ def apply_review(
         adapter_loop.park(db, novel_id, rounds=round_, findings=all_blocking, site_id=site_id)
         nxt = "parked"
     else:
-        adapter_loop.enqueue_draft(
+        queued = adapter_loop.enqueue_draft(
             db,
             novel_id=novel_id,
             url=url,
@@ -223,7 +223,7 @@ def apply_review(
             findings=all_blocking,
             prior_draft=str(payload.get("draft") or ""),
         )
-        nxt = "redraft"
+        nxt = "redraft" if queued is not None else "no redraft: the site is out of service"
 
     said = (
         f"review of {site_id} round {round_}: {len(blocking)} blocking reviewer finding(s)"

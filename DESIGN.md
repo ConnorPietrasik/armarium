@@ -182,11 +182,11 @@ The door is the agent pipeline, and it has two agents in it: gather the evidence
 
 Automated checks, all required before an adapter becomes active: the contract is satisfied; `adapters/registry.check_source` passes **in the guest as well as in the app**; probe finds the novel the operator named; extraction round-trips through `app.text.split` with monotonic chapter numbers; the page path and the bulk path, if the site has one, agree byte for byte; output sizes are within bounds.
 
-The adapter is imported and executed only inside the scraper VM as the agent uid — never in the app's process, and it has no path to the database, the store or the panel. When its chapters start producing anomalies the adapter is quarantined (`state='quarantined'`), which drops it from a running process and from the guest, and the UI shows the provenance (session id, model, timestamp) beside a button to go back to the last good version.
+The adapter is imported and executed only inside the scraper VM as the agent uid — never in the app's process, and it has no path to the database, the store or the panel. Quarantine (`state='quarantined'`) is a human act, from the Adapters screen or `python -m app.adapters_runtime quarantine --site <id>`: it stops the worker dispatching for that site, and the guest keeps the copy it was last pushed until a new version replaces it or the box is rebuilt — there is no "forget this adapter" message, so the app is the gate. A site carries one adapter, so there is nothing to step back to: the screen shows the source, the provenance (session id, model, timestamp) and the one act.
 
 **Built:** both halves. The run-time half is store, table, materialise, guest push and digest report, quarantine, doctor check, CLI, and the two generated shapes plus reference adapters that prove the contract (`adapters/examples/`). The pipeline half is `app/adapter_loop.py` (evidence through the guest, the drafter's and reviewer's job directories, the merged both-sided check, activation that ends in a probe of the operator's own URL) and `app/adapter_result.py` (what an answer means: review, redraft, activate or park), offline-proven end to end in `test/integration/test_adapter_pipeline.py`.
 
-A generated adapter is auto-flagged as bad when its chapters start producing anomalies. The UI will show the diff, provenance (Pi session id, model version, timestamp) and a button to pin to last-good.
+An anomaly is the chapter's and the novel's to carry, not the adapter's: a bad chapter parks the chapter and flags the novel, and it takes an operator to take the adapter out of service, because one weird chapter should not stop a scraper that was working for a whole site. What the operator gets to decide with is the screen: the source and the provenance (Pi session id, model version, timestamp) of the run that wrote it.
 
 ## Translation provider settings
 
@@ -256,7 +256,7 @@ Both kinds are blocking findings.
 * Queue: list of all jobs
 * Status (doctor page): app, VM, firewall state, model router connectivity
 * Settings: pinned translation target (base URL, model, parallelism, run window) with preflight verdict and last probe latency visible
-* Adapters: list, provenance (Pi session id, model version, timestamp), diff view, pin-to-last-good button
+* Adapters: one card per site, provenance (Pi session id, model version, timestamp), the source, quarantine button
 * Per-novel token counter (input/output tokens)
 
 Vanilla JS SPA, no build step, served by the app (same port). Progress goes over SSE (requires flushInterval and no response timeout in the route file)

@@ -242,7 +242,6 @@ class Worker:
     submit_url: str = ""
     name: str = ""
     owner: str = ""
-    adapter_dir: str = ""
     purpose: str = field(kw_only=True)
     slot: int = 1
     types: tuple[str, ...] = ()
@@ -731,6 +730,11 @@ class Worker:
 
     def guest_is_ready_for(self, site_id: str | None, url: str = "") -> str | None:
         """Why this scrape cannot run on the box yet, or None if it can."""
+        if site_id:
+            row = repo.adapter_row(self.db, site_id)
+            if row is not None and str(row["state"]) != "active":
+                # The guest keeps whatever it was last pushed, so the table is what stops the work.
+                return f"{site_id}'s adapter {row['adapter_version']} is {row['state']}: nothing is scraped"
         if self.vm is None:
             return None
         try:
@@ -793,7 +797,7 @@ class Worker:
         if self.vm is None or self.store is None:
             return None
         try:
-            return adapters_runtime.sync_to_vm(self.vm, self.db, self.store, self.adapter_dir)
+            return adapters_runtime.sync_to_vm(self.vm, self.db, self.store)
         except VMError as e:
             self.db.event("adapter", f"sync skipped: {e.reason}", novel_id=None)
             return None

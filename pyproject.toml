@@ -20,9 +20,6 @@ dev = [
     "pytest-asyncio>=0.24",
     "ruff>=0.6",
 ]
-# Traditional -> Simplified normalisation (languages/zh t2s transform).
-# No adapter in v1 needs it; declaring t2s without this installed is a hard error.
-zh-normalize = ["OpenCC>=1.1"]
 
 [tool.setuptools.packages.find]
 include = ["app", "app.*", "adapters", "adapters.*"]

@@ -355,6 +355,10 @@ def enqueue_draft(
     prior_draft: str = "",
 ) -> int | None:
     """Queue a drafting run. `findings` is the reason a second round exists."""
+    held = repo.adapter_row(db, site_id)
+    if held is not None and str(held["state"]) != "active":
+        db.event("adapter", f"{site_id} is {held['state']}: no draft queued for it", novel_id=novel_id)
+        return None
     payload = {
         "url": url,
         "site_id": site_id,

@@ -594,6 +594,34 @@ def set_adapter_state(db: DB, site_id: str, state: str) -> int:
     return db.changed("update adapters set state = ? where site_id = ? and state = 'active'", (state, site_id))
 
 
+def adapter_row(db: DB, site_id: str) -> sqlite3.Row | None:
+    """The site's one adapter: the version in service, or the one taken out of service."""
+    return db.conn.execute("select * from adapters where site_id = ?", (site_id,)).fetchone()
+
+
+def adapter_for_host(db: DB, host: str) -> sqlite3.Row | None:
+    """The one adapter row that declares this host, in service or not."""
+    for row in adapter_rows(db):
+        try:
+            hosts = [str(h) for h in json.loads(row["hosts_json"] or "[]")]
+        except ValueError:
+            continue
+        if host in hosts:
+            return row
+    return None
+
+
+def adapter_path_held(db: DB, path: str) -> bool:
+    """True while some row still points at this store object: the store is content-addressed, so a second site can hold the same one."""
+    return db.conn.execute("select 1 from adapters where diff_path = ? limit 1", (path,)).fetchone() is not None
+
+
+def novels_on_adapter(db: DB, site_id: str) -> int:
+    """How many novels are recorded against this site."""
+    row = db.conn.execute("select count(*) from novels where adapter_id = ?", (site_id,)).fetchone()
+    return int(row[0] or 0)
+
+
 def record_adapter(
     db: DB,
     site_id: str,
@@ -601,32 +629,36 @@ def record_adapter(
     *,
     hosts: tuple[str, ...] = (),
     state: str = "active",
-    source: str = "repo",
+    source: str = "manual",
     pi_session_id: str | None = None,
     model: str | None = None,
     diff_path: str | None = None,
-) -> int:
-    db.write(
-        "update adapters set state = 'superseded' where site_id = ? and state in ('active', 'candidate')",
-        (site_id,),
-    )
-    db.write(
-        "insert or ignore into adapters(site_id, adapter_version, hosts_json, state, source, pi_session_id, "
-        "model, created_at, diff_path) values(?,?,?,?,?,?,?,?,?)",
-        (
-            site_id,
-            adapter_version,
-            json.dumps(list(hosts)),
-            state,
-            source,
-            pi_session_id,
-            model,
-            now(),
-            diff_path,
-        ),
-    )
-    row = db.conn.execute("select id from adapters where site_id = ? and adapter_version = ?", (site_id, adapter_version)).fetchone()
-    return int(row["id"])
+) -> tuple[int, str | None]:
+    """The site's one row: the version it held is deleted and this one takes its place.
+
+    Returns the row id and the store object the replaced row pointed at, if there was one.
+    """
+    with db.write_transaction():
+        held = adapter_row(db, site_id)
+        replaced = str(held["diff_path"] or "") if held else ""
+        if held is not None:
+            db.changed("delete from adapters where id = ?", (int(held["id"]),))
+        row_id = db.insert(
+            "insert into adapters(site_id, adapter_version, hosts_json, state, source, pi_session_id, "
+            "model, created_at, diff_path) values(?,?,?,?,?,?,?,?,?)",
+            (
+                site_id,
+                adapter_version,
+                json.dumps(list(hosts)),
+                state,
+                source,
+                pi_session_id,
+                model,
+                now(),
+                diff_path,
+            ),
+        )
+        return int(row_id), replaced or None
 
 
 def set_novel_adapter(db: DB, novel_id: int, site_id: str) -> None:

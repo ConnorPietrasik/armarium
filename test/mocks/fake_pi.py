@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""A stand-in for the `pi` binary, so the guest's real runner can be tested offline."""
+"""The `pi` binary stand-in: the CLI harness around the run shape in `pi.py`.
+
+Copied next to `pi.py` and installed as an executable, so a test can hand its path to the guest's
+real runner. It has to be runnable from a copied directory: the runner spawns it with an allowlisted
+environment and no PYTHONPATH, so nothing here may import from the repo.
+"""
 
 from __future__ import annotations
 
@@ -8,43 +13,11 @@ import os
 import pathlib
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-def _usage_block(input_: int, output: int, reasoning: int) -> dict:
-    """pi 1.8.0's `Usage`, as documented in its docs/message-types.md."""
-    return {
-        "input": input_,
-        "output": output,
-        "cacheRead": 0,
-        "cacheWrite": 0,
-        "reasoning": reasoning,
-        "totalTokens": input_ + output + reasoning,
-        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
-    }
+from pi import events_for
 
-
-_USE = _usage_block(4200, 610, 90)
-_REPLY = {
-    "role": "assistant",
-    "content": [{"type": "text", "text": "written"}],
-    "stopReason": "stop",
-    "usage": _USE,
-    "timestamp": 1700000001000,
-}
-DEFAULT_EVENTS = [
-    {"type": "session", "version": 3, "id": "fake", "timestamp": 1700000000000, "cwd": "/tmp"},
-    {"type": "agent_start"},
-    {"type": "turn_start"},
-    {"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending"}},
-    {
-        "type": "message_update",
-        "usage": _USE,
-        "assistantMessageEvent": {"type": "text_end", "contentIndex": 0},
-    },
-    {"type": "message_end", "message": _REPLY},
-    {"type": "turn_end", "message": _REPLY, "toolResults": []},
-    {"type": "agent_end", "messages": [_REPLY], "willRetry": False},
-    {"type": "agent_settled", "aborted": False},
-]
+DEFAULT_EVENTS = events_for(tokens_in=4200, tokens_out=610, reasoning=90)
 
 
 def main() -> int:

@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
+from dataclasses import MISSING, fields
+from pathlib import Path
 
 import pytest
 
 from adapters.registry import AdapterRejected, Registry, check_source
 from app import adapters_runtime, repo
 from app.env import Config
+
+REPO = Path(__file__).resolve().parents[2]
 
 GOOD = """
 class adapter:
@@ -213,6 +218,59 @@ def test_an_installed_adapter_survives_a_restart_by_being_written_again(tmp_path
     assert repo.adapter_rows(db)[0]["state"] == "quarantined"
 
 
+def test_replacing_an_adapter_takes_the_old_object_with_it(tmp_path):
+    """A source declares the site it is for, so once the row moves the old object is nobody's."""
+    from app.db import DB
+    from app.store import Store
+
+    db = DB.open(tmp_path / "armarium.sqlite3")
+    db.init()
+    store = Store.open(tmp_path / "store")
+    first = adapters_runtime.install(db, store, site_id="goodsite", source=GOOD, version="1.0.0")
+    second = adapters_runtime.install(db, store, site_id="goodsite", source=GOOD + "\n# 1.0.1\n", version="1.0.1")
+    assert not Path(first["path"]).exists(), "the version the site no longer has is gone"
+    assert Path(second["path"]).is_file()
+
+    again = adapters_runtime.install(db, store, site_id="goodsite", source=GOOD + "\n# 1.0.1\n", version="1.0.1")
+    assert again["path"] == second["path"] and Path(second["path"]).is_file(), "the same source is one object"
+
+    adapters_runtime.quarantine(db, "goodsite", "out of service, not deleted")
+    assert Path(second["path"]).is_file(), "a quarantined adapter stays readable"
+
+
+def test_replacing_one_site_leaves_the_object_a_second_site_row_still_points_at(tmp_path):
+    """The store is content-addressed: identical source under two sites is one object, and one site's new version must not delete it."""
+    from app.db import DB
+    from app.store import Store
+
+    db = DB.open(tmp_path / "armarium.sqlite3")
+    db.init()
+    store = Store.open(tmp_path / "store")
+    first = adapters_runtime.install(db, store, site_id="goodsite", source=GOOD, version="1.0.0")
+    twin = adapters_runtime.install(db, store, site_id="othersite", source=GOOD, version="1.0.0")
+    assert first["path"] == twin["path"], "identical source is one object"
+    adapters_runtime.install(db, store, site_id="goodsite", source=GOOD + "\n# 1.0.1\n", version="1.0.1")
+    assert Path(twin["path"]).is_file(), "the object another row still points at stays"
+    out = adapters_runtime.materialize(db, store, tmp_path / "adapters", Registry(), write=False)
+    assert out["loaded"] == ["goodsite"], out
+
+
+def test_a_row_pointing_at_nothing_does_not_take_the_other_adapters_down(tmp_path):
+    from app.db import DB
+    from app.store import Store
+
+    db = DB.open(tmp_path / "armarium.sqlite3")
+    db.init()
+    store = Store.open(tmp_path / "store")
+    adapters_runtime.install(db, store, site_id="goodsite", source=GOOD, version="1.0.0")
+    db.write(
+        "insert into adapters(site_id, adapter_version, created_at, diff_path) values(?,?,?,?)",
+        ("danglingsite", "1.0.0", 1.0, str(tmp_path / "nowhere.py")),
+    )
+    out = adapters_runtime.materialize(db, store, tmp_path / "adapters", Registry(), write=False)
+    assert out["loaded"] == ["goodsite"], out
+
+
 def test_a_source_that_fails_the_check_never_reaches_the_table(tmp_path):
     """Refusing after the write would leave a row saying a site has an adapter that nothing can load."""
     from app.db import DB
@@ -236,7 +294,50 @@ def test_materialize_reports_a_refused_adapter_instead_of_dying(tmp_path):
     store = Store.open(tmp_path / "store")
     adapters_runtime.install(db, store, site_id="goodsite", source=GOOD, version="1.0.0")
     broken = GOOD.replace("    def bulk(self, fetch, meta):", "    def bulk(self, fetch, meta): broken(")
-    row_id = repo.record_adapter(db, "brokensite", "1.0.0", diff_path=store.put_text("adapters", 0, broken, ext="py")[1])
+    row_id, _ = repo.record_adapter(db, "brokensite", "1.0.0", diff_path=store.put_text("adapters", 0, broken, ext="py")[1])
     out = adapters_runtime.materialize(db, store, tmp_path / "adapters", Registry())
     assert out["loaded"] == ["goodsite"]
     assert "brokensite" in out["refused"], f"row {row_id}: refused silently"
+
+
+def _required(cls) -> set[str]:
+    """Every keyword the constructor insists on being told."""
+    return {f.name for f in fields(cls) if f.init and f.default is MISSING and f.default_factory is MISSING}
+
+
+def test_the_push_script_only_calls_python_that_exists():
+    """`deploy/sync.sh` is the operator's door to a rebuilt guest, and two names it calls have been deleted since."""
+    import ast
+
+    from app.worker import Worker
+
+    script = (REPO / "deploy" / "sync.sh").read_text(encoding="utf-8")
+    tree = ast.parse(script.split("<<'PY'", 1)[1].rsplit("\nPY", 1)[0])
+
+    bound: dict[str, object] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or not (node.module or "").startswith("app"):
+            continue
+        for alias in node.names:
+            if node.module == "app":
+                bound[alias.asname or alias.name] = importlib.import_module(f"app.{alias.name}")
+            else:
+                bound[alias.asname or alias.name] = getattr(importlib.import_module(node.module), alias.name)
+
+    gone = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and bound.get(fn.value.id) is not None:
+            target = bound[fn.value.id]
+            if not isinstance(target, type) and not hasattr(target, fn.attr):
+                gone.append(f"{fn.value.id}.{fn.attr}()")
+        elif isinstance(fn, ast.Name) and bound.get(fn.id) is Worker:
+            order = [f.name for f in fields(Worker)]
+            given = order[: len(node.args)] + [kw.arg for kw in node.keywords if kw.arg]
+            known = set(order)
+            gone += [f"Worker({kw}=…)" for kw in sorted(set(given) - known)]
+            # `purpose` became required when the worker was split, and the script never said so
+            gone += [f"Worker(… {kw}=…)" for kw in sorted(_required(Worker) - set(given))]
+    assert not gone, f"deploy/sync.sh calls {', '.join(sorted(gone))}, which the app does not have"

@@ -788,16 +788,87 @@ async function ops() {
     eventsPanel(await api("/api/events?limit=40")));
 }
 
+/* --- adapters -------------------------------------------------------------- */
+
+/* One card per site: a site has one adapter, a new version replaces it, and what an operator can do
+   with it is read the code and take it out of service. */
+
+function versionLine(a) {
+  return h("span", { class: "muted small" },
+    a.source === "agent" ? `drafted by ${a.model || "a model"}` : "installed by hand",
+    a.run ? ` · pi run ${a.run}` : "",
+    ` · ${when(a.created_at)}`,
+    ` · ${(a.hosts || []).join(", ") || "no hosts declared"}`,
+    ` · ${a.novels} novel(s) recorded against it`,
+    a.digest ? ` · sha256 ${a.digest.slice(0, 12)}…` : " · no source in the store",
+    a.loaded_in_app ? " · loaded in this process" : "");
+}
+
+async function adapters() {
+  const body = await api("/api/adapters");
+  const rows = body.adapters || [];
+  const pane = h("div", { style: "margin-top:14px" });
+
+  const showSource = async (site) => {
+    pane.replaceChildren(h("span", { class: "muted" }, "loading…"));
+    try {
+      const text = await api(`/api/adapters/${encodeURIComponent(site)}/source`);
+      pane.replaceChildren(h("div", {},
+        h("p", { class: "muted small" }, `${site} — the source the store holds, pushed to the guest by `
+          + "this digest. It is code: read it, do not run it here."),
+        h("pre", { class: "raw" }, typeof text === "string" ? text : JSON.stringify(text, null, 2))));
+    } catch (e) {
+      pane.replaceChildren(h("p", { class: "err" }, e.message));
+    }
+  };
+
+  const quarantine = async (a) => {
+    const why = window.prompt(
+      `Take ${a.site_id}@${a.version} out of service?\n\nNovels on this site stop being scrapable until `
+        + "an adapter is installed for it again.\n\nWhy? (it goes in the event log)", "");
+    if (why === null) return;
+    try { alert((await api(`/api/adapters/${encodeURIComponent(a.site_id)}/quarantine`,
+      { method: "POST", body: { reason: why } })).note || ""); } catch (e) { alert(e.message); return; }
+    route();
+  };
+
+  const cards = rows.map((a) => h("section", { class: "panel", style: "margin-bottom:12px" },
+    h("div", { style: "display:flex;gap:10px;align-items:baseline;flex-wrap:wrap" },
+      h("h3", { style: "margin:0" }, a.site_id),
+      chip(a.state),
+      h("b", {}, a.version),
+      versionLine(a)),
+    h("div", { class: "row", style: "gap:6px;margin-top:6px;flex-wrap:wrap" },
+      h("button", { class: "mini", onclick: () => showSource(a.site_id) }, "source"),
+      a.state === "active" ? h("button", {
+        class: "mini danger",
+        onclick: () => quarantine(a),
+      }, "quarantine") : null),
+    a.state === "active" ? null : h("p", { class: "muted small" },
+      "out of service: nothing is scraped for this site until an adapter is installed for it again")));
+
+  return h("section", {},
+    h("h1", {}, "Adapters"),
+    h("p", { class: "muted" },
+      `${rows.length} site(s) this system can read. An adapter is built for one site at run time, `
+      + "stored as an object and pushed to the guest by digest; the newest version is the site's."),
+    rows.length ? cards : h("p", { class: "muted" },
+      "no adapter yet — paste a novel's URL into the Library and one is drafted for its site"),
+    pane);
+}
+
 /* --- shell ----------------------------------------------------------------- */
 
 function route() {
   const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+  const here = parts[0] || "";
   document.querySelectorAll(".nav a").forEach((a) => {
-    a.classList.toggle("on", (parts[0] === "ops") === a.getAttribute("href").endsWith("/ops"));
+    a.classList.toggle("on", a.getAttribute("href").replace(/^#\/?/, "") === here);
   });
   if (parts[0] === "novel") render(() => novel(Number(parts[1]), parts[2] || "chapters"));
   else if (parts[0] === "read") render(() => reader(Number(parts[1])));
   else if (parts[0] === "ops") render(ops);
+  else if (parts[0] === "adapters") render(adapters);
   else render(library);
 }
 

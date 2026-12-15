@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 
 from adapters import REGISTRY
+from adapters.registry import sha256
 from app import adapter_loop, adapters_runtime, jobs, purge, repo, scrape_contract
 from app import worker as worker_mod
 from app.api.security import EdgeGuard, GuardError
@@ -72,6 +73,30 @@ def _run_artifacts(run: dict, store_root: Path) -> list[dict]:
     return out
 
 
+def _json_list(raw) -> list[str]:
+    try:
+        return [str(x) for x in json.loads(raw or "[]")]
+    except ValueError:
+        return [f"<unreadable: {raw!r}>"]
+
+
+def _adapter_digest(store: Store, path: str) -> str:
+    """What this adapter would be pushed as: the digest of the source the store holds."""
+    if not path or not _inside_store(store.root, path):
+        return ""
+    try:
+        return sha256(store.read_text(path))
+    except OSError, ValueError:
+        return ""
+
+
+def _closed_adapter(row) -> JSONResponse:
+    return JSONResponse(
+        {"error": f"{row['site_id']}'s adapter is {row['state']}: the site stays closed until an adapter is installed for it again"},
+        status_code=409,
+    )
+
+
 def _no_cache(inner):
     """Wrap an ASGI app so every response says `cache-control: no-cache`."""
 
@@ -98,14 +123,18 @@ def create_ui_app(
     library_base = Path(library_root) if library_root.strip() else root_beside(store.root)
     cfg = Config.from_env()
     expect = loop_counts if loop_counts is not None else cfg.loop_counts()
+
     # This process's registry starts empty, so load what the table says is active: a novel added
     # after a UI restart must find the installed adapter, not queue a second model round.
-    try:
-        adapters_runtime.materialize(db, store, cfg.adapter_dir, REGISTRY, write=False)
-    except Exception as e:
-        # One unreadable adapter file is the doctor's finding to make, not a reason for the panel
-        # not to come up.
-        db.event("adapter", f"the installed adapters could not be loaded here: {type(e).__name__}: {e}")
+    def _reload_adapters() -> None:
+        try:
+            adapters_runtime.materialize(db, store, cfg.adapter_dir, REGISTRY, write=False)
+        except Exception as e:
+            # One unreadable adapter file is the doctor's finding to make, not a reason for the panel
+            # not to come up.
+            db.event("adapter", f"the installed adapters could not be loaded here: {type(e).__name__}: {e}")
+
+    _reload_adapters()
 
     def worker_state() -> dict:
         """How fresh the queue is, how much of it is beating, and how much was asked to beat.
@@ -186,11 +215,24 @@ def create_ui_app(
             return JSONResponse({"error": "url required"}, status_code=422)
         adapter_id = str(body.get("adapter_id") or "").strip() or None
         host = (urlparse(url).hostname or "").strip().lower()
+        if adapter_id is not None:
+            named = repo.adapter_row(db, adapter_id)
+            if named is not None and str(named["state"]) != "active":
+                return _closed_adapter(named)
         if adapter_id is None:
             known = REGISTRY.for_host(host)
-            adapter_id = known.site_id if known is not None else None
+            row = repo.adapter_row(db, known.site_id) if known is not None else repo.adapter_for_host(db, host)
+            if row is not None and str(row["state"]) != "active":
+                return _closed_adapter(row)
+            if row is not None:
+                adapter_id = str(row["site_id"])
+            elif known is not None:
+                adapter_id = known.site_id
         if adapter_id is None:
             site_id = scrape_contract.site_id_for(url)
+            held = repo.adapter_row(db, site_id)
+            if held is not None and str(held["state"]) != "active":
+                return _closed_adapter(held)
             novel_id = repo.create_novel(db, url, state="drafting", adapter_id=site_id)
             adapter_loop.enqueue_draft(db, novel_id=novel_id, url=url, site_id=site_id)
             db.event(
@@ -258,31 +300,59 @@ def create_ui_app(
 
     @app.get("/api/adapters")
     def adapters():
-        """What this system knows how to read, and how it learned."""
-        rows = [dict(r) for r in adapters_runtime.active_rows(db)]
-        loaded = {k: str(v)[:12] for k, v in REGISTRY.digests().items()}
+        """Every site this system can read: the one adapter it runs for it, and what holds it."""
+        loaded = {str(k): str(v) for k, v in REGISTRY.digests().items()}
         out = []
-        for r in rows:
-            site_id = str(r.get("site_id") or "")
-            try:
-                hosts = json.loads(r.get("hosts_json") or "[]")
-            except ValueError:
-                hosts = [f"<unreadable: {r.get('hosts_json')!r}>"]
+        for row in adapters_runtime.active_rows(db):
+            site_id = str(row["site_id"])
+            path = str(row["diff_path"] or "")
             out.append(
                 {
                     "site_id": site_id,
-                    "version": r.get("adapter_version"),
-                    "state": r.get("state"),
-                    "hosts": hosts,
-                    "source": r.get("source"),
-                    "model": r.get("model"),
-                    "run": str(r.get("pi_session_id") or "")[:12],
-                    "stored": bool(r.get("diff_path")),
-                    "digest": loaded.get(site_id, ""),
+                    "version": str(row["adapter_version"]),
+                    "state": str(row["state"]),
+                    "hosts": _json_list(row["hosts_json"]),
+                    "source": row["source"],
+                    "model": row["model"],
+                    "run": str(row["pi_session_id"] or "")[:12],
+                    "created_at": row["created_at"],
+                    "digest": _adapter_digest(store, path),
+                    "stored": bool(path),
+                    "novels": repo.novels_on_adapter(db, site_id),
                     "loaded_in_app": site_id in loaded,
                 }
             )
         return {"adapters": out, "loaded": sorted(loaded)}
+
+    @app.get("/api/adapters/{site_id}/source", response_class=PlainTextResponse)
+    def adapter_source(site_id: str):
+        """The adapter's stored source. text/plain, like every other byte this system shows."""
+        row = repo.adapter_row(db, site_id)
+        if row is None:
+            return PlainTextResponse(f"{site_id} has no adapter installed", status_code=404)
+        path = str(row["diff_path"] or "")
+        if not path or not _inside_store(store.root, path):
+            return PlainTextResponse(f"{site_id}@{row['adapter_version']} has no source in the store", status_code=410)
+        try:
+            text = store.read_text(path)
+        except (OSError, ValueError) as e:
+            return PlainTextResponse(f"{path}: {e}", status_code=500)
+        if len(text) > ARTIFACT_MAX_CHARS:
+            text = text[:ARTIFACT_MAX_CHARS] + f"\n\n[... {len(text) - ARTIFACT_MAX_CHARS} characters not shown]"
+        return PlainTextResponse(text)
+
+    @app.post("/api/adapters/{site_id}/quarantine")
+    def adapter_quarantine(site_id: str, payload: dict | None = None):
+        """Take it out of service. The guest keeps its copy; nothing is dispatched for the site again."""
+        body = payload if isinstance(payload, dict) else {}
+        if repo.adapter_row(db, site_id) is None:
+            return JSONResponse({"error": f"{site_id} has no adapter installed"}, status_code=404)
+        out = adapters_runtime.quarantine(db, site_id, str(body.get("reason") or "").strip() or "no reason given")
+        _reload_adapters()
+        return {
+            **out,
+            "note": "nothing is dispatched for this site until an adapter is installed for it again",
+        }
 
     # --- chapters / reading ----------------------------------------------
 

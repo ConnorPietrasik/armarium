@@ -116,9 +116,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             status=status,
             complete=repo.is_completed(status, payload.meta.get("complete")),
         )
-    if payload.adapter:
-        site_id, _, version = payload.adapter.partition("@")
-        repo.record_adapter(db, site_id or payload.adapter, version or "unknown", source="repo")
     bulk_digest = None
     bulk_bytes = payload.decode_raw()
     if bulk_bytes:

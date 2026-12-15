@@ -38,11 +38,13 @@ class FakePiEnv(Mapping):
 
 @pytest.fixture
 def pi(tmp_path) -> Path:
-    """The fake `pi`, installed as an executable at a path."""
+    """The fake `pi`, installed as an executable at a path (with the run shape beside it)."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
+    mocks = Path(__file__).resolve().parents[1] / "mocks"
+    shutil.copyfile(mocks / "pi.py", bin_dir / "pi.py")
     target = bin_dir / "pi"
-    shutil.copyfile(Path(__file__).resolve().parents[1] / "mocks" / "fake_pi.py", target)
+    shutil.copyfile(mocks / "fake_pi.py", target)
     target.chmod(target.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP)
     return target
 

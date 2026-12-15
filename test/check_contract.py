@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC_DIRS = ("app", "adapters")
 SHIPPED_ADAPTER_FILES = ("__init__.py", "base.py", "registry.py")
 EXAMPLES_DIR = "adapters/examples/"
-NEVER_COMMITTED = ("fixtures/pilot/raw/bulk.txt", "fixtures/pilot/bulk.txt")
 
 SOLE_OWNER = {
     "app/env.py": ("8790", "8791", "172.17.", "192.168.122", "/opt/panel", "/opt/armarium"),
@@ -164,8 +163,6 @@ def check_no_site_knowledge(rep: Report) -> None:
             " on a novel site somebody's novel, and so is the run's own `var/` (database, store, "
             " captures, drafted adapters); tests use the generated shapes in test/mocks/",
         )
-    elif NEVER_COMMITTED and any(f in tracked for f in NEVER_COMMITTED):
-        rep.fail("no site captures", "a whole-novel sample is tracked")
     else:
         rep.ok(
             "no site captures",

@@ -23,69 +23,97 @@ class PiRun:
 
     def as_result(self) -> dict:
         """The JSONL pi 1.8.0 emits for a run like this one, in the order the runner would see it."""
-        stamp = int(now() * 1000)
-        use = {
-            "input": self.tokens_in,
-            "output": self.tokens_out,
-            "cacheRead": 0,
-            "cacheWrite": 0,
-            "reasoning": self.reasoning_tokens,
-            "totalTokens": self.tokens_in + self.tokens_out + self.reasoning_tokens,
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
-        }
-        ask = {"role": "user", "content": "translate the chapter", "timestamp": stamp}
-        reply = {
-            "role": "assistant",
-            "content": [{"type": "text", "text": "written"}],
-            "stopReason": self.stop_reason,
-            "usage": use,
-            "timestamp": stamp + 1000,
-        }
-        if self.error_message and self.stop_reason in ("error", "aborted"):
-            reply["errorMessage"] = self.error_message
-        events: list[dict] = [
-            {"type": "session", "version": 3, "id": "fake-session", "timestamp": stamp, "cwd": "/tmp"},
-            {"type": "agent_start"},
-            {"type": "turn_start"},
-            {"type": "message_start", "message": ask},
-            {"type": "message_end", "message": ask},
-            {"type": "message_start", "message": {**reply, "content": [], "stopReason": "pending"}},
-        ]
-        for i in range(self.errors):
-            events.append(
-                {
-                    "type": "auto_retry_start",
-                    "attempt": i + 1,
-                    "maxAttempts": 3,
-                    "delayMs": 2000,
-                    "errorMessage": self.error_message or f"fake error {i}",
-                }
-            )
+        events = events_for(
+            tokens_in=self.tokens_in,
+            tokens_out=self.tokens_out,
+            reasoning=self.reasoning_tokens,
+            stop_reason=self.stop_reason,
+            errors=self.errors,
+            error_message=self.error_message,
+            tools=self.tools,
+        )
+        return {"events": events, "files": dict(self.files)}
+
+
+def usage_block(tokens_in: int, tokens_out: int, reasoning: int) -> dict:
+    """pi 1.8.0's `Usage`, as documented in its docs/message-types.md."""
+    return {
+        "input": tokens_in,
+        "output": tokens_out,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "reasoning": reasoning,
+        "totalTokens": tokens_in + tokens_out + reasoning,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+    }
+
+
+def events_for(
+    *,
+    tokens_in: int = 1000,
+    tokens_out: int = 500,
+    reasoning: int = 0,
+    stop_reason: str = "stop",
+    errors: int = 0,
+    error_message: str = "",
+    tools: tuple[str, ...] = (),
+) -> list[dict]:
+    """One run's event stream, the only place the shape of pi's JSONL is written down."""
+    stamp = int(now() * 1000)
+    use = usage_block(tokens_in, tokens_out, reasoning)
+    ask = {"role": "user", "content": "translate the chapter", "timestamp": stamp}
+    reply = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "written"}],
+        "stopReason": stop_reason,
+        "usage": use,
+        "timestamp": stamp + 1000,
+    }
+    if error_message and stop_reason in ("error", "aborted"):
+        reply["errorMessage"] = error_message
+    events: list[dict] = [
+        {"type": "session", "version": 3, "id": "fake-session", "timestamp": stamp, "cwd": "/tmp"},
+        {"type": "agent_start"},
+        {"type": "turn_start"},
+        {"type": "message_start", "message": ask},
+        {"type": "message_end", "message": ask},
+        {"type": "message_start", "message": {**reply, "content": [], "stopReason": "pending"}},
+    ]
+    for i in range(errors):
         events.append(
             {
-                "type": "message_update",
-                "usage": use,
-                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "written"},
+                "type": "auto_retry_start",
+                "attempt": i + 1,
+                "maxAttempts": 3,
+                "delayMs": 2000,
+                "errorMessage": error_message or f"fake error {i}",
             }
         )
-        for n, tool in enumerate(self.tools):
-            call = f"call-{n}"
-            events.append({"type": "tool_execution_start", "toolCallId": call, "toolName": tool, "args": {}})
-            events.append(
-                {
-                    "type": "tool_execution_end",
-                    "toolCallId": call,
-                    "toolName": tool,
-                    "result": {"content": []},
-                    "isError": False,
-                    "durationMs": 40,
-                }
-            )
-        events.append({"type": "message_end", "message": reply})
-        events.append({"type": "turn_end", "message": reply, "toolResults": []})
-        events.append({"type": "agent_end", "messages": [ask, reply], "willRetry": False})
-        events.append({"type": "agent_settled", "aborted": self.stop_reason == "aborted"})
-        return {"events": events, "files": dict(self.files)}
+    events.append(
+        {
+            "type": "message_update",
+            "usage": use,
+            "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "written"},
+        }
+    )
+    for n, tool in enumerate(tools):
+        call = f"call-{n}"
+        events.append({"type": "tool_execution_start", "toolCallId": call, "toolName": tool, "args": {}})
+        events.append(
+            {
+                "type": "tool_execution_end",
+                "toolCallId": call,
+                "toolName": tool,
+                "result": {"content": []},
+                "isError": False,
+                "durationMs": 40,
+            }
+        )
+    events.append({"type": "message_end", "message": reply})
+    events.append({"type": "turn_end", "message": reply, "toolResults": []})
+    events.append({"type": "agent_end", "messages": [ask, reply], "willRetry": False})
+    events.append({"type": "agent_settled", "aborted": stop_reason == "aborted"})
+    return events
 
 
 def run(role: str, job: dict, canned: PiRun | None = None) -> dict:
@@ -263,7 +291,7 @@ def now() -> float:
 _TRACE = {
     "translator": ("read", "ls", "read", "write"),
     "reviewer": ("read", "read", "read", "write"),
-    "fixer": ("read", "read", "edit", "write"),
+    "fixer": ("read", "read", "edit"),
     "librarian": ("read", "ls", "read", "write"),
     "adapter_drafter": ("read", "ls", "read", "grep", "write", "write"),
     "adapter_reviewer": ("read", "read", "read", "write"),

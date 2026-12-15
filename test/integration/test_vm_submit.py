@@ -474,7 +474,7 @@ def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(db, s
     job = jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
     assert vm.adapters == {}, "the box is fresh: nothing loaded, exactly what a rebuild looks like"
 
-    worker = Worker(db, store, vm=vm_client, adapter_dir=str(tmp_path / "adapters"), purpose="scrape")
+    worker = Worker(db, store, vm=vm_client, purpose="scrape")
     claimed = jobs.claim(db, "test", ("scrape",))
     assert claimed is not None and int(claimed.id) == int(job)
     out = worker.handle_scrape(claimed)
@@ -504,7 +504,7 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
     novel_id = repo.create_novel(db, url, adapter_id="shape_a")
     db.set_setting("site_request_gap_s", 3600)
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
-    worker = Worker(db, store, vm=Refusing(422), adapter_dir=str(tmp_path / "adapters"), purpose="scrape")
+    worker = Worker(db, store, vm=Refusing(422), purpose="scrape")
 
     out = worker.handle_scrape(jobs.claim(db, "test", ("scrape",)))
     assert out is not None and not out.get("ok")
@@ -514,7 +514,7 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
     )
 
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
-    blocked = Worker(db, store, vm=Refusing(409), adapter_dir=str(tmp_path / "adapters"), purpose="scrape")
+    blocked = Worker(db, store, vm=Refusing(409), purpose="scrape")
     blocked.handle_scrape(jobs.claim(db, "test", ("scrape",)))
     assert repo.site_wait_s(db, url, 3600) > 0, "a site that answered by blocking us has been asked"
 

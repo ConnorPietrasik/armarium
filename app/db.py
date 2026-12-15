@@ -144,16 +144,15 @@ create table if not exists settings (
 
 create table if not exists adapters (
   id integer primary key,
-  site_id text not null,
+  site_id text not null unique,                 -- one adapter per site: a new version replaces the row
   adapter_version text not null,
   hosts_json text not null default '[]',
-  state text not null default 'active',         -- active|quarantined|pinned-out|retired
-  source text not null default 'repo',          -- repo|agent
+  state text not null default 'active',         -- active|quarantined
+  source text not null default 'manual',         -- manual|agent
   pi_session_id text,
   model text,
   created_at real not null,
-  diff_path text,
-  unique (site_id, adapter_version)
+  diff_path text
 );
 
 create table if not exists library_index (
@@ -371,7 +370,6 @@ class DB:
             self.conn.executemany(sql, rows)
 
     def insert(self, sql: str, params: tuple | list = ()) -> int:
-        """`write()` when the caller wants the new rowid."""
         """`write()` when the caller needs the new rowid."""
         with self._own():
             return self.conn.execute(sql, params).lastrowid

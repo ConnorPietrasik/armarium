@@ -79,19 +79,6 @@ def _zwsp():
     return lambda t: _ZERO_WIDTH.sub("", t)
 
 
-@transform("strip_duplicate_title")
-def _dup_title(title: str = ""):
-    def run(t: str) -> str:
-        if not title:
-            return t
-        head, sep, rest = t.partition("\n")
-        if head.strip().replace("　", "") == title.strip().replace("　", ""):
-            return rest.lstrip("\n")
-        return t
-
-    return run
-
-
 @transform("strip_watermarks")
 def _watermarks(patterns: Sequence[str] | None = None, whole_line_only: bool = True):
     pats = [re.compile(p) for p in (patterns or DEFAULT_WATERMARKS)]
@@ -117,16 +104,6 @@ def _watermarks(patterns: Sequence[str] | None = None, whole_line_only: bool = T
 @transform("collapse_blank_lines")
 def _blanks():
     return lambda t: _BLANK_RUN.sub("\n\n", t).strip("\n") + "\n"
-
-
-@transform("t2s")
-def _t2s():
-    try:
-        from opencc import OpenCC
-    except ImportError as e:
-        raise RuntimeError("transform 't2s' needs the zh-normalize extra (OpenCC)") from e
-    cc = OpenCC("t2s")
-    return cc.convert
 
 
 @dataclass(frozen=True)

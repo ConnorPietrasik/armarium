@@ -51,9 +51,10 @@ stale = sorted((set(want) - set(have)) | {s for s, d in want.items() if s in hav
 extra = sorted(set(have) - set(want))
 print(f"app expects {len(want)} adapter(s), guest holds {len(have)}; disagrees on: {stale or 'none'}")
 if extra:
-    print(f"    guest holds, this database does not: {', '.join(extra)} — quarantine it (Operations, or"
-          " 'python -m app.adapters_runtime quarantine --site <id>') or restore the row")
-worker = Worker(db, store, vm=vm, adapter_dir=os.environ.get("ARMARIUM_ADAPTER_DIR") or None)
+    print(f"    guest holds, this database does not: {', '.join(extra)} — quarantine it (Adapters, or"
+          " 'python -m app.adapters_runtime quarantine --site <id>'); the box keeps the file until a new"
+          " version is pushed or it is rebuilt")
+worker = Worker(db, store, vm=vm, purpose="scrape")
 if dry:
     print("--dry-run: nothing pushed")
     raise SystemExit(0)

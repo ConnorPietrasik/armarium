@@ -11,7 +11,7 @@
     },
     "fixer": {
       "brief": "roles/fixer.md",
-      "tools": ["read", "grep", "find", "ls", "edit", "write"]
+      "tools": ["read", "grep", "find", "ls", "edit"]
     },
     "librarian": {
       "brief": "roles/librarian.md",

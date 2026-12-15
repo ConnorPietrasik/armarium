@@ -30,12 +30,12 @@ def install(
     pi_session_id: str | None = None,
     state: str = "active",
 ) -> dict[str, Any]:
-    """Store, record and load one adapter source."""
+    """Store and record one adapter source: the site's adapter from now on, and no other."""
     problems = check_source(source)
     if problems:
         raise AdapterRejected(site_id, problems)
     digest, path = store.put_text("adapters", GLOBAL_SCOPE, source, ext="py")
-    row_id = repo.record_adapter(
+    row_id, replaced = repo.record_adapter(
         db,
         site_id,
         version,
@@ -46,6 +46,9 @@ def install(
         model=model,
         diff_path=path,
     )
+    # The store is content-addressed: an identical source under another site is the same object.
+    if replaced and replaced != path and not repo.adapter_path_held(db, replaced):
+        store.forget(replaced)
     db.event(
         "adapter",
         f"{site_id}@{version} stored ({digest[:12]}) as {state}" + (f" by {model}" if model else ""),
@@ -63,13 +66,25 @@ def active(db: DB, site_id: str) -> str | None:
     return str(row["diff_path"] or "") if row else None
 
 
-def quarantine(db: DB, site_id: str, reason: str) -> None:
+def quarantine(db: DB, site_id: str, reason: str) -> dict[str, Any]:
+    """Take the site's adapter out of service.
+
+    The guest is never told to forget it: it keeps the copy it was last pushed, so the table is what
+    stops the work. The source stays in the store — reading it, and reinstalling it, is the way back.
+    """
+    row = repo.adapter_row(db, site_id)
     changed = repo.set_adapter_state(db, site_id, "quarantined")
     db.event(
         "adapter",
-        f"{site_id} quarantined: {reason}" + ("" if changed else " (nothing was active)"),
+        f"{site_id} quarantined: {reason}" + ("" if changed else " (was already out of service)"),
         novel_id=None,
     )
+    return {
+        "site_id": site_id,
+        "state": "quarantined",
+        "changed": int(changed),
+        "version": str(row["adapter_version"]) if row else None,
+    }
 
 
 def materialize(
@@ -85,37 +100,40 @@ def materialize(
     target = directory(adapter_dir)
     if write:
         target.mkdir(parents=True, exist_ok=True)
-    want: dict[str, str] = {}
+    want: dict[str, tuple[str, str]] = {}
     known: set[str] = set()
     for row in repo.adapter_rows(db):
         site_id, path = str(row["site_id"]), str(row["diff_path"] or "")
         known.add(site_id)
-        if str(row["state"]) != "active" or site_id in want or not path:
+        if str(row["state"]) != "active" or not path:
             continue
-        want[site_id] = path
+        try:
+            source = store.read_text(path)
+        except OSError as e:
+            # One row pointing at nothing is this site's finding to make, not the registry's to die on.
+            db.event("adapter", f"{site_id} has no stored source at {path}: {e}", novel_id=None)
+            continue
+        want[site_id] = (path, source)
         if write:
-            (target / f"{site_id}.py").write_text(store.read_text(path), encoding="utf-8")
+            (target / f"{site_id}.py").write_text(source, encoding="utf-8")
             out["written"] += 1
     for site_id in sorted(known - set(want)):
         registry.drop(site_id)
     for site_id in sorted(want):
-        source = store.read_text(want[site_id])
         try:
-            registry.load_text(site_id, source)
+            registry.load_text(site_id, want[site_id][1])
             out["loaded"].append(site_id)
         except AdapterRejected as e:
             out["refused"][site_id] = e.problems
     return out
 
 
-def sync_to_vm(vm, db: DB, store: Store, adapter_dir: str | Path | None = None, registry: Registry = REGISTRY) -> dict[str, Any] | None:
-    """Push whatever the guest is missing or holding stale. Returns None when the VM is not configured."""
-    if vm is None:
-        return None
-    want: dict[str, tuple[str, str]] = {}
+def wanted(db: DB, store: Store) -> dict[str, tuple[str, str]]:
+    """Every adapter in service and its bytes: what the guest should be holding."""
+    out: dict[str, tuple[str, str]] = {}
     for row in repo.adapter_rows(db):
         site_id = str(row["site_id"])
-        if str(row["state"]) != "active" or site_id in want:
+        if str(row["state"]) != "active":
             continue
         path = str(row["diff_path"] or "")
         if not path:
@@ -125,13 +143,28 @@ def sync_to_vm(vm, db: DB, store: Store, adapter_dir: str | Path | None = None, 
         except OSError as e:
             db.event("adapter", f"{site_id} has no stored source at {path}: {e}", novel_id=None)
             continue
+        out[site_id] = (source, sha256(source))
+    return out
+
+
+def digest_map(db: DB, store: Store) -> dict[str, str]:
+    """The digests `deploy/sync.sh` compares with what the guest reports holding."""
+    return {site: digest for site, (_, digest) in wanted(db, store).items()}
+
+
+def sync_to_vm(vm, db: DB, store: Store, registry: Registry = REGISTRY) -> dict[str, Any] | None:
+    """Push whatever the guest is missing or holding stale. Returns None when the VM is not configured."""
+    if vm is None:
+        return None
+    ready: dict[str, tuple[str, str]] = {}
+    for site_id, (source, digest) in wanted(db, store).items():
         if site_id not in registry:
             try:
                 registry.load_text(site_id, source)
             except AdapterRejected as e:
                 db.event("adapter", f"{site_id} refused at load, not pushed: {e.problems}", novel_id=None)
                 continue
-        want[site_id] = (source, sha256(source))
+        ready[site_id] = (source, digest)
     try:
         health = vm.healthz()
     except Exception as e:
@@ -139,14 +172,14 @@ def sync_to_vm(vm, db: DB, store: Store, adapter_dir: str | Path | None = None, 
         return {"pushed": [], "error": str(getattr(e, "reason", e))}
     have = {str(k): str(v) for k, v in dict(health.get("adapter_digests") or {}).items()}
     pushed: list[str] = []
-    for site_id, (source, digest) in want.items():
+    for site_id, (source, digest) in ready.items():
         if have.get(site_id) == digest:
             continue
         vm.push_adapter(site_id, source, digest)
         pushed.append(site_id)
     if pushed:
         db.event("adapter", f"pushed to the guest: {', '.join(pushed)}", novel_id=None)
-    return {"pushed": pushed, "wanted": sorted(want), "guest_had": sorted(have)}
+    return {"pushed": pushed, "wanted": sorted(ready), "guest_had": sorted(have)}
 
 
 def _cli(argv: list[str] | None = None) -> int:
@@ -178,8 +211,14 @@ def _cli(argv: list[str] | None = None) -> int:
         if not args.site:
             print("--site is required")
             return 2
-        quarantine(db, args.site, "operator request")
-        print(f"{args.site} quarantined; the worker will drop it from the guest on its next pass")
+        out = quarantine(db, args.site, "operator request")
+        if out["version"] is None:
+            print(f"{args.site} has no adapter installed")
+            return 1
+        if not out["changed"]:
+            print(f"{args.site}@{out['version']} was already out of service")
+            return 0
+        print(f"{args.site} quarantined; nothing is dispatched for it until an adapter is installed for it again")
         return 0
     if not args.site or not args.source:
         print("install needs --site and --source")
