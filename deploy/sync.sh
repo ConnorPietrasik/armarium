@@ -4,7 +4,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 ENV_FILE="${ARMARIUM_ENV_FILE:-$REPO/.env}"
 if [ -f "$ENV_FILE" ]; then
-  [ -r "$ENV_FILE" ] || { echo "cannot read $ENV_FILE (deploy/setup.sh makes it root:armarium 0640): run this with sudo" >&2; exit 2; }
+  [ -r "$ENV_FILE" ] || { echo "cannot read $ENV_FILE: run this with sudo" >&2; exit 2; }
   echo "  settings from $ENV_FILE"
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in [A-Za-z_]*) ;; *) continue ;; esac
@@ -20,7 +20,7 @@ for name in ARMARIUM_VM_IP ARMARIUM_SUBMIT_TOKEN ARMARIUM_DB ARMARIUM_STORE; do
   [ -n "${!name:-}" ] || { echo "$name is unset: this box does not know where its guest or its state are" >&2; exit 2; }
 done
 [ -f "$ARMARIUM_DB" ] || { echo "$ARMARIUM_DB does not exist: the service has never run here, and the" \
-  "database is its file to create (systemctl start armarium@worker), not this script's as root" >&2; exit 2; }
+  "database is its file to create (docker compose up -d armarium-worker), not this script's as root" >&2; exit 2; }
 DRY=0
 [ "${1:-}" = "--dry-run" ] && DRY=1
 

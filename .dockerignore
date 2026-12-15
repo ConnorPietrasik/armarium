@@ -1,0 +1,46 @@
+# The build context is the repository root, so this file lives at the root: that is the only place
+# docker reads it from, and the image needs app/, adapters/, static/ and agent-config/ (see
+# deploy/docker/Dockerfile — the checkout ships in the image and is installed editable).
+#
+# The two that matter most:
+#   deploy/guest/images  gigabytes of qcow2/vmlinuz/initramfs. They are build output of `make guest`
+#                       and nothing in the app reads them; sending them as context is minutes per build.
+#   .env                the edge key, the submit token and the model key. They reach the container by
+#                       compose `env_file`, never through an image layer, where they would outlive
+#                       every rotation and be readable by anyone who can `docker save`.
+
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+*.egg-info
+
+# nothing in the image runs the suite
+test
+
+# app state: on the server it is the bind-mounted /models/armarium, in dev it is in-tree
+var
+store
+*.sqlite3
+ref
+
+# guest build output and the dev guest's private key
+deploy/guest/images
+deploy/guest/guest_key
+deploy/guest/guest_key.pub
+
+# Host deployment tooling (the guest image build, the ufw helpers, the doctor's host half), run as
+# root from the checkout; no container reads it. The Dockerfile is passed by path, so the builder
+# reads it from disk rather than from the context tar.
+deploy
+
+*.log
+.update-snapshot-*

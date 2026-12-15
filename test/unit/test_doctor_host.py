@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import getpass
+import dataclasses
 import json
 import os
 
@@ -14,16 +14,18 @@ from app.doctor_host import (
     _fwd_rule_present,
     _rule_present,
     _virsh_ip,
+    check_container_mounts,
+    check_containers,
+    check_edge_reach,
     check_guest_domain,
     check_guest_image_address,
     check_guest_network,
+    check_published_bindings,
     check_state_dirs,
-    check_systemd_unit,
     check_ufw,
-    check_ui_edge_rule,
-    check_unit_state_paths,
     check_vm_boot_unit,
     check_vm_egress_rule,
+    container_uid,
     host_checks,
     shell_runner,
 )
@@ -138,33 +140,109 @@ def stub(**answers):
     return run
 
 
-# --- the unit ----------------------------------------------------------------
+# --- the containers ----------------------------------------------------------------
 
 
-def test_a_missing_unit_is_a_failure_not_a_skip():
-    """An uninstalled unit is exactly the deployment that translates nothing, so it may not pass."""
-    c = check_systemd_unit(stub(**{"list-unit-files": (0, "")}))
-    assert c.state == "fail" and "setup.sh" in c.detail
+def test_a_missing_container_is_a_failure_not_a_skip():
+    """No container at all is exactly the deployment that translates nothing, so it may not pass."""
+    c = check_containers(stub(**{"docker info": (0, "29.10.1")}))
+    assert c.state == "fail" and "docker compose up" in c.detail
 
 
-def test_an_installed_but_stopped_unit_warns_and_a_failed_one_fails():
-    run = stub(**{"list-unit-files": (0, "armarium.service enabled"), "is-active": (3, "inactive")})
-    assert check_systemd_unit(run).state == "warn"
-    run = stub(**{"list-unit-files": (0, "armarium.service enabled"), "is-active": (1, "failed")})
-    c = check_systemd_unit(run)
-    assert c.state == "fail" and "journalctl" in c.detail
+def test_an_unhealthy_container_fails_and_a_starting_one_only_warns():
+    healthy = {
+        "docker ps -a": (0, "armarium-armarium-ui-1"),
+        "docker inspect": (0, "running|healthy|unless-stopped|0"),
+    }
+    assert check_containers(stub(**healthy)).state == "ok"
+    unhealthy = dict(healthy, **{"docker inspect": (0, "running|unhealthy|unless-stopped|0")})
+    c = check_containers(stub(**unhealthy))
+    assert c.state == "fail" and "State.Health.Log" in c.detail
+    starting = dict(healthy, **{"docker inspect": (0, "running|starting|unless-stopped|0")})
+    assert check_containers(stub(**starting)).state == "warn"
+    crashed = dict(healthy, **{"docker inspect": (0, "exited|none|unless-stopped|1")})
+    c = check_containers(stub(**crashed))
+    assert c.state == "fail" and "docker logs" in c.detail
 
 
-def test_an_active_unit_is_ok_and_no_systemd_is_a_skip():
+def test_a_cleanly_stopped_container_warns_but_a_crashed_one_fails():
+    """The old unit check read `failed` and `inactive` the same way: a planned stop is not a
+    broken deployment, a non-zero exit is."""
+    healthy = {"docker ps -a": (0, "armarium-armarium-ui-1")}
+    stopped = dict(healthy, **{"docker inspect": (0, "exited|none|unless-stopped|0")})
+    c = check_containers(stub(**stopped))
+    assert c.state == "warn" and "docker compose up -d" in c.detail, c.detail
+
+
+def test_one_dead_role_is_a_failed_check_even_when_another_is_only_starting():
+    """The severity is the worst of the roles, not the last one read."""
+
+    def run(argv):
+        cmd = " ".join(argv)
+        if "docker ps -a" in cmd:
+            service = next(a.split("=", 2)[-1] for a in argv if "com.docker.compose.service=" in a)
+            return (
+                0,
+                {
+                    "armarium-ui": "armarium-armarium-ui-1",
+                    "armarium-submit": "armarium-armarium-submit-1",
+                    "armarium-worker": "armarium-armarium-worker-1",
+                }.get(service, ""),
+            )
+        if "docker inspect" in cmd:
+            return (
+                0,
+                {
+                    "armarium-armarium-ui-1": "exited|none|unless-stopped|1",
+                    "armarium-armarium-submit-1": "running|starting|unless-stopped|0",
+                    "armarium-armarium-worker-1": "running|healthy|unless-stopped|0",
+                }.get(argv[-1], "running|healthy|unless-stopped|0"),
+            )
+        return (-1, "absent")
+
+    c = check_containers(run)
+    assert c.state == "fail", c.detail
+    assert "ui is exited" in c.detail and "submit is running, health starting" in c.detail
+
+
+def test_the_running_container_is_the_one_inspected_when_a_recreate_window_has_two():
+    """Both the old (stopped) and the new (starting) container match the label filter at once;
+    callers must get the live one, not whichever docker listed first."""
+    from app.doctor_host import _docker_containers
+
+    def run(argv):
+        assert "--format" in argv
+        return (
+            0,
+            "armarium-armarium-ui-1\texited\t2026-06-12 09:00:00 +0000 UTC\n"
+            "armarium-armarium-ui-2\trunning\t2026-06-12 09:05:00 +0000 UTC\n",
+        )
+
+    assert _docker_containers(run, "armarium-ui") == ["armarium-armarium-ui-2", "armarium-armarium-ui-1"]
+
+    def only_stopped(argv):
+        return (0, "old-1\texited\t2026-06-12 09:00:00 +0000 UTC")
+
+    assert _docker_containers(only_stopped, "armarium-ui") == ["old-1"], "a stopped container is still reportable"
+
+
+def test_a_container_with_no_healthcheck_warns_because_nothing_would_notice():
+    """The panel counts a healthcheck-less container as healthy, so silence is not evidence."""
     run = stub(
         **{
-            "list-unit-files": (0, "armarium.service enabled"),
-            "is-active": (0, "active"),
-            "show": (0, "Mon 2026-12-08 21:00:00 CET\narmarium"),
+            "docker ps -a": (0, "armarium-armarium-worker-1"),
+            "docker inspect": (0, "running|none|unless-stopped|0"),
         }
     )
-    assert check_systemd_unit(run).state == "ok"
-    assert check_systemd_unit(stub()).state == "skip", "a laptop has no systemctl"
+    c = check_containers(run)
+    assert c.state == "warn" and "healthcheck" in c.detail
+
+
+def test_no_docker_at_all_is_a_skip():
+    """A laptop with no daemon is not a failed deployment, but a box with docker and no container is."""
+    assert check_containers(stub()).state == "skip", "a laptop has no docker"
+    stopped = stub(**{"docker info": (1, "Cannot connect to the Docker daemon")})
+    assert check_containers(stopped).state == "skip", "a stopped daemon is not a failed deployment either"
 
 
 # --- the guest and its network -----------------------------------------------
@@ -237,31 +315,29 @@ def test_the_ip_regex_survives_both_quote_styles():
 def test_both_ufw_printings_are_recognised():
     for shape in (UFW_WITH_RULES, UFW_BARE_PORT_RULES):
         run = stub(**{"ufw status": (0, shape), "net-dumpxml": (0, NET_XML)})
-        checks = check_ufw(run, submit_port=8791)
-        assert [c.state for c in checks] == ["ok", "ok", "ok"], [c.detail for c in checks]
+        checks = check_ufw(run)
+        assert [c.state for c in checks] == ["ok", "ok"], [c.detail for c in checks]
 
 
-def test_a_missing_rule_fails_and_names_the_port():
+def test_a_missing_dns_rule_fails_and_names_the_interface():
     run = stub(**{"ufw status": (0, UFW_WITHOUT_RULES), "net-dumpxml": (0, NET_XML)})
-    dns, submit = check_ufw(run, submit_port=8791)[0], check_ufw(run, submit_port=8791)[-1]
-    assert dns.state == "fail" and "virbr0" in dns.detail
-    assert submit.state == "fail" and "8791" in submit.detail
+    dns = check_ufw(run)
+    assert [c.state for c in dns] == ["fail", "fail"] and all("virbr0" in c.detail for c in dns)
 
 
 def test_a_rule_on_the_wrong_interface_or_the_wrong_protocol_is_no_rule():
     run = stub(**{"ufw status": (0, UFW_HALF_A_RULE), "net-dumpxml": (0, NET_XML)})
-    tcp, udp, submit = check_ufw(run, submit_port=8791)
+    tcp, udp = check_ufw(run)
     assert tcp.state == "fail", "53/tcp with no `on virbr0` is a rule for traffic that never arrives this way"
     assert udp.state == "ok"
-    assert submit.state == "fail"
 
 
 def test_an_inactive_firewall_and_an_unreadable_one_are_not_failures():
     off = stub(**{"ufw status": (0, "Status: inactive")})
-    assert [c.state for c in check_ufw(off, submit_port=8791)] == ["warn", "warn"]
+    assert [c.state for c in check_ufw(off)] == ["warn"]
     root = stub(**{"ufw status": (1, "ERROR: You need to be root to run this script")})
-    assert all(c.state == "skip" for c in check_ufw(root, submit_port=8791))
-    assert all(c.state == "skip" for c in check_ufw(stub(), submit_port=8791))
+    assert all(c.state == "skip" for c in check_ufw(root))
+    assert all(c.state == "skip" for c in check_ufw(stub()))
 
 
 def test_a_rule_is_matched_by_port_and_interface_not_by_line_shape():
@@ -289,18 +365,19 @@ def test_a_rule_is_matched_by_port_and_interface_not_by_line_shape():
     ), "a comment is prose somebody typed; the destination is matched in the To column"
 
 
-def test_both_real_printings_pass_the_firewall_checks():
+def test_both_real_printings_pass_the_dns_checks():
     for shape in (UFW_PLAIN_STATUS, UFW_VERBOSE_STATUS):
         run = stub(**{"ufw status": (0, shape), "net-dumpxml": (0, NET_XML)})
-        checks = check_ufw(run, submit_port=8791)
-        assert [c.name for c in checks] == ["ufw_guest_dns", "ufw_guest_dns", "ufw_submit_port"]
-        assert [c.state for c in checks] == ["ok", "ok", "ok"], [c.detail for c in checks]
+        checks = check_ufw(run)
+        assert [c.name for c in checks] == ["ufw_guest_dns", "ufw_guest_dns"]
+        assert [c.state for c in checks] == ["ok", "ok"], [c.detail for c in checks]
 
 
-def test_a_route_allow_rule_answers_none_of_the_three_questions():
+def test_a_route_allow_rule_answers_none_of_the_questions_it_is_asked():
+    """A FWD rule is not an INPUT rule: it says nothing about the guest reaching the host's resolver."""
     run = stub(**{"ufw status": (0, UFW_ROUTE_ALLOW_ONLY), "net-dumpxml": (0, NET_XML)})
-    checks = check_ufw(run, submit_port=8791)
-    assert [c.state for c in checks] == ["fail", "fail", "fail"], [c.detail for c in checks]
+    checks = check_ufw(run)
+    assert [c.state for c in checks] == ["fail", "fail"], [c.detail for c in checks]
 
 
 def test_the_shell_helper_and_the_doctor_answer_the_firewall_the_same_way():
@@ -349,82 +426,120 @@ def test_the_shell_helper_and_the_doctor_answer_the_firewall_the_same_way():
             )
 
 
-def test_the_edge_container_needs_its_own_ingress_rule_and_nothing_wrote_it():
-    cfg = Config(bind="172.18.0.1", port=8790, edge_subnet="172.18.0.0/16", edge_key="k" * 40)
-    shape = "ok"
+def test_the_app_has_to_be_on_the_edge_network_for_traefik_to_find_it():
+    """Not a firewall question any more: both are containers on one bridge, so it is membership."""
+    cfg = Config(bind="0.0.0.0", port=8790, edge_subnet="172.18.0.0/16", edge_key="k" * 40)
 
-    def run(argv):
+    def run(argv, attached="edge ", subnet="172.18.0.0/16\n"):
         cmd = " ".join(argv)
+        if "docker ps -a" in cmd:
+            return 0, "armarium-armarium-ui-1"
+        if "NetworkSettings.Networks" in cmd:
+            return 0, attached
         if "docker network inspect" in cmd:
-            return 0, "172.18.0.0/16\n"
-        if "ufw status" in cmd:
-            return 0, {"ok": UFW_EDGE_RULE, "stale": UFW_EDGE_RULE_STALE, "wide": UFW_EDGE_RULE_WIDE}[shape]
-        return (-1, f"{argv[0]} is not installed here")
+            return 0, subnet
+        return (-1, "absent")
 
-    for shape, state, needle in (
-        ("ok", "ok", "172.18.0.0/16"),
-        ("stale", "fail", "not the edge segment"),
-        ("wide", "fail", "Anywhere"),
-    ):
-        out = check_ui_edge_rule(run, cfg)
-        assert out.state == state, (shape, out.detail)
-        assert needle in out.detail, (shape, out.detail)
+    out = check_edge_reach(run, cfg)
+    assert out.state == "ok" and "armarium-ui" in out.detail, out.detail
+
+    elsewhere = check_edge_reach(lambda argv: run(argv, attached="bridge "), cfg)
+    assert elsewhere.state == "fail" and "edge" in elsewhere.detail, elsewhere.detail
+
+    assert check_edge_reach(stub(), cfg).state == "skip", "no container: nothing to ask"
 
 
-def test_the_edge_rule_is_not_asked_of_a_box_that_refuses_the_edge_by_binding_loopback():
-    out = check_ui_edge_rule(lambda argv: (0, UFW_EDGE_RULE), Config(bind="127.0.0.1", port=8790))
-    assert out.state == "skip", out.detail
-    assert "the app binds 127.0.0.1" in out.detail and "the bind, not the firewall" in out.detail
-
-    out = check_ui_edge_rule(
-        lambda argv: (1, "ERROR: could not run iptables: run me as root"),
-        Config(bind="172.18.0.1", port=8790, edge_subnet="172.18.0.0/16", edge_key="k" * 40),
-    )
-    assert out.state == "skip" and "root" in out.detail, out.detail
-
-    out = check_ui_edge_rule(
-        lambda argv: (0, "Status: inactive"),
-        Config(bind="172.18.0.1", port=8790, edge_subnet="172.18.0.0/16", edge_key="k" * 40),
-    )
-    assert out.state == "warn" and "inactive" in out.detail, out.detail
-
-
-def test_the_edge_range_comes_from_docker_when_docker_answers_and_from_the_env_when_it_does_not():
-    cfg = Config(bind="172.18.0.1", port=8790, edge_subnet="172.17.0.0/16", edge_key="k" * 40)
+def test_the_edge_range_is_reported_from_docker_not_from_the_env_that_may_disagree():
+    """The committed ARMARIUM_EDGE_SUBNET default is wrong on a real box, so docker is asked first."""
+    cfg = Config(bind="0.0.0.0", port=8790, edge_subnet="172.17.0.0/16", edge_key="k" * 40)
     seen: list[str] = []
 
     def run(argv):
         cmd = " ".join(argv)
         seen.append(cmd)
+        if "docker ps -a" in cmd:
+            return 0, "armarium-armarium-ui-1"
+        if "NetworkSettings.Networks" in cmd:
+            return 0, "edge "
         if "docker network inspect" in cmd:
             return 0, "172.18.0.0/16\n"
-        return (0, UFW_EDGE_RULE) if "ufw status" in cmd else (-1, "absent")
+        return (-1, "absent")
 
-    out = check_ui_edge_rule(run, cfg)
-    assert out.state == "ok", out.detail
-    assert "the live 'edge' network" in out.detail, out.detail
+    out = check_edge_reach(run, cfg)
+    assert out.state == "ok" and "172.18.0.0/16" in out.detail, out.detail
     assert not any("172.17.0.0/16" in c for c in seen), "the env range must not be consulted at all"
 
-    def no_docker(argv):
+
+def test_the_submit_port_is_published_to_the_address_the_guest_posts_back_to():
+    """Docker's DNAT decides this, not ufw, so the binding is what has to be asserted."""
+    cfg = Config(
+        bind="0.0.0.0",
+        port=8790,
+        submit_port=8791,
+        submit_host="192.168.122.1",
+        vm_ip="192.168.122.91",
+    )
+
+    def run(argv, submit="8791/tcp -> 192.168.122.1:8791", ui=""):
         cmd = " ".join(argv)
-        if "docker network inspect" in cmd:
-            return 1, "Error: No such network: edge"
-        return (0, UFW_EDGE_RULE_STALE) if "ufw status" in cmd else (-1, "absent")
+        if "docker ps -a" in cmd:
+            return 0, "armarium-armarium-submit-1" if "armarium-submit" in cmd else "armarium-armarium-ui-1"
+        if "docker port" in cmd:
+            return 0, ui if "armarium-ui" in cmd else submit
+        return (-1, "absent")
 
-    env_only = Config(bind="172.18.0.1", port=8790, edge_subnet="172.19.0.0/16", edge_key="k" * 40)
-    out = check_ui_edge_rule(no_docker, env_only)
-    assert out.state == "fail", out.detail
-    assert "ARMARIUM_EDGE_SUBNET" in out.detail, out.detail
+    ok = check_published_bindings(run, cfg)
+    assert ok.state == "ok", ok.detail
 
-    blind = Config(bind="172.18.0.1", port=8790, edge_subnet="", edge_key="k" * 40)
-    out = check_ui_edge_rule(no_docker, blind)
-    assert out.state == "skip" and "no edge range" in out.detail, out.detail
+    wide = check_published_bindings(lambda a: run(a, submit="8791/tcp -> 0.0.0.0:8791"), cfg)
+    assert wide.state == "fail" and "every interface" in wide.detail, wide.detail
+
+    loopback = check_published_bindings(lambda a: run(a, submit="8791/tcp -> 127.0.0.1:8791"), cfg)
+    assert loopback.state == "fail" and "the guest itself" in loopback.detail, loopback.detail
+
+    other = check_published_bindings(lambda a: run(a, submit="8791/tcp -> 192.168.122.9:8791"), cfg)
+    assert other.state == "fail" and "192.168.122.1" in other.detail, other.detail
+
+    nowhere = check_published_bindings(lambda a: run(a, submit=""), cfg)
+    assert nowhere.state == "fail" and "post back to" in nowhere.detail, nowhere.detail
+
+    unpublished_ui = check_published_bindings(lambda a: run(a, ui=""), cfg)
+    assert unpublished_ui.state == "ok", unpublished_ui.detail
+    leaky = check_published_bindings(lambda a: run(a, ui="8790/tcp -> 0.0.0.0:8790"), cfg)
+    assert leaky.state == "fail" and "widens it" in leaky.detail, leaky.detail
+
+    # With no submit address the app can name, the comparison cannot be made — the check must say
+    # so, not pass a binding it has no way to confirm.
+    blind = Config(bind="0.0.0.0", port=8790, submit_port=8791, submit_host="", vm_ip="192.168.122.91")
+    published = check_published_bindings(lambda a: run(a, submit="8791/tcp -> 1.2.3.4:8791", ui=""), blind)
+    assert published.state == "fail" and "cannot build a submit URL" in published.detail, published.detail
+
+
+def test_no_publish_is_fine_until_a_guest_needs_to_post_home():
+    cfg = Config(bind="0.0.0.0", port=8790, submit_port=8791, submit_host="192.168.122.1", vm_ip="")
+
+    def run(argv, submit=""):
+        cmd = " ".join(argv)
+        if "docker ps -a" in cmd:
+            return 0, "armarium-armarium-submit-1" if "armarium-submit" in cmd else "armarium-armarium-ui-1"
+        if "docker port" in cmd:
+            return 0, submit if "armarium-submit" in cmd else ""
+        return 0, ""
+
+    out = check_published_bindings(run, cfg)
+    assert out.state == "skip", out.detail
+    # A loopback submit publish is only a failure when a guest is expected to post home: the dev
+    # box with no VM_IP is in the state .env.example documents.
+    dev = check_published_bindings(lambda a: run(a, submit="8791/tcp -> 127.0.0.1:8791"), cfg)
+    assert dev.state != "fail" and "loopback only" in dev.detail, dev.detail
+    # A stack that is not running at all is check_containers' failure to report, not a binding here.
+    assert check_published_bindings(stub(), cfg).state == "skip"
 
 
 # --- who owns the state ------------------------------------------------------
 
 
-def test_state_directories_are_checked_for_the_user_they_are_written_by(tmp_path):
+def test_state_directories_are_checked_for_the_uid_the_containers_run_as(tmp_path):
     cfg = Config(
         db_path=str(tmp_path / "state" / "armarium.sqlite3"),
         store_root=str(tmp_path / "store"),
@@ -433,61 +548,94 @@ def test_state_directories_are_checked_for_the_user_they_are_written_by(tmp_path
     )
     for d in (tmp_path / "state", tmp_path / "store", tmp_path / "adapters", tmp_path / "library"):
         d.mkdir()
-    me = getpass.getuser()
-    assert check_state_dirs(cfg, user=me).state == "ok"
-    assert check_state_dirs(cfg, user="nobody-here").state == "warn"
+    me = os.getuid()
+    assert check_state_dirs(cfg, uid=me).state == "ok"
+    assert check_state_dirs(cfg, uid=me + 1).state == "warn"
     os.chmod(tmp_path / "store", 0o757)
-    assert "world-writable" in check_state_dirs(cfg, user=me).detail
+    assert "world-writable" in check_state_dirs(cfg, uid=me).detail
     (tmp_path / "library").rmdir()
-    assert "missing" in check_state_dirs(cfg, user=me).detail
+    assert "missing" in check_state_dirs(cfg, uid=me).detail
+
+
+def test_state_ownership_is_not_guessed_when_no_container_is_running(tmp_path):
+    """The uid comes from the running container; without one there is nothing to compare against."""
+    cfg = Config(db_path=str(tmp_path / "a.sqlite3"), store_root=str(tmp_path))
+    assert check_state_dirs(cfg).state == "skip"
+    assert container_uid(stub()) is None
+
+
+def test_the_uid_is_read_from_the_container_and_not_from_a_default(tmp_path):
+    """A wrong default here reads as "no container" and silently skips the ownership check."""
+
+    def run(argv):
+        cmd = " ".join(argv)
+        if "docker ps -a" in cmd:
+            assert "armarium-worker" in cmd, f"the service label must be the service name, got {cmd}"
+            return 0, "armarium-armarium-worker-1"
+        if ".Config.User" in cmd:
+            return 0, "10001:10001"
+        return (-1, "absent")
+
+    assert container_uid(run) == 10001
+    cfg = Config(db_path=str(tmp_path / "a.sqlite3"), store_root=str(tmp_path))
+    (tmp_path / "store").mkdir()
+    assert check_state_dirs(cfg, uid=os.getuid()).state == "ok"
+    assert check_state_dirs(cfg, uid=10001).state == "warn"
 
 
 def test_state_ownership_is_skipped_without_configuration():
     assert check_state_dirs(Config()).state == "skip"
 
 
-# --- what the unit grants ------------------------------------------------------
+# --- what the container mounts ------------------------------------------------
 
 
-def _state_cfg(tmp_path, **kw) -> Config:
+def _mounted_cfg() -> Config:
+    """Production-shaped paths: everything the app writes lives under one prefix."""
     return Config(
-        db_path=str(tmp_path / "state" / "armarium.sqlite3"),
-        store_root=str(tmp_path / "store"),
-        adapter_dir=str(tmp_path / "adapters"),
-        library_root=str(tmp_path / "library"),
-        **kw,
+        db_path="/models/armarium/store/armarium.sqlite3",
+        store_root="/models/armarium/store",
+        adapter_dir="/models/armarium/adapters",
+        library_root="/models/armarium/library",
     )
 
 
-def test_a_unit_that_cannot_write_its_own_state_is_a_failure(tmp_path):
-    cfg = _state_cfg(tmp_path)
-    run = stub(
-        **{
-            "is-active": (0, "active"),
-            "show": (0, f"ReadWritePaths=/opt/armarium-repo/var {tmp_path}/store\nProtectSystem=strict\n"),
-        }
-    )
-    c = check_unit_state_paths(run, cfg)
+def _mount_runner(mounts: str):
+    def run(argv):
+        cmd = " ".join(argv)
+        if "docker ps -a" in cmd:
+            return 0, "armarium-armarium-worker-1"
+        if ".Mounts" in cmd:
+            return 0, mounts
+        return (-1, "absent")
+
+    return run
+
+
+def test_a_container_that_cannot_write_its_own_state_is_a_failure():
+    """The image is read-only, so an unmounted state path fails at the first chapter, not at start-up."""
+    c = check_container_mounts(_mount_runner(""), _mounted_cfg())
     assert c.state == "fail", c.detail
-    assert "adapters" in c.detail and "library" in c.detail and "setup.sh" in c.detail
+    assert "adapters" in c.detail and "library" in c.detail, c.detail
 
-    whole = stub(
-        **{
-            "is-active": (0, "active"),
-            "show": (0, f"ReadWritePaths=/opt/armarium-repo/var {tmp_path}\nProtectSystem=strict\n"),
-        }
-    )
-    assert check_unit_state_paths(whole, cfg).state == "ok", check_unit_state_paths(whole, cfg).detail
+    narrow = _mount_runner("bind|/srv/armarium/store|/models/armarium/store\n")
+    c = check_container_mounts(narrow, _mounted_cfg())
+    assert c.state == "fail" and "adapters" in c.detail, c.detail
+
+    whole = _mount_runner("bind|/srv/armarium|/models/armarium\n")
+    c = check_container_mounts(whole, _mounted_cfg())
+    assert c.state == "ok", c.detail
+
+    # An unset ARMARIUM_ADAPTER_DIR is the app's default, var/adapters under the read-only checkout:
+    # no mount can cover it, and the check must say so rather than skip the path.
+    bare = dataclasses.replace(_mounted_cfg(), adapter_dir="")
+    c = check_container_mounts(whole, bare)
+    assert c.state == "fail" and "var/adapters" in c.detail, c.detail
 
 
-def test_a_unit_without_the_sandbox_or_without_systemd_does_not_fail_a_deployment(tmp_path):
-    cfg = _state_cfg(tmp_path)
-    loose = stub(**{"is-active": (0, "active"), "show": (0, "ProtectSystem=no\n")})
-    assert check_unit_state_paths(loose, cfg).state == "ok"
-    assert check_unit_state_paths(stub(), cfg).state == "skip"
-    stopped = stub(**{"is-active": (3, "inactive")})
-    assert check_unit_state_paths(stopped, cfg).state == "skip"
-    assert check_unit_state_paths(stub(**{"is-active": (0, "active")}), Config()).state == "skip"
+def test_mounts_are_not_asked_of_a_box_with_no_container_and_no_configuration():
+    assert check_container_mounts(stub(), _mounted_cfg()).state == "skip"
+    assert check_container_mounts(_mount_runner("bind|/a|/b\n"), Config()).state == "skip"
 
 
 # --- the queue loop's heartbeat ----------------------------------------------
@@ -563,10 +711,12 @@ def test_the_host_section_reports_every_check_and_never_raises(tmp_path):
     cfg = Config(db_path=str(tmp_path / "db.sqlite3"), store_root=str(tmp_path / "store"))
     checks = host_checks(cfg, run=stub())
     names = [c.name for c in checks]
-    assert {"systemd_unit", "guest_domain", "guest_network", "ufw_guest_dns", "ufw_submit_port"} <= set(names)
+    assert {"containers", "guest_domain", "guest_network", "ufw_guest_dns", "edge_reach", "published_bindings", "container_mounts"} <= set(
+        names
+    )
     for c in checks:
         assert c.state in ("ok", "warn", "fail", "skip")
-    assert host_checks(cfg, run=shell_runner)[0].name == "systemd_unit"
+    assert host_checks(cfg, run=shell_runner)[0].name == "containers"
 
 
 # --- the one rule that lets the guest reach the internet ----------------------
@@ -640,7 +790,7 @@ def test_the_guest_is_started_again_after_a_reboot():
 
 
 def test_the_database_file_is_checked_and_not_only_its_directory(tmp_path):
-    me = getpass.getuser()
+    me = os.getuid()
     cfg = Config(
         db_path=str(tmp_path / "armarium.sqlite3"),
         store_root=str(tmp_path / "store"),
@@ -650,9 +800,9 @@ def test_the_database_file_is_checked_and_not_only_its_directory(tmp_path):
     (tmp_path / "adapters").mkdir()
     db_file = tmp_path / "armarium.sqlite3"
     db_file.write_text("x", encoding="utf-8")
-    assert check_state_dirs(cfg, user=me).state == "ok"
+    assert check_state_dirs(cfg, uid=me).state == "ok"
     db_file.chmod(0o666)
-    got = check_state_dirs(cfg, user=me)
+    got = check_state_dirs(cfg, uid=me)
     assert got.state != "ok" and "armarium.sqlite3" in got.detail
 
 
@@ -669,7 +819,7 @@ def test_the_doctor_does_not_create_the_database_it_is_only_asked_about(tmp_path
         '"not yet" is the state a fresh install is in when the doctor is first run, so it is said '
         "and not failed — but it is never silently fixed by creating the file as the wrong user"
     )
-    assert "systemctl start" in missing.detail
+    assert "docker compose up" in missing.detail
     assert not (tmp_path / "armarium.sqlite3").exists(), "the doctor created the database the service owns"
     assert db.conn.execute("select 1").fetchone()[0] == 1, "the other checks still get a database"
 
@@ -709,22 +859,22 @@ def test_a_submit_rule_for_another_address_is_not_this_submit_rule():
     assert _rule_present(UFW_SUBMIT_HOSTGWAY.splitlines(), 8791, "virbr0", "tcp", "172.17.0.1")
 
 
-def test_ufw_submit_port_is_asked_about_the_address_the_app_will_use():
-    """`host_checks` passes the derived submit host down, or the check answers a question nobody asked."""
-    cfg = Config(bind="172.17.0.1", submit_port=8791, vm_ip="192.168.122.91")
-    run = stub(**{"ufw status": (0, UFW_SUBMIT_VIRBR0_GATEWAY), "ufw status verbose": (0, "")})
-    names = {
-        c.name: c
-        for c in check_ufw(
-            run,
-            submit_port=cfg.submit_port,
-            submit_dest=cfg.submit_url()[0].split("://", 1)[-1].rsplit(":", 1)[0],
-        )
-    }
-    assert names["ufw_submit_port"].state == "fail"
-    assert "172.17.0.1" in names["ufw_submit_port"].detail
-    bound = check_ufw(run, submit_port=cfg.submit_port, submit_dest="192.168.122.1")
-    assert {c.name: c.state for c in bound}["ufw_submit_port"] == "ok"
+def test_the_submit_binding_is_judged_against_the_address_the_app_will_use():
+    """The ufw rule that used to stand in for this is gone; the question it asked is still asked."""
+    cfg = Config(bind="0.0.0.0", submit_port=8791, submit_host="192.168.122.1", vm_ip="192.168.122.91")
+
+    def run(argv, published):
+        cmd = " ".join(argv)
+        if "docker ps -a" in cmd:
+            return 0, "armarium-armarium-submit-1" if "armarium-submit" in cmd else "armarium-armarium-ui-1"
+        if "docker port" in cmd:
+            return 0, published if "armarium-ui" not in cmd else ""
+        return (-1, "absent")
+
+    wrong = check_published_bindings(lambda a: run(a, "8791/tcp -> 172.17.0.1:8791"), cfg)
+    assert wrong.state == "fail" and "192.168.122.1" in wrong.detail, wrong.detail
+    right = check_published_bindings(lambda a: run(a, "8791/tcp -> 192.168.122.1:8791"), cfg)
+    assert right.state == "ok", right.detail
 
 
 def test_the_manifest_is_found_in_the_checkout_and_not_beside_the_env_file(tmp_path):

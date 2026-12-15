@@ -47,8 +47,8 @@ def build(cfg: Config) -> tuple[DB, Store, VMClient | None, str]:
     return db, store, vm, submit_url
 
 
-# The join budget on the way out: inside the unit's TimeoutStopSec=180, so a loop that cannot
-# finish its job in hand is named in the log before systemd pulls the plug.
+# The join budget on the way out: inside the container's stop_grace_period=180s, so a loop that cannot
+# finish its job in hand is named in the log before the plug is pulled.
 STOP_JOIN_S = 150.0
 # A registration whose `at` froze is pruned; a live process re-says its plan well inside that window.
 PLAN_RENEW_S = 60.0
@@ -134,7 +134,7 @@ def serve_loops(cfg: Config, db: DB, store: Store, vm, submit_url: str, purpose:
     while not halt.wait(PLAN_RENEW_S):
         record_plan(db, identity(), runs)
     # A loop between jobs stops at once; one inside a job stops when the job ends. The join budget
-    # fits the unit's TimeoutStopSec, and a loop still working past it is named in the event log:
+    # fits the container's stop_grace_period, and a loop still working past it is named in the event log:
     # its claim goes back to the queue on the stale sweep, not silently.
     deadline = time.monotonic() + STOP_JOIN_S
     for worker, _, thread in loops:
@@ -144,8 +144,8 @@ def serve_loops(cfg: Config, db: DB, store: Store, vm, submit_url: str, purpose:
                 "worker",
                 f"{worker.name} was still inside a job at shutdown; the stale sweep will give its job back",
             )
-    # A loop that died already said so in the event log; leave with a non-zero status so
-    # `systemctl status` does not read a crash as a clean stop. A crashed process keeps its plan:
+    # A loop that died already said so in the event log; leave with a non-zero status so a crash
+    # never reads as a clean stop. A crashed process keeps its plan:
     # its loops are still expected, which is how the doctor keeps reporting it.
     if not crashed.is_set():
         drop_plan(db, identity())

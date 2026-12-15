@@ -170,7 +170,7 @@ def test_a_garbled_plan_is_pruned_at_once(db, store):
 
 def test_a_loop_asked_to_stop_claims_no_more_work(db, store):
     """`ask_to_stop` has to hold for the rest of the tick, or a shutdown that arrives mid-tick still
-    starts up to `max_jobs` more jobs — one of which can outlast the unit's stop window."""
+    starts up to `max_jobs` more jobs — one of which can outlast the container's stop window."""
     for _ in range(6):
         _job(db, state="ready")
     seen: list[int] = []

@@ -1,0 +1,162 @@
+# Armarium: one image, three roles. `ui` (the panel and the API), `submit` (the machine listener the
+# scraper VM posts home to) and `worker` (the queue loops).
+#
+# This file sits at the repository root on purpose, not under deploy/: compose resolves `env_file`,
+# `build.context` and the interpolation `.env` relative to the *project directory*, which defaults to
+# the directory holding the compose file. From here those are the checkout root, which is what the
+# image needs as its build context and what holds the operator's `.env`. Under deploy/ every one of
+# the three would need `../../`, and the one that matters — `.env` for interpolation — is not
+# overridable by flag.
+#
+# Network `edge` is the Portcullis stack's external network: Traefik is file-provider only and reads
+# no docker labels, so the route lives in the panel repo and points at the service name below.
+
+# Pinned, because compose would otherwise take the project name from the checkout's directory name
+# (lowercased): "Armarium" in a dev clone and "armarium-repo" in /opt would give the same stack two
+# sets of container names.
+name: armarium
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# One minute, not the panel's two: the worker's threshold is HEARTBEAT_KEEP_S = 120s and a check
+# interval equal to the threshold reads a healthy loop as dead half the time.
+x-healthcheck: &healthcheck-opts
+  interval: 1m
+  timeout: 10s
+  retries: 3
+  start_period: 1m
+
+x-app: &app
+  image: armarium:${ARMARIUM_IMAGE_TAG:?set ARMARIUM_IMAGE_TAG in .env (the checkout's git short sha)}
+  restart: unless-stopped
+  # The app spawns children (the adapter-check child in app/guest_evidence.py); without an init it
+  # has nothing to reap them if it dies mid-spawn.
+  init: true
+  # 180s, the window the systemd unit this replaces gave it (TimeoutStopSec=180) and that
+  # app/main.py's STOP_JOIN_S = 150 is sized inside: a loop between jobs stops at once, one inside a
+  # job stops when the job ends. Compose defaults to 10s, which SIGKILLs a worker mid-chapter — the
+  # exact failure that window exists to prevent. Do not shorten this.
+  stop_grace_period: 180s
+  logging: *logging
+  # Numeric, because the image has no /etc/passwd entry for the app: setup.sh owns the uid and
+  # chowns the state directories to it. Same shape as the panel's searxng and GPU services.
+  user: "${ARMARIUM_UID:?}:${ARMARIUM_GID:?}"
+  # Pinned here rather than inherited, because "what address to bind" is a property of the container
+  # and not of the operator's host-shaped .env. A .env written for a host process names an address on
+  # the host (the virbr0 or docker0 address); inside a container that address does not exist, the
+  # listener binds nothing reachable, and the failure is silent in the worst direction: the
+  # healthcheck probes 127.0.0.1 *inside* the container and passes, while Traefik and the published
+  # port both find nothing. `environment` outranks `env_file`, so this wins over whatever .env says.
+  # Consequence, intended: with no ARMARIUM_EDGE_KEY the app refuses a wildcard bind and exits, so
+  # the stack cannot come up as an unauthenticated listener on a shared network.
+  environment:
+    ARMARIUM_BIND: "0.0.0.0"
+  # The whole .env, exactly as the systemd unit's EnvironmentFile= did. app/env.py reads the
+  # environment as a first-class source; the host-wiring names in it (ARMARIUM_PANEL_ENV,
+  # ARMARIUM_REPO_ENV, ARMARIUM_TRAEFIK_DYNAMIC) point at paths that do not exist in here, and the
+  # doctor's edge_key check already reports a missing file as skip rather than failing.
+  env_file: [.env]
+  # What ProtectSystem=strict, NoNewPrivileges and PrivateTmp gave the unit.
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  volumes:
+    # ARMARIUM_STORE_PREFIX=/models and the doctor fails if the store resolves elsewhere, so the
+    # path has to be the same on both sides. The DB, the store, the library and the adapter dir all
+    # live under it.
+    - /models/armarium:/models/armarium
+
+services:
+  armarium-ui:
+    <<: *app
+    command: ["python", "-m", "app.main", "--role", "ui"]
+    # Only the UI is on the edge network: Traefik dials it by service name there. submit and worker
+    # stay on the project's default network — nothing on the edge needs to reach them.
+    networks: [edge]
+    # Only this service builds: all three share one image, and `docker compose build` runs one build
+    # per service that has a build section — three in parallel race on the same tag and compose exits 1.
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile
+    ports:
+      # Loopback only. Traefik reaches this container over `edge` by name and needs no published
+      # port; this one exists for the host-side doctor's edge probe, deploy/update.sh's /healthz
+      # poll and panel-do's armarium-status, all of which probe from the host. It exposes /healthz
+      # — the one route the edge gate exempts — to local processes, and nothing else.
+      - "127.0.0.1:${ARMARIUM_PORT:-8790}:${ARMARIUM_PORT:-8790}"
+    labels:
+      - panel.manage=Armarium UI
+      - panel.category=Novels
+    healthcheck:
+      <<: *healthcheck-opts
+      # python:3.14-slim ships neither curl nor wget, so every probe here is python.
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request;urllib.request.urlopen('http://127.0.0.1:${ARMARIUM_PORT:-8790}/healthz',timeout=5)",
+        ]
+
+  armarium-submit:
+    <<: *app
+    command: ["python", "-m", "app.main", "--role", "submit"]
+    ports:
+      # Bound to ARMARIUM_SUBMIT_HOST and to nothing else — the same value the app hands the guest to
+      # post back to, so compose refuses to start rather than letting the two disagree. A bare
+      # "8791:8791" would bind every host interface including the public one.
+      #
+      # Docker programs published-port DNAT in nat/PREROUTING, before ufw's INPUT chain, so no
+      # firewall rule decides this port's exposure — the binding address does. And this service is
+      # not on the edge network: only the guest's segment can reach it. Verified on docker 29.10.1
+      # with ufw active. app/doctor_host.py asserts the binding, not the rule.
+      #
+      # Changing this value means rebuilding the guest: it is baked into the image.
+      - "${ARMARIUM_SUBMIT_HOST:?set ARMARIUM_SUBMIT_HOST in .env (the virbr0 address the guest posts back to)}:${ARMARIUM_SUBMIT_PORT:-8791}:${ARMARIUM_SUBMIT_PORT:-8791}"
+    labels:
+      - panel.manage=Armarium submit
+      - panel.category=Novels
+    healthcheck:
+      <<: *healthcheck-opts
+      # The probe names the token variable rather than holding the value: the test command is
+      # readable via the docker API. Any answer below 500 means the listener is up — with no token
+      # configured it answers 403 by design, which is a running app, not a broken one.
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import http.client,os;c=http.client.HTTPConnection('127.0.0.1:${ARMARIUM_SUBMIT_PORT:-8791}',timeout=5);c.request('GET','/machine/healthz',headers={'Authorization':'Bearer '+os.environ.get('ARMARIUM_SUBMIT_TOKEN','')});r=c.getresponse();r.read();raise SystemExit(0 if r.status<500 else 1)",
+        ]
+
+  armarium-worker:
+    <<: *app
+    command: ["python", "-m", "app.main", "--role", "worker"]
+    # No ports at all: the loops only dispatch and post back.
+    labels:
+      - panel.manage=Armarium worker
+      - panel.category=Novels
+    healthcheck:
+      <<: *healthcheck-opts
+      # The loops have no listener, so there is nothing HTTP to probe: ask the database whether any
+      # loop is beating, with the app's own threshold rather than a second definition of "stale".
+      # This owns "is anything alive"; app/doctor.py's worker_loop still owns "is every CONFIGURED
+      # loop alive", which this deliberately does not try to be. A container with no healthcheck
+      # counts as healthy to the panel's update gate, which is why this exists at all.
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os,sys;from app.db import DB,now;from app.worker import HEARTBEAT_KEEP_S,heartbeats;b=heartbeats(DB.open(os.environ['ARMARIUM_DB']));sys.exit(0 if b and now()-max(float(x['at']) for x in b.values())<HEARTBEAT_KEEP_S else 1)",
+        ]
+
+networks:
+  edge:
+    external: true

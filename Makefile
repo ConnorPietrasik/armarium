@@ -6,7 +6,7 @@ PY_BOOT := python3
 ENV_FILE := $(if $(ARMARIUM_ENV_FILE),$(ARMARIUM_ENV_FILE),.env)
 ENV_LOAD := if [ -f $(ENV_FILE) ]; then while IFS= read -r line; do case "$$line" in [A-Za-z_]*) n=$${line%%=*}; v=$$(printf '%s' "$$line" | cut -s -d= -f2-); export "$$n=$$v" ;; esac; done < $(ENV_FILE); fi
 
-.PHONY: venv check test test-live lint format guest sync update doctor doctor-local deploy
+.PHONY: venv check test test-live lint format guest sync update doctor doctor-local deploy compose image up down ps logs
 
 $(VENV_STAMP): pyproject.toml
 	$(PY_BOOT) -m venv .venv
@@ -59,14 +59,42 @@ sync:
 	@echo "nothing new is pushed unless the guest disagrees; 'make sync DRY=1' reports the difference only"
 
 update:
-	$(ENV_LOAD); ./deploy/update.sh $(if $(REF),--ref $(REF),)$(if $(UNIT),--unit $(UNIT),)$(if $(DRY),--dry-run,)
+	$(ENV_LOAD); ./deploy/update.sh $(if $(REF),--ref $(REF),)$(if $(DRY),--dry-run,)
 
 doctor:
 	@echo "the doctor is the deploy gate: green before a restart, and after every sync"
-	@if [ "$$(id -u)" != 0 ]; then echo "     not root: on the server this is 'sudo make doctor' — the unit, libvirt,"; \
-	  echo "     'ufw status' and .env itself (root:armarium 0640 after setup.sh) all need it. Those checks"; \
+	@if [ "$$(id -u)" != 0 ]; then echo "     not root: on the server this is 'sudo make doctor' — libvirt,"; \
+	  echo "     'ufw status' and .env itself (root 0600 after setup.sh) all need it. Those checks"; \
 	  echo "     SKIP without root, and a skipped check is not a pass."; fi
 	$(ENV_LOAD); ./deploy/doctor.sh $(DOCTOR_ARGS)
 
 deploy:
-	@echo "no deploy script on purpose — the app is a host process; see deploy/portcullis/RUNBOOK.md"
+	@echo "there is no deploy script on purpose: the app is three compose services, so the update path is";
+	@echo "'deploy/update.sh' (build, up, wait for a heartbeat, doctor). See deploy/portcullis/RUNBOOK.md."
+
+# The image, the stack, and the three things an operator reaches for. compose reads .env itself for
+# both interpolation and env_file, so these need a configured checkout and nothing else: a .env
+# copied straight from .env.example is completed here, so `make up` works on a fresh dev box.
+compose:
+	@test -f .env || { echo "no .env here: run sudo deploy/setup.sh first" >&2; exit 2; }
+	@grep -q '^ARMARIUM_IMAGE_TAG=..' .env || { t=$$(git rev-parse --short HEAD 2>/dev/null || echo dev); \
+	  sed -i "s/^ARMARIUM_IMAGE_TAG=.*/ARMARIUM_IMAGE_TAG=$$t/" .env; echo "  set ARMARIUM_IMAGE_TAG=$$t (the checkout's sha)"; }
+	@grep -q '^ARMARIUM_EDGE_KEY=..' .env || { k=$$(od -An -N48 -tx1 /dev/urandom | tr -d ' \n'); \
+	  sed -i "s/^ARMARIUM_EDGE_KEY=.*/ARMARIUM_EDGE_KEY=$$k/" .env; \
+	  echo "  generated ARMARIUM_EDGE_KEY: the container binds 0.0.0.0 and the app refuses a wildcard bind without it"; }
+
+image: compose
+	docker compose build
+
+# Always builds first: the image is local-only (no registry), so an unbuilt tag cannot be pulled.
+up: image
+	docker compose up -d
+
+down: compose
+	docker compose down
+
+ps: compose
+	docker compose ps
+
+logs: compose
+	docker compose logs -f --tail=200

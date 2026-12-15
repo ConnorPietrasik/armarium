@@ -9,10 +9,10 @@ You give it the URL of a novel and the app fetches it slowly to avoid IP bans.
 
 ```
 +----------------+       +---------------------------------------+
-| browser        |       | armarium (systemd unit)               |
+| browser        |       | armarium (3 compose services, 1 image)|
 |                |       +---------------------------------------+
-+----------------+       :8790 UI + API
-      |               :8791 scrape submit endpoint (internal only, no Traefik route)
++----------------+       :8790 UI + API  (armarium-ui, on `edge`)
+      |               :8791 scrape submit endpoint (published to virbr0 only, never routed)
       v                      ^
   traefik :443 --------------+
   (auth-chain + armarium-edge)      +-----------------------------+
@@ -62,12 +62,24 @@ make doctor-local  # checks things locally that don’t require server/VM/model 
 
 ```
 sudo deploy/setup.sh --dry-run   # review
-sudo deploy/setup.sh             # one-time server prep: packages, the `armarium` user, the state dirs, the systemd unit and its ReadWritePaths drop-in (from .env), secrets, libvirt network + its firewall rules, optionally the guest image
-sudo deploy/doctor.sh            # green = ready to start the unit (also runs the host checks in `app/doctor_host.py`)
+sudo deploy/setup.sh             # one-time server prep: packages, the state dirs and the uid the containers run as, secrets, the libvirt network and its firewall rules, optionally the guest image
+sudo deploy/doctor.sh            # green = ready to start the stack (also runs the host checks in `app/doctor_host.py`)
+sudo make up                     # builds the image, then docker compose up -d (.env is root 0600 after setup.sh)
 ```
 
-`deploy/systemd/armarium@.service` runs one `python -m app.main --role` per instance: `ui`, `submit` and `worker`.
+`compose.yaml` at the repository root runs one `python -m app.main --role` per service: `armarium-ui`,
+`armarium-submit` and `armarium-worker`, all from one image built by `deploy/docker/Dockerfile`. It
+sits at the root because compose resolves `env_file`, the build context and the interpolation `.env`
+relative to the directory holding it. `deploy/update.sh` rebuilds and recreates, keeping the guard
+that refuses to restart while an agent run is in flight.
 
 The app will listen on two ports: the UI and API (that’s the only one Traefik will route), and a machine submit listener, which is never routed and requires machine token in both directions.
+
+Two ports are published, and both are bound to one host address each on purpose: the UI to
+`127.0.0.1:8790` (the host-side doctor's probe — Traefik reaches it over `edge` by service name and
+needs no published port) and the submit listener to `ARMARIUM_SUBMIT_HOST:8791`, the virbr0 address
+the guest posts back to. A bare `8791:8791` would bind every interface including the public one.
+Docker DNATs a published port before ufw's INPUT chain sees the packet, so neither port has a
+firewall rule and neither needs one.
 
 Without setting ARMARIUM_EDGE_KEY, it will refuse to listen on anything but loopback. Behind Traefik the app re-checks the key injected by the middleware and checks the admins group on every route, including SSE streams; /healthz is the one route that answers without the edge credential because the service healthcheck needs it.

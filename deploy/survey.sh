@@ -156,8 +156,7 @@ kv "traefik dynamic" "$(ls -1 /opt/panel/traefik/dynamic 2>/dev/null | tr '\n' '
 kv "armarium route present" "$(ls /opt/panel/traefik/dynamic/armarium.yml 2>/dev/null || echo 'not yet')"
 kv "middlewares defined" "$(awk '/^  [a-z0-9_-]+:/{gsub(/[: ]/,\"\");print}' /opt/panel/traefik/dynamic/middlewares.yml 2>/dev/null | tr '\n' ' ')"
 kv "authelia rules" "$(grep -c 'domain:' /opt/panel/authelia/configuration.yml 2>/dev/null) domain: rules; apps seen: $(grep -oE 'domain: [a-z0-9.*-]+' /opt/panel/authelia/configuration.yml 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
-kv "docker network gateways" "$(docker network inspect $(docker network ls -q) --format '{{.Name}} {{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null | tr '\n' '|')  (the gateway of the network Traefik is on is the address REPLACE_ME_HOST becomes in deploy/portcullis/traefik-dynamic/armarium.yml)"
-kv "armarium units" "$(systemctl list-unit-files 'armarium*' 2>/dev/null | awk 'NR>1 && NF{printf "%s(%s) ", $1, $2}')"
+kv "docker network gateways" "$(docker network inspect $(docker network ls -q) --format '{{.Name}} {{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null | tr '\n' '|')"
 kv "servitor units" "$(systemctl list-unit-files 'servitor*' 2>/dev/null | awk 'NR>1 && NF{printf "%s(%s) ", $1, $2}')"
 
 sec "ports, DNS, reachability"

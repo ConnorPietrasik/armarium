@@ -75,7 +75,9 @@ def check_env_names(rep: Report) -> None:
     """
     documented = set(ENV_RE.findall((ROOT / ".env.example").read_text(encoding="utf-8")))
     app = env_names_read(source_files()) - {"ARMARIUM_LIVE"}
-    scripts = env_names_read([*deploy_files(), ROOT / "Makefile"])
+    # compose.yaml is at the root, not under deploy/, because that is where compose resolves its
+    # project directory from — so it is named here or every var it interpolates escapes this check.
+    scripts = env_names_read([*deploy_files(), ROOT / "Makefile", ROOT / "compose.yaml"])
     if missing := sorted(app - documented):
         rep.fail("env names", f"read by the app, absent from .env.example: {', '.join(missing)}")
     elif unread := sorted(documented - app - scripts):
@@ -293,15 +295,17 @@ def check_pinned_env(rep: Report) -> None:
         rep.fail("pinned env", f"declared in pyproject.toml, not pinned: {', '.join(missing)}")
         return
 
+    # The image is where the app is installed now, so the pin has to be applied there; the venv the
+    # suite passed in is still one of the two places it is applied.
     appliers = {
         "Makefile": "-c constraints.txt",
-        "deploy/update.sh": "-c constraints.txt",
+        "deploy/docker/Dockerfile": "-c constraints.txt",
     }
     silent = [f for f, needle in appliers.items() if needle not in (ROOT / f).read_text(encoding="utf-8")]
     if silent:
         rep.fail("pinned env", "the pin is not applied where the app is installed: " + ", ".join(silent))
         return
-    rep.ok("pinned env", f"{len(pinned)} packages pinned, applied by make venv and deploy/update.sh")
+    rep.ok("pinned env", f"{len(pinned)} packages pinned, applied by make venv and the image build")
 
 
 def committed_files() -> set[str]:

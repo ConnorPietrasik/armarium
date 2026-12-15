@@ -16,7 +16,7 @@ while [ $# -gt 0 ]; do case "$1" in
   *) echo "unknown argument: $1 (try --dry-run, --no-image, --no-packages, --repo PATH, --env PATH)" >&2; exit 2;;
 esac; done
 if [ ! -f "$REPO/Makefile" ]; then
-  echo "setup needs the checkout: it builds the guest image, the venv and the systemd unit from files in it." >&2
+  echo "setup needs the checkout: it builds the guest image and the app image from files in it." >&2
   echo "This script was run from $SELF; no checkout found above it, at $APP_REPO, or in $PWD" >&2
   echo "(a checkout is recognised by Makefile + pyproject.toml + deploy/guest)." >&2
   echo "  git clone <your remote> $APP_REPO && cd $APP_REPO && sudo ./deploy/setup.sh --dry-run" >&2
@@ -269,34 +269,26 @@ if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
         comment 'armarium: guest DNS through the host resolver'
     else echo "  DNS/${proto} rule present"; fi
   done
+  # Loopback or unset in .env means "not decided yet": the virbr0 address is what the guest image
+  # carries, so that is the value to publish to — and to record, because compose publishes the
+  # submit port to exactly ARMARIUM_SUBMIT_HOST.
   SUBMIT_HOST="${ARMARIUM_SUBMIT_HOST:-}"
-  [ -n "$SUBMIT_HOST" ] || SUBMIT_HOST="${ARMARIUM_BIND:-$HOST_IP}"
-  case "$SUBMIT_HOST" in ""|0.0.0.0|"::"|"*") SUBMIT_HOST="" ;; esac
-  SUBMIT_UNREACHABLE=0
-  case "$SUBMIT_HOST" in 127.*|localhost) SUBMIT_UNREACHABLE=1 ;; esac
-  if [ "$SUBMIT_UNREACHABLE" = "1" ]; then
-    echo "  NOT added: ARMARIUM_BIND is $SUBMIT_HOST, so the guest would be told to post its results to"
-    echo "   127.0.0.1 — inside the guest that is the guest's own door, and no rule on $HOST_IF can fix"
-    echo "   that. This is the expected state before the edge route is merged, and nothing can"
-    echo "   scrape until it changes: name an address on $HOST_IF in ARMARIUM_BIND, or the address the"
-    echo "   guest should reach in ARMARIUM_SUBMIT_HOST, and re-run this script to get the rule."
+  case "$SUBMIT_HOST" in ""|127.*|localhost) SUBMIT_HOST="$HOST_IP" ;; esac
+  case "$SUBMIT_HOST" in 0.0.0.0|"::"|"*") SUBMIT_HOST="" ;; esac
+  if [ -n "$SUBMIT_HOST" ]; then env_put ARMARIUM_SUBMIT_HOST "$SUBMIT_HOST"; fi
+  # No firewall rule for the submit port, on purpose. The submit listener is a container now and its
+  # port is published to $SUBMIT_HOST only (compose.yaml), and docker programs that DNAT in
+  # nat/PREROUTING — before ufw's INPUT chain ever sees the packet. A rule here would be decoration
+  # that reads like a gate, which is worse than none: the thing that decides exposure is the published
+  # binding, and app/doctor_host.py asserts that binding rather than a rule.
+  #
+  # A rule left behind by an earlier run of this script is therefore stale, not a second way in — and
+  # it is worth deleting so the next reader is not told two stories about the same port.
+  if ufw_has_in_rule "$ARMARIUM_SUBMIT_PORT" tcp "${SUBMIT_HOST:-}"; then
+    echo "  NOTE a ufw rule still admits $ARMARIUM_SUBMIT_PORT/tcp to ${SUBMIT_HOST:-$HOST_IF}: it no longer"
+    echo "       decides anything (docker's DNAT precedes ufw). Harmless, but delete it so the port has one"
+    echo "       story: sudo ufw status numbered, then sudo ufw delete <n>."
   fi
-  submit_rule=(ufw allow in on "$HOST_IF")
-  if [ -n "$SUBMIT_HOST" ]; then
-    submit_rule+=(to "$SUBMIT_HOST")
-  else
-    echo "  ARMARIUM_BIND is a wildcard: the submit rule is written for any destination on $HOST_IF"
-  fi
-  submit_rule+=(port "$ARMARIUM_SUBMIT_PORT" proto tcp from "$GUEST_NET")
-  if [ "$SUBMIT_UNREACHABLE" = "1" ]; then
-    echo "  (submit rule skipped: see above)"
-  elif ! ufw_has_in_rule "$ARMARIUM_SUBMIT_PORT" tcp "$SUBMIT_HOST"; then
-    run "${submit_rule[@]}" comment 'armarium: scraper VM submits results home'
-    if [ -n "$SUBMIT_HOST" ]; then
-      echo "  (a submit rule naming some other destination is stale, not a second way in:"
-      echo "   sudo ufw status numbered, then sudo ufw delete <n>)"
-    fi
-  else echo "  submit-port rule present for ${SUBMIT_HOST:-any destination on $HOST_IF}"; fi
   echo "  NOT added, by hand: sudo ufw route allow from ${ARMARIUM_VM_IP}/32 comment 'armarium VM egress'"
 else
   if [ "$DRY" = "1" ] && [ "$(id -u)" != "0" ] && command -v virsh >/dev/null; then
@@ -307,55 +299,29 @@ else
   fi
 fi
 
-# --- firewall: what the edge needs from the host -----------------------------------------
+# --- what the edge needs, which is now nothing ---------------------------------------------
+# Traefik and the app are containers on the same external network, so the route is a container-to-
+# container connection on one bridge: it never reaches this host's INPUT chain, and ufw's rules for it
+# decide nothing. Verified with ufw active — an edge container reached armarium-ui:8790 by service
+# name while the same host had a deny-by-default INPUT policy and no rule of any kind for the port.
+#
+# So there is no UI rule to add, and ARMARIUM_BIND is no longer an address on this host: compose pins
+# it to 0.0.0.0 *inside* the container (see compose.yaml), because a host-shaped value there produces
+# a listener nothing can reach while the in-container healthcheck still passes.
 if command -v ufw >/dev/null; then
-  UI_BIND="${ARMARIUM_BIND:-}"
-  case "$UI_BIND" in
-    "" | 127.* | localhost | ::1)
-      echo "  NOT added: the UI rule. The app binds ${UI_BIND:-nothing}, so nothing off this host can reach"
-      echo "   it and the rule would admit traffic that cannot exist. Name the address Traefik's container"
-      echo "   can reach in ARMARIUM_BIND and re-run this to get the rule."
-      ;;
-    *)
-      need_root "the UI firewall rule"
-      UI_STATUS="$(ufw status 2>/dev/null || true)"
-      EDGE_RANGE=""
-      EDGE_WHERE=""
-      if command -v docker >/dev/null; then
-        EDGE_RANGE="$(docker network inspect edge -f '{{(index .IPAM.Config 0).Subnet}}' 2>/dev/null || true)"
-        case "$EDGE_RANGE" in *.*/[0-9]*) EDGE_WHERE="the live 'edge' network" ;; *) EDGE_RANGE="" ;; esac
-      fi
-      if [ -z "$EDGE_RANGE" ]; then
-        EDGE_RANGE="${ARMARIUM_EDGE_SUBNET:-}"
-        EDGE_WHERE="ARMARIUM_EDGE_SUBNET"
-      fi
-      if [ -z "$EDGE_RANGE" ]; then
-        echo "  NOT added: the UI rule — no edge range to scope it to. There is no 'edge' network docker can"
-        echo "   describe and ARMARIUM_EDGE_SUBNET is empty. Step 3 has the command; derive the range with"
-        echo "   sudo docker network inspect edge -f '{{(index .IPAM.Config 0).Subnet}}'."
-      else
-        ufw_has_ui_rule() {
-          if [ -n "$1" ]; then
-            "$SELF/ufw_rule.sh" --port "$ARMARIUM_PORT" --proto tcp --dest "$1" --from "$EDGE_RANGE" <<<"$UI_STATUS"
-          else
-            "$SELF/ufw_rule.sh" --port "$ARMARIUM_PORT" --proto tcp --from "$EDGE_RANGE" <<<"$UI_STATUS"
-          fi
-        }
-        ui_rule=(ufw allow in from "$EDGE_RANGE")
-        case "$UI_BIND" in 0.0.0.0 | "::" | "*") UI_DEST="" ;; *) UI_DEST="$UI_BIND"; ui_rule+=(to "$UI_DEST") ;; esac
-        ui_rule+=(port "$ARMARIUM_PORT" proto tcp)
-        if ufw_has_ui_rule "$UI_DEST"; then
-          echo "  UI rule present: tcp from $EDGE_RANGE to ${UI_DEST:-any address} port $ARMARIUM_PORT"
-        else
-          run "${ui_rule[@]}" comment 'armarium UI from the edge network'
-          echo "  (the range came from $EDGE_WHERE; a rule for this port naming a different From is stale,"
-          echo "   not a second way in — sudo ufw status numbered, then sudo ufw delete <n>. The edge"
-          echo "   credential is what actually gates the app, so an unscoped 'Anywhere' rule is worse than"
-          echo "   none: the doctor reports it as ui_edge_rule.)"
-        fi
-      fi
-      ;;
-  esac
+  EDGE_RANGE="$(docker network inspect edge -f '{{(index .IPAM.Config 0).Subnet}}' 2>/dev/null || true)"
+  case "$EDGE_RANGE" in *.*/[0-9]*) ;; *) EDGE_RANGE="${ARMARIUM_EDGE_SUBNET:-}" ;; esac
+  UFW_NOW="$(ufw status 2>/dev/null || true)"
+  if [ -z "$UFW_NOW" ]; then
+    echo "  ufw status unreadable here (this wants root): no UI rule is needed either way — the route is"
+    echo "       container to container on the edge bridge, and a stale rule for :$ARMARIUM_PORT decides nothing"
+  elif "$SELF/ufw_rule.sh" --port "$ARMARIUM_PORT" --proto tcp <<<"$UFW_NOW"; then
+    echo "  NOTE a ufw rule still admits $ARMARIUM_PORT/tcp: it decides nothing now (the route is container"
+    echo "       to container on the edge bridge). Delete it so the port has one story:"
+    echo "       sudo ufw status numbered, then sudo ufw delete <n>."
+  else
+    echo "  no UI rule needed: Traefik reaches armarium-ui over the '${EDGE_RANGE:-edge}' bridge, not this host"
+  fi
 fi
 
 # --- the app itself ---------------------------------------------------------------------
@@ -364,74 +330,53 @@ run make -C "$REPO" venv
 echo "  gates on this box:"
 run make -C "$REPO" check
 
-# --- the service: user, unit, and what it is allowed to write -------------------------------
-SERVICE=armarium@.service
-SERVICES=("armarium@ui" "armarium@submit" "armarium@worker")
-SVC_USER=armarium
-need_root "service user, unit, and ownership of the state directories"
-if id -u "$SVC_USER" >/dev/null 2>&1; then
-  echo "  user $SVC_USER exists (uid $(id -u "$SVC_USER"))"
-else
-  run useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
+# --- the container: the uid it runs as, and what it is allowed to write -------------------------
+# There is no unit and no service user any more: the three roles are compose services (compose.yaml at
+# the repository root) and run as a numeric uid the image carries no passwd entry for. What is left to
+# do here is the part a container cannot do for itself — own the state directories, and record the
+# identity in .env so compose can interpolate it.
+SVC_UID="${ARMARIUM_UID:-10001}"
+SVC_GID="${ARMARIUM_GID:-10001}"
+need_root "container identity and ownership of the state directories"
+case "$SVC_UID$SVC_GID" in (*[!0-9]*) echo "ARMARIUM_UID / ARMARIUM_GID must be numbers, got $SVC_UID / $SVC_GID" >&2; exit 2 ;; esac
+# A uid a host user already holds would make those state directories writable by that user as well,
+# which is the opposite of what a separate identity is for. getent, not `id -u`: the argument is a
+# number, and `id -u 10001` succeeds for a uid with no account behind it.
+if getent passwd "$SVC_UID" >/dev/null 2>&1; then
+  echo "  ARMARIUM_UID=$SVC_UID is already a host account ($(getent passwd "$SVC_UID" | cut -d: -f1)):" >&2
+  echo "  pick another in .env and re-run. The state directories would be writable by it too." >&2
+  exit 2
+fi
+command -v docker >/dev/null || { echo "  docker is not installed here: the app runs in containers now (compose.yaml)" >&2; exit 2; }
+if ! docker compose version >/dev/null 2>&1; then
+  echo "  the docker compose plugin is missing: install it, or every compose command below fails" >&2
+  exit 2
+fi
+# The edge network is the panel's, declared external: compose will not create it, and a stack started
+# without it fails at network setup rather than at the route.
+if ! docker network inspect edge >/dev/null 2>&1; then
+  echo "  NOTE there is no docker network named 'edge' on this box: compose.yaml joins it as an external"
+  echo "       network and will not start without it. On a Portcullis server it exists; on a dev box,"
+  echo "       'docker network create edge' is enough."
 fi
 STATE_DIRS=( "$(dirname "$ARMARIUM_DB")" "$(dirname "$ARMARIUM_STORE")" "$ARMARIUM_ADAPTER_DIR" )
 [ -n "${ARMARIUM_LIBRARY:-}" ] && STATE_DIRS+=( "$ARMARIUM_LIBRARY" )
 for d in "${STATE_DIRS[@]}"; do
-  run install -d -m 0750 -o "$SVC_USER" -g "$SVC_USER" "$d"
-  if [ "$DRY" = "0" ] && [ -n "$(find "$d" ! -user "$SVC_USER" -print -quit 2>/dev/null)" ]; then
-    echo "  doing: chown -R $SVC_USER $d"; chown -R "$SVC_USER:$SVC_USER" "$d"
-  elif [ "$DRY" = "1" ]; then echo "  would: chown -R $SVC_USER $d (if anything in it is not already owned)"; fi
+  run install -d -m 0750 "$d"
+  if [ "$DRY" = "0" ] && [ -n "$(find "$d" ! -uid "$SVC_UID" -print -quit 2>/dev/null)" ]; then
+    echo "  doing: chown -R $SVC_UID:$SVC_GID $d"; chown -R "$SVC_UID:$SVC_GID" "$d"
+  elif [ "$DRY" = "1" ]; then echo "  would: chown -R $SVC_UID:$SVC_GID $d (if anything in it is owned by someone else)"; fi
 done
 if [ -f "$ENV_FILE" ]; then
-  run chown "root:$SVC_USER" "$ENV_FILE"; run chmod 0640 "$ENV_FILE"
+  run chown root:root "$ENV_FILE"; run chmod 0600 "$ENV_FILE"
 fi
-UNIT_SRC="$REPO/deploy/systemd/$SERVICE"
-[ -f "$UNIT_SRC" ] || { echo "  $UNIT_SRC is missing; the unit cannot be installed from nowhere" >&2; exit 2; }
-PREFIX="$REPO"
-ENV_ABS="$(cd "$(dirname "$ENV_FILE")" && pwd)/$(basename "$ENV_FILE")"
-if [ "$DRY" = "1" ]; then
-  echo "  would: install /etc/systemd/system/$SERVICE from $UNIT_SRC and enable ${SERVICES[*]}, prefix $PREFIX, env $ENV_ABS"
-else
-  python3 - "$UNIT_SRC" "/etc/systemd/system/$SERVICE" "$PREFIX" "$ENV_ABS" <<'PYUNIT'
-import sys
-
-src, dst, prefix, env_abs = sys.argv[1:5]
-out = []
-for line in open(src, encoding="utf-8").read().splitlines():
-    if line.startswith("EnvironmentFile="):
-        out.append(f"EnvironmentFile={env_abs}")
-    else:
-        out.append(line.replace("/opt/armarium-repo", prefix))
-open(dst, "w", encoding="utf-8").write("\n".join(out) + "\n")
-PYUNIT
-  chmod 0644 "/etc/systemd/system/$SERVICE"
-fi
-DROP="/etc/systemd/system/$SERVICE.d/state.conf"
-HOMED=0
-case "$PREFIX" in /home/*|/root*|/run/user/*) HOMED=1 ;; esac
-if [ "$HOMED" = "1" ]; then
-  echo "  the checkout is under a protected home ($PREFIX), so the unit gets ProtectHome=read-only"
-  echo "  instead of the shipped true: with true the service cannot see its own python and exits at EXEC."
-  echo "  It still cannot read or write anything under $PREFIX — it can only execute it." >&2
-fi
-if [ "$DRY" = "1" ]; then
-  echo "  would: write $DROP: ReadWritePaths=${STATE_DIRS[*]} $PREFIX/var"
-  [ "$HOMED" = "1" ] && echo "  would: and ProtectHome=read-only, for the reason above"
-else
-  install -d -m 0755 "$(dirname "$DROP")"
-  {
-    echo "# generated by deploy/setup.sh from $ENV_FILE — change .env and re-run setup, not this file"
-    echo "[Service]"
-    printf 'ReadWritePaths=%s\n' "${STATE_DIRS[*]} $PREFIX/var"
-    if [ "$HOMED" = "1" ]; then
-      echo "ProtectHome=read-only"
-    fi
-  } > "$DROP"
-fi
-run systemctl daemon-reload
-for s in "${SERVICES[@]}"; do run systemctl enable "$s"; done
-echo "  not started by this script: run deploy/doctor.sh, then 'systemctl start ${SERVICES[0]}' (or all three)."
-echo "  (the unit template is $SERVICE, the checkout it points at is $PREFIX; update.sh takes --unit ${SERVICE%@*})"
+# The tag is recomputed by deploy/update.sh on every run, so this is only the first build's.
+env_put ARMARIUM_UID "$SVC_UID"
+env_put ARMARIUM_GID "$SVC_GID"
+env_put ARMARIUM_IMAGE_TAG "$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo dev)"
+echo "  not started by this script: run deploy/doctor.sh, then 'make up' from $REPO (builds the image, then starts it)."
+echo "  (the state lives under $(dirname "$ARMARIUM_STORE"), owned by $SVC_UID:$SVC_GID; the image is"
+echo "   tagged with the checkout's sha, so rollback is deploy/update.sh --ref <previous>)"
 
 # --- the guest: image, domain, boot unit --------------------------------------------------
 if command -v virsh >/dev/null; then
@@ -457,7 +402,7 @@ else
 fi
 
 echo "== done. Not done on purpose:"
-echo "   * the service is enabled but not started: deploy/doctor.sh first, then systemctl start armarium@{ui,submit,worker}"
+echo "   * the stack is not started: deploy/doctor.sh first, then 'make up' from this checkout"
 echo "   * no edge route: deploy/portcullis/ (fragments.md) has to be merged into the panel first, and"
 echo "     ARMARIUM_EDGE_KEY has to be the same value on both sides. Until then the app is loopback-only."
 echo "     the value to carry over, read it rather than copying it out of a scrollback:"

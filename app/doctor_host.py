@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-import pwd
 import re
 import subprocess
 from collections.abc import Callable, Sequence
 
+from app.api.security import is_loopback
 from app.doctor import FAIL, OK, SKIP, WARN, Check
 from app.env import Config
 
@@ -27,13 +27,16 @@ _DENIED = (
     "cannot access",
 )
 
-UNIT = "armarium"
-# One unit template, one instance per process: the panel, the machine listener and the loops.
-ROLES = ("ui", "submit", "worker")
+# The compose project name, pinned by compose.yaml's `name:`. Containers are looked up by label, not
+# by name.
+PROJECT = "armarium"
+# One compose service per role. The service name is also the DNS name Traefik dials on the edge
+# network, which is why these are not `ui`/`submit`/`worker`: too generic to be safe on a network
+# other projects share.
+SERVICES = {"ui": "armarium-ui", "submit": "armarium-submit", "worker": "armarium-worker"}
 GUEST_DOMAIN = "armarium-guest"
 GUEST_NETWORK = "default"
 GUEST_IFACE = "virbr0"
-SERVICE_USER = "armarium"
 BOOT_UNIT = "armarium-vm-boot"
 
 
@@ -50,30 +53,105 @@ def shell_runner(argv: Sequence[str]) -> tuple[int, str]:
     return (proc.returncode, (proc.stdout + proc.stderr).strip())
 
 
-def check_systemd_unit(run: Runner, unit: str = UNIT) -> Check:
-    """Every instance of the unit installed and running. One dead role is a failed check."""
+def _docker_containers(run: Runner, service: str) -> list[str]:
+    """The containers compose made for one service, found by label rather than by name.
+
+    The running one first, newest first: a recreate window has the old (stopped) and the new
+    (starting) container matching at once, and every caller wants the live one.
+    """
+    code, out = run(
+        [
+            "docker",
+            "ps",
+            "-a",
+            "--filter",
+            f"label=com.docker.compose.project={PROJECT}",
+            "--filter",
+            f"label=com.docker.compose.service={service}",
+            "--format",
+            "{{.Names}}\t{{.State}}\t{{.CreatedAt}}",
+        ]
+    )
+    if code != 0:
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if parts and parts[0].strip():
+            rows.append((parts[0].strip(), parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else ""))
+    rows.sort(key=lambda r: r[2], reverse=True)
+    rows.sort(key=lambda r: r[1] != "running")  # stable: running first regardless of age
+    return [name for name, _, _ in rows]
+
+
+def check_containers(run: Runner) -> Check:
+    """Every role's container running and healthy. A crashed role fails the check; one stopped
+    cleanly (exit 0, e.g. `docker compose stop` draining a job) only warns — the old unit check
+    read `failed` and `inactive` the same way, and a planned stop is not a broken deployment."""
     lines: list[str] = []
     worst = OK
-    for role in ROLES:
-        name = f"{unit}@{role}"
-        code, out = run(["systemctl", "list-unit-files", f"{name}.service", "--no-legend", "--no-pager"])
-        if code == -1:
-            return Check("systemd_unit", SKIP, out)
-        if not out.strip():
-            return Check("systemd_unit", FAIL, f"{name}.service is not installed: run deploy/setup.sh")
-        code, state = run(["systemctl", "is-active", name])
-        word = state.splitlines()[0].strip() if state else ""
-        if word == "active":
-            code, since = run(["systemctl", "show", name, "--property=ExecMainStartTimestamp", "--value"])
-            lines.append(f"{role} active" + (f" ({since.strip()})" if code == 0 and since.strip() else ""))
-            continue
-        if word == "failed":
-            worst = FAIL
-            lines.append(f"{role} failed — read `journalctl -u {name} -n 50`")
-        else:
+    for role, service in SERVICES.items():
+        names = _docker_containers(run, service)
+        if not names:
+            if run(["docker", "info", "--format", "{{.ServerVersion}}"])[0] != 0:
+                return Check("containers", SKIP, "docker is not installed or not reachable here")
+            return Check(
+                "containers",
+                FAIL,
+                f"no {service} container: run `docker compose up -d` from the checkout",
+            )
+        name = names[0]
+        code, out = run(
+            [
+                "docker",
+                "inspect",
+                "-f",
+                "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.HostConfig.RestartPolicy.Name}}|{{.State.ExitCode}}",
+                name,
+            ]
+        )
+        if code != 0:
+            return Check("containers", SKIP, out[:160])
+        state, health, policy, exit_code = (out.split("|") + ["", "", "", ""])[:4]
+        if state != "running":
+            # A crash loop reads as `restarting` carrying the last crash's exit code, so a non-zero
+            # code is a crash wherever it shows up; 0 is a stop that was asked for.
+            if exit_code == "0":
+                worst = WARN if worst != FAIL else FAIL
+                lines.append(f"{role} is stopped cleanly — `docker compose up -d` to bring it back")
+            else:
+                worst = FAIL
+                lines.append(f"{role} is {state or 'unknown'} (exit {exit_code or '?'}) — read `docker logs {name}`")
+        elif health == "none":
+            # Not a failure of this box, but nothing will notice if the container dies either.
             worst = WARN if worst != FAIL else FAIL
-            lines.append(f"{role} is {word or 'unknown'}")
-    return Check("systemd_unit", worst, "; ".join(lines))
+            lines.append(f"{role} is running with no healthcheck: nothing would report it dead")
+        elif health != "healthy":
+            if health == "unhealthy":
+                worst = FAIL
+            elif worst != FAIL:
+                worst = WARN
+            tail = (
+                f" — the probe's own output says why: `docker inspect --format '{{{{json .State.Health.Log}}}}' {name}`"
+                if health == "unhealthy"
+                else ""
+            )
+            lines.append(f"{role} is running, health {health}{tail}")
+        else:
+            lines.append(f"{role} healthy" + (f" ({policy})" if policy and policy != "no" else ""))
+    return Check("containers", worst, "; ".join(lines))
+
+
+def container_uid(run: Runner, service: str = "") -> int | None:
+    """The uid the containers run as, from the running container rather than from a config file."""
+    names = _docker_containers(run, service or SERVICES["worker"])
+    if not names:
+        return None
+    code, out = run(["docker", "inspect", "-f", "{{.Config.User}}", names[0]])
+    if code != 0:
+        return None
+    got = out.strip().split(":")[0]
+    return int(got) if got.isdigit() else None
 
 
 def _virsh(run: Runner, *args: str) -> tuple[int, str]:
@@ -254,32 +332,32 @@ def check_ufw(
     run: Runner,
     *,
     iface: str = GUEST_IFACE,
-    submit_port: int = 0,
     network: str = GUEST_NETWORK,
-    submit_dest: str = "",
 ) -> list[Check]:
-    """The two rules the guest needs *from the host*, checked against what the firewall actually says."""
+    """The rules the guest needs *from the host*: its resolver, and nothing else.
+
+    The submit port is deliberately not one of them. The listener is a container with its port
+    published to a single address, and docker programs that DNAT in nat/PREROUTING — ahead of ufw's
+    INPUT chain — so a rule here decides nothing. Asserting it would be a check that passes for the
+    wrong reason; check_published_bindings asserts the binding that actually decides.
+    """
     code, out = run(["ufw", "status"])
     if code == -1:
-        return [Check("ufw_guest_dns", SKIP, out), Check("ufw_submit_port", SKIP, out)]
+        return [Check("ufw_guest_dns", SKIP, out)]
     if "status: inactive" in out.lower():
         return [
             Check(
                 "ufw_guest_dns",
                 WARN,
                 "ufw is inactive: nothing is filtering, and the rules deploy/setup.sh adds assume it is",
-            ),
-            Check("ufw_submit_port", WARN, "ufw is inactive"),
+            )
         ]
     if code != 0 or "status: active" not in out.lower():
-        return [
-            Check("ufw_guest_dns", SKIP, f"cannot read `ufw status` without root: {out.splitlines()[:1]}"),
-            Check("ufw_submit_port", SKIP, "cannot read `ufw status` without root"),
-        ]
+        return [Check("ufw_guest_dns", SKIP, f"cannot read `ufw status` without root: {out.splitlines()[:1]}")]
     lines = out.splitlines()
     addr, mask = _virsh_ip(run, network)
     where = f"on {iface}" + (f" to {addr}" if addr else "")
-    dns = [
+    return [
         Check(
             "ufw_guest_dns",
             OK if _rule_present(lines, 53, iface, proto) else FAIL,
@@ -287,21 +365,6 @@ def check_ufw(
         )
         for proto in ("tcp", "udp")
     ]
-    submit_target = submit_dest or addr
-    submit_where = f"on {iface}" + (f" to {submit_target}" if submit_target else "")
-    submit_ok = bool(submit_port) and _rule_present(lines, submit_port, iface, "tcp", submit_dest)
-    submit = Check(
-        "ufw_submit_port",
-        OK if submit_ok else FAIL,
-        (
-            f"rule present: tcp {submit_where} port {submit_port}"
-            if submit_ok
-            else f"no rule for the submit port ({submit_port or 'unknown'}) {submit_where}: the guest can "
-            "reach nothing back. The destination is the address the app binds (or ARMARIUM_SUBMIT_HOST), "
-            "because that is the address it tells the guest to come back to"
-        ),
-    )
-    return [*dns, submit]
 
 
 EDGE_NETWORK = "edge"
@@ -316,126 +379,172 @@ def _edge_subnet(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK) -> tu
     return (cfg.edge_subnet or "").strip(), "ARMARIUM_EDGE_SUBNET"
 
 
-def check_ui_edge_rule(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK, proto: str = "tcp") -> Check:
-    """Can Traefik's container actually reach the app? The rule the panel needed for its own API."""
-    bind = (cfg.bind or "").strip()
-    port = cfg.port
-    if not bind or bind.startswith("127.") or bind in ("localhost", "::1"):
+def check_edge_reach(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK) -> Check:
+    """Can Traefik's container reach the app?
+
+    Not a firewall question any more. Both are containers on the same external network, so the route
+    is container-to-container on one bridge and never touches this host's INPUT chain: verified with
+    ufw active and no rule of any kind for the port. What decides it is that the container is attached
+    to that network at all. The other half — that the panel's route names this service — is
+    app/doctor.py's traefik_routes, which reads the deployed route.
+    """
+    names = _docker_containers(run, SERVICES["ui"])
+    if not names:
+        return Check("edge_reach", SKIP, "no armarium-ui container to ask about")
+    code, out = run(["docker", "inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", names[0]])
+    if code != 0:
+        return Check("edge_reach", SKIP, out[:160])
+    attached = out.split()
+    if network not in attached:
         return Check(
-            "ui_edge_rule",
-            SKIP,
-            f"the app binds {bind or '(unset)'}, so nothing off this host can reach the UI at all — that is "
-            "the unrouted state before the panel's Traefik route is merged, and the reason a merged route 502s here is the bind, "
-            "not the firewall (`traefik_routes` and `submit_address` are the checks that say so)",
+            "edge_reach",
+            FAIL,
+            f"{names[0]} is on {', '.join(attached) or 'no network'} and not on '{network}': Traefik is on "
+            f"'{network}' and dials the app by service name there, so the route answers 502 with nothing in "
+            f"the app's log. compose.yaml joins it — re-run `docker compose up -d` from the checkout",
         )
-    code, out = run(["ufw", "status"])
-    if code == -1:
-        return Check("ui_edge_rule", SKIP, out)
-    low = out.lower()
-    if "status: inactive" in low:
-        return Check("ui_edge_rule", WARN, "ufw is inactive: nothing is filtering, and the UI rule assumes it is")
-    if code != 0 or "status: active" not in low:
-        first = out.splitlines()[0] if out.strip() else "it printed nothing"
-        return Check("ui_edge_rule", SKIP, f"cannot read `ufw status` (run the doctor with root): {first}")
     subnet, whence = _edge_subnet(run, cfg, network=network)
-    dest = "" if bind in ("0.0.0.0", "::", "*") else bind
-    where = f"to {dest} " if dest else ""
-    if not subnet:
-        return Check(
-            "ui_edge_rule",
-            SKIP,
-            f"no edge range to look for: `docker network inspect {network}` did not answer here and "
-            "ARMARIUM_EDGE_SUBNET is empty, so there is no source address to require",
-        )
-    lines = out.splitlines()
-    scoped = ""
-    found = _rule_present(lines, port, proto=proto, dest=dest, src=subnet)
-    if not found and dest:
-        found = _rule_present(lines, port, proto=proto, src=subnet)
-        scoped = " (it names no destination, so it admits this port on every address this host has)"
-    if found:
-        return Check(
-            "ui_edge_rule",
-            OK,
-            f"the edge may reach the UI: {proto} {where}port {port} from {subnet} ({whence}){scoped}",
-        )
-    others = [s for s in _rule_sources(lines, port, proto=proto) if s]
-    command = f"sudo ufw allow in from {subnet} {where}port {port} proto {proto} comment 'armarium UI from the edge network'"
-    if any(s in ("anywhere", "0.0.0.0/0") for s in others):
-        return Check(
-            "ui_edge_rule",
-            FAIL,
-            f"port {port} is open to Anywhere, not to {subnet} ({whence}): the only thing between the WAN "
-            f"and this app is the edge credential. Scope it — delete the wide rule and add: {command}",
-        )
-    if others:
-        return Check(
-            "ui_edge_rule",
-            FAIL,
-            f"a rule admits {proto} {where}port {port} but from {'; '.join(sorted(set(others)))}, which is "
-            f"not the edge segment ({subnet}, read from {whence}) — so Traefik is dropped and the site 502s "
-            f"with nothing in the app's log. Derive the live range (sudo docker network inspect {network} "
-            f"-f '{{{{(index .IPAM.Config 0).Subnet}}}}'), delete the stale rule "
-            f"(sudo ufw status numbered), and add: {command}",
-        )
+    tail = f" ({subnet}, read from {whence})" if subnet else ""
+    return Check("edge_reach", OK, f"{names[0]} is on '{network}'{tail}: Traefik reaches it by service name")
+
+
+def _published(run: Runner, service: str) -> list[tuple[str, str]]:
+    """[(container port, "host_address:host_port")] exactly as docker reports them."""
+    names = _docker_containers(run, service)
+    if not names:
+        return []
+    code, out = run(["docker", "port", names[0]])
+    if code != 0:
+        return []
+    pairs = []
+    for line in out.splitlines():
+        if "->" in line:
+            left, right = (part.strip() for part in line.split("->", 1))
+            pairs.append((left, right))
+    return pairs
+
+
+def check_published_bindings(run: Runner, cfg: Config) -> Check:
+    """Who can reach the two ports — decided by docker's DNAT, not by ufw.
+
+    This is the check the old `ufw allow in on virbr0 ... port 8791` rule used to stand for, and it
+    has to be this one: a published port is DNAT'd in nat/PREROUTING, before ufw's INPUT chain sees
+    the packet, so the rule was decoration while reading like a gate. Two things are failures here:
+    the submit port published somewhere other than the address the guest is told to post back to
+    (a bare host port means every interface, the public one included), and the UI published on the
+    host at all, which Traefik has no reason to reach.
+    """
+    if not (_docker_containers(run, SERVICES["submit"]) or _docker_containers(run, SERVICES["ui"])):
+        # A stopped stack is check_containers' failure to report; blaming the bindings here would
+        # send the operator to compose.yaml for a problem that is not there.
+        return Check("published_bindings", SKIP, "no containers to inspect: check_containers says whether that is a failure")
+    lines: list[str] = []
+    problems: list[str] = []
+    verified: list[str] = []
+    submit_url, submit_why = cfg.submit_url()
+    submit_host = submit_url.split("://", 1)[-1].rsplit(":", 1)[0] if submit_url else ""
+    pairs = _published(run, SERVICES["submit"])
+    if not pairs:
+        if cfg.vm_ip:
+            problems.append("the submit port is published nowhere, so the guest has nothing to post back to")
+        else:
+            lines.append("submit: not published (no ARMARIUM_VM_IP, so nothing needs to post home)")
+    for container_port, host in pairs:
+        addr = host.rsplit(":", 1)[0]
+        if addr in ("", "0.0.0.0", "*", "::"):
+            problems.append(
+                f"{container_port} is published on every interface ({host}): that is the machine door the "
+                f"scraper VM posts through, open to the internet and gated only by the machine token"
+            )
+        elif is_loopback(addr):
+            # Loopback is only a failure when a guest is expected to post home to it; a dev box with
+            # no VM_IP publishing loopback is in the state .env.example documents.
+            if cfg.vm_ip:
+                problems.append(f"{container_port} is published to {addr}, which inside the guest is the guest itself")
+            else:
+                lines.append(
+                    f"submit: {container_port} -> {host} (loopback only, and no ARMARIUM_VM_IP: "
+                    "nothing needs to post home, but nothing can)"
+                )
+        elif not submit_host:
+            # The comparison this check exists for cannot be made at all: say so rather than
+            # passing the binding for the wrong reason.
+            problems.append(
+                f"{container_port} is published to {addr}, but the app cannot build a submit URL "
+                f"({submit_why}): the published address and the address the guest is told to post to "
+                "are the same value by design, so this cannot be confirmed"
+            )
+        elif addr != submit_host:
+            problems.append(
+                f"{container_port} is published to {addr} but the guest is told to post to {submit_host}"
+                f" (ARMARIUM_SUBMIT_HOST): the two are the same value by design, so one of them is wrong"
+            )
+        else:
+            lines.append(f"submit: {container_port} -> {host}, and nothing else")
+            verified.append(container_port)
+    for container_port, host in _published(run, SERVICES["ui"]):
+        addr = host.rsplit(":", 1)[0]
+        if is_loopback(addr):
+            lines.append(f"ui: {container_port} -> {host} (host-local probe only)")
+            verified.append(container_port)
+        else:
+            problems.append(
+                f"the UI is published to {addr}: Traefik reaches it over '{EDGE_NETWORK}' by service name, "
+                f"so a host publish widens it for no reason (compose.yaml publishes loopback)"
+            )
+    if problems:
+        return Check("published_bindings", FAIL, "; ".join(problems))
+    # OK only when a binding was actually seen and is the right one: "nothing published, and nothing
+    # needs to be" is a skip, not an assertion.
     return Check(
-        "ui_edge_rule",
-        FAIL,
-        f"nothing admits the edge segment ({subnet}, read from {whence}) to the UI on "
-        f"{where}port {port}: Traefik's container connects to a *host* address, which is INPUT, and INPUT "
-        f"is DROP — so the route answers 502 and the app's log stays empty, exactly as it does with a "
-        f"loopback bind. This is the rule Portcullis ships for its own API over the same segment: {command} "
-        "(deploy/setup.sh adds this one; prove it from inside an edge container, not from the host)",
+        "published_bindings",
+        OK if verified else SKIP,
+        "; ".join(lines) or "nothing is published",
     )
 
 
-def check_unit_state_paths(run: Runner, cfg: Config, *, unit: str = UNIT) -> Check:
-    """Does the installed unit actually grant write access to the paths `.env` names?"""
-    template = f"{unit}@"  # the drop-in is per template; the loops are the process that writes most
-    unit = f"{template}worker"
-    dropin = f"{template}.service.d"
-    code, state = run(["systemctl", "is-active", unit])
-    if code == -1:
-        return Check("unit_state_paths", SKIP, state)
-    if state.splitlines()[:1] != ["active"]:
-        return Check("unit_state_paths", SKIP, f"{unit}.service is {state or 'unknown'}: nothing to read")
-    code, out = run(["systemctl", "show", unit, "--property=ReadWritePaths", "--property=ProtectSystem"])
-    if code != 0:
-        return Check("unit_state_paths", SKIP, f"systemctl could not read {unit}.service: {out[:120]}")
-    props: dict[str, str] = {}
-    for line in out.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            props[k.strip()] = v.strip()
-    granted, protect = props.get("ReadWritePaths", ""), props.get("ProtectSystem", "")
-    if protect != "strict":
-        return Check(
-            "unit_state_paths",
-            OK,
-            f"ProtectSystem={protect}: the filesystem is not fenced off, so the drop-in is not load bearing",
-        )
+def _covers(path: str, dest: str) -> bool:
+    return path == dest or path.startswith(dest.rstrip("/") + "/")
+
+
+def check_container_mounts(run: Runner, cfg: Config) -> Check:
+    """Does the running container see the paths `.env` names?
+
+    The container analogue of the unit's ReadWritePaths, and it fails the same way when it is wrong:
+    the image is read-only, so a state path that is not under a bind mount is a write that fails at
+    the first chapter rather than at start-up.
+    """
     if not cfg.db_path or not cfg.store_root:
-        return Check("unit_state_paths", SKIP, "ARMARIUM_DB / ARMARIUM_STORE not configured")
-    roots = [p for p in granted.split() if p]
+        return Check("container_mounts", SKIP, "ARMARIUM_DB / ARMARIUM_STORE not configured")
+    names = _docker_containers(run, SERVICES["worker"])
+    if not names:
+        return Check("container_mounts", SKIP, "no worker container to inspect")
+    code, out = run(["docker", "inspect", "-f", "{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}}\n{{end}}", names[0]])
+    if code != 0:
+        return Check("container_mounts", SKIP, out[:120])
+    binds = []
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) == 3 and parts[0] == "bind":
+            binds.append((parts[1], parts[2]))
     want = {
         "database directory": os.path.dirname(cfg.db_path),
         "object store": cfg.store_root,
-        "adapter registry": cfg.adapter_dir or "",
+        # Unset means the app's default, var/adapters under the (read-only) checkout: not a
+        # path any mount can cover, and a write that fails at the first adapter install.
+        "adapter registry": cfg.adapter_dir or "var/adapters",
         "cast library": cfg.library_root or "",
     }
-    missing = [
-        f"{label} {path}"
-        for label, path in want.items()
-        if path and not any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
-    ]
+    missing = [f"{label} {path}" for label, path in want.items() if path and not any(_covers(path, dest) for _, dest in binds)]
     if missing:
         return Check(
-            "unit_state_paths",
+            "container_mounts",
             FAIL,
-            f"{unit}.service cannot write {'; '.join(missing)} — the drop-in says {granted or '(nothing)'}: "
-            f"re-run deploy/setup.sh, which regenerates /etc/systemd/system/{dropin}/state.conf from .env",
+            f"{names[0]} has no mount covering {'; '.join(missing)}, and the image is read-only: those "
+            f"writes fail the first time something is scraped, not at start-up. Mounted: "
+            f"{', '.join(f'{src} -> {dest}' for src, dest in binds) or '(nothing)'}",
         )
-    return Check("unit_state_paths", OK, f"{len(want)} state path(s) granted by {dropin}")
+    return Check("container_mounts", OK, f"{len(want)} state path(s) inside a bind mount")
 
 
 def check_vm_boot_unit(run: Runner, unit: str = BOOT_UNIT) -> Check:
@@ -467,13 +576,11 @@ def check_vm_boot_unit(run: Runner, unit: str = BOOT_UNIT) -> Check:
     )
 
 
-def check_state_dirs(cfg: Config, *, user: str = SERVICE_USER) -> Check:
+def check_state_dirs(cfg: Config, *, uid: int | None = None) -> Check:
     if not cfg.db_path or not cfg.store_root:
         return Check("state_ownership", SKIP, "ARMARIUM_DB / ARMARIUM_STORE not configured")
-    try:
-        uid = pwd.getpwnam(user).pw_uid
-    except KeyError:
-        return Check("state_ownership", WARN, f"no such user {user!r}: the unit names a user that does not exist here")
+    if uid is None:
+        return Check("state_ownership", SKIP, "no container uid to read: the stack is not running, or does not run as a numeric user")
     dirs = [
         cfg.db_path if os.path.exists(cfg.db_path) else "",
         os.path.dirname(cfg.db_path),
@@ -493,39 +600,32 @@ def check_state_dirs(cfg: Config, *, user: str = SERVICE_USER) -> Check:
             continue
         checked.append(d)
         if st.st_uid != uid:
-            wrong.append(f"{d} is uid {st.st_uid}, not {user}")
+            wrong.append(f"{d} is uid {st.st_uid}, not the {uid} the containers run as")
         if st.st_mode & 0o002:
             wrong.append(f"{d} is world-writable")
     if wrong:
         return Check("state_ownership", FAIL if len(wrong) == len(dirs) else WARN, "; ".join(wrong))
-    return Check("state_ownership", OK, f"{len(checked)} state path(s) owned by {user}")
+    return Check("state_ownership", OK, f"{len(checked)} state path(s) owned by the container's uid {uid}")
 
 
 def host_checks(
     cfg: Config,
     *,
     run: Runner = shell_runner,
-    unit: str = UNIT,
     domain: str = GUEST_DOMAIN,
     network: str = GUEST_NETWORK,
     iface: str = GUEST_IFACE,
-    service_user: str = SERVICE_USER,
 ) -> list[Check]:
     return [
-        check_systemd_unit(run, unit),
+        check_containers(run),
         check_guest_domain(run, domain),
         check_guest_image_address(cfg, domain=domain),
         check_guest_network(run, network),
-        *check_ufw(
-            run,
-            iface=iface,
-            submit_port=cfg.submit_port,
-            network=network,
-            submit_dest=cfg.submit_url()[0].split("://", 1)[-1].rsplit(":", 1)[0],
-        ),
+        *check_ufw(run, iface=iface, network=network),
         check_vm_egress_rule(run, vm_ip=cfg.vm_ip, iface=iface),
-        check_ui_edge_rule(run, cfg),
-        check_unit_state_paths(run, cfg, unit=unit),
+        check_edge_reach(run, cfg),
+        check_published_bindings(run, cfg),
+        check_container_mounts(run, cfg),
         check_vm_boot_unit(run),
-        check_state_dirs(cfg, user=service_user),
+        check_state_dirs(cfg, uid=container_uid(run)),
     ]

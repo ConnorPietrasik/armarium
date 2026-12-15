@@ -1,6 +1,6 @@
 # Should Armarium’s app be a Docker container or remain three host processes run by systemd?
 
-Currently three host processes: `deploy/systemd/armarium@.service` instantiated as `ui`, `submit` and `worker`, `User=armarium`, `python -m app.main --role %i` from `/opt/armarium-repo`.
+It was three host processes: `deploy/systemd/armarium@.service` instantiated as `ui`, `submit` and `worker`, `User=armarium`, `python -m app.main --role %i` from `/opt/armarium-repo`. That template is gone; see "Landed" at the foot of this file.
 
 ## Finding (argues against current shape)
 
@@ -24,7 +24,16 @@ Total ~280 lines, not the whole `deploy/` directory.
 - `check_systemd_unit` and `check_unit_state_paths` in `app/doctor_host.py`
 - “restage venv and restart unit” in `deploy/update.sh` → an image rebuild
 
-Gains: panel Services view (a host process can’t get the `panel.manage` label); `make update` for the update lifecycle, including snapshot rollback; restart policy; healthcheck.
+Gains: panel Services view (a host process can’t get the `panel.manage` label); restart policy;
+healthcheck.
+
+**Not** a gain, and this list was wrong about it: `make update` for the update lifecycle, including
+snapshot rollback. That is only true if the services live in the panel’s own compose file, and they
+deliberately do not — the panel’s update gates on *every* service’s healthcheck and auto-rolls back
+the *whole stack*, so one Armarium healthcheck would roll back Traefik, Authelia and the GPU fleet.
+Blast radius, not convenience, decides it. The Services view still works from a separate project,
+because `panel-do list-containers` runs `docker ps -a` and filters the `panel.manage` label rather
+than reading any compose file. Rollback stays `deploy/update.sh --ref <previous sha>`.
 
 ## Container won’t fix
 
@@ -43,3 +52,44 @@ Also survives: `deploy/portcullis/traefik-dynamic/` (route + middleware; `__ARMA
 ## Recommendation
 
 Containerise, and do it now — before the first server deploy is the cheap moment.
+
+## Landed
+
+Containerised. What that meant in practice, beyond
+the list above:
+
+- `compose.yaml` at the **repository root**, not under `deploy/`: compose resolves `env_file`,
+  `build.context` and the interpolation `.env` relative to the project directory, which defaults to
+  the directory holding the file. Under `deploy/` all three would need `../../`, and `.env` for
+  interpolation is not overridable by flag.
+- The image carries the checkout and installs editable, because `app/api/ui.py` resolves `static/`
+  and `app/agent_config.py` resolves `agent-config/roles.json` from the source tree. A plain
+  `pip install .` loses both silently.
+- Both host firewall rules for the app are gone. Docker DNATs a published port in `nat/PREROUTING`,
+  ahead of ufw's INPUT chain, so a rule for a published port decides nothing; and the UI never
+  touches INPUT at all, being container-to-container on the edge bridge. `deploy/doctor.sh`'s host
+  half asserts the published *binding* instead, which is the thing that now decides exposure.
+- The submit port is published to `ARMARIUM_SUBMIT_HOST` and to nothing else, and that variable is
+  the same one the guest is told to post back to, so the two cannot drift. Compose refuses to start
+  without it.
+
+### Not yet verified — every line of it needs the server, or a real chapter
+
+- **Boot ordering against virbr0.** Docker can only program the submit port's DNAT while
+  `192.168.122.1` exists, so a container that starts before libvirt's bridge has no route in.
+  `restart: unless-stopped` retries with backoff, which is an assumption and not a test: reboot the
+  server and confirm `published_bindings` is green with nobody touching it.
+- **`read_only: true` under a real chapter.** Proven for start-up, database creation, serving the SPA
+  and a SIGTERM drain of an idle worker. A write path that first fires mid-translation has not run.
+- **The guest-to-container submit path.** Nothing has posted through the DNAT yet. The guest was up
+  during the build, but no scrape round trip has gone through the container.
+- **The router, from inside a container.** `model_router` runs on the *host*, so a green there says
+  nothing about the container — a check that can pass for the wrong reason. On a dev box the worker
+  container resolved `llm.pietrasik.top` and completed TLS (401 without a key, which is a reachable
+  router); that box resolves it to a LAN address, so the server's case, where the router is on the
+  same host, is still unproven. Ask the container directly:
+  `docker compose exec armarium-worker python -c "import urllib.request;urllib.request.urlopen('https://llm.pietrasik.top/v1/models',timeout=8)"`
+
+One thing containerising raised that is *not* a container risk: the store has to be on a local
+filesystem. SQLite's locking over NFS is a corruption story, and that was equally true of the three
+systemd processes.

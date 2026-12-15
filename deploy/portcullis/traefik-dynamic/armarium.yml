@@ -6,22 +6,21 @@
 # `middlewares.yml`: it is overwritten from the repo on every sync. Then run the panel's update, which
 # snapshots `/opt/panel` first and rolls back if its doctor goes red.
 #
-# Substitute by hand before committing. Both markers are `REPLACE_ME_*` and deliberately NOT the
-# double-underscore shape the panel uses for its own secrets: `setup/07-doctor.sh` asserts that every
-# such token under `compose/traefik/` is owned by a sed line in `stack_sync_configs` AND lives in a file
-# that sed rewrites (`traefik.yml`, `dynamic/middlewares.yml`, `searxng/settings.yml`), and it greps the
-# whole file, comments included. This file is not one of those three, so one of those tokens left here —
-# or merely mentioned in a comment about them — turns the panel's own doctor red and rolls back a stack
-# update whose only fault was this repo. `app.doctor`'s `traefik_routes` reads the deployed file and
-# fails on a `REPLACE_ME` or a double-underscore upstream, so an unsubstituted marker cannot survive its
-# own doctor. `make check` refuses to ship one from here.
-#   REPLACE_ME_HOST   the address Traefik's container can reach the app on. The app is a host process
-#                     (the Servitor shape: no container), so this is a docker host-gateway address — the
-#                     gateway of the network Traefik runs on — and NOT the loopback address the app binds
-#                     when ARMARIUM_EDGE_KEY is unset, and NOT the guest's virbr0 address. `ARMARIUM_BIND`
-#                     has to name an address on that same network or the route 502s with nothing in the
-#                     app's log, because the connection never arrives.
-#   REPLACE_ME_PORT   ARMARIUM_PORT
+# There is nothing to substitute here: the app is a compose service on the panel's `edge` network,
+# so the upstream is its service name and the file is committable exactly as it stands. That matters
+# for more than tidiness: the panel's `setup/07-doctor.sh` asserts that every `REPLACE_ME_*` token
+# under `compose/traefik/` is owned by a sed line in `stack_sync_configs` AND lives in a file that
+# sed rewrites (`traefik.yml`, `dynamic/middlewares.yml`, `searxng/settings.yml`), and it greps the
+# whole file, comments included. A placeholder in a file outside that list — or merely a comment
+# mentioning one — turns the panel's own doctor red and rolls back a stack update whose only fault
+# was this repo. A service name cannot be left unsubstituted, so it cannot go wrong this way. The
+# port is the one number that is not a name: it is ARMARIUM_PORT, and changing it there means
+# changing the url below with it — `traefik_routes` in app/doctor.py fails on the mismatch.
+#
+# Reachability is no longer a firewall question either: Traefik and the app are containers on the same
+# external network, so the connection is container-to-container on one bridge and never enters this
+# host's INPUT chain. There is no ufw rule for this port and none is needed — verified with ufw active
+# and deny-by-default INPUT, from inside an edge container, against the service name.
 #
 # One more reason not to guess at the header: the panel's static config sets
 # `global.aliasHeadersStrategy: delete`, so a browser cannot smuggle in `X_Armarium_Edge_Key` and have it
@@ -33,15 +32,16 @@
 #       ARMARIUM_EDGE_KEY and MUST equal the app's. The app re-checks it on every route, including the
 #       SSE stream, and that the user is in `admins`.
 # Gate (2) is what stops a neighbour container on the edge subnet from driving the app directly: the
-# firewall admits the whole segment and the proxy's source address is indistinguishable from a
-# neighbour's. Armarium adds no authentication of its own — no session, no login page — by design.
+# app is on that network and answers by service name, so anything else attached to it can reach the
+# listener. Armarium adds no authentication of its own — no session, no login page — by design.
 #
-# ONE route only. ARMARIUM_SUBMIT_PORT is the machine listener the scraper VM posts home to; it is never
-# routed, and a route to it would put a browser in front of the door that holds the machine token.
+# ONE route only. The submit listener's port is never routed, and a route to it would put a browser in
+# front of the door that holds the machine token. It is not on the edge network at all, and its port
+# is published to the virbr0 address only, so only the guest's segment can reach it.
 #
-# Until this file AND the Authelia rule (authelia-rule.yml next to it) are merged, deploy loopback-only:
-# with ARMARIUM_EDGE_KEY unset the app refuses to bind anywhere but loopback, and that is the state to
-# bring the server up in.
+# Until this file AND the Authelia rule (authelia-rule.yml next to it) are merged, leave the stack
+# un-routed: the app is still gated by the edge key on every route, so a route without the key
+# injected answers 401 on everything, and that is the state to bring a new server up in.
 http:
   routers:
     armarium:
@@ -56,7 +56,10 @@ http:
     armarium:
       loadBalancer:
         servers:
-          - url: "http://REPLACE_ME_HOST:REPLACE_ME_PORT"
+          # The compose service name, resolved by docker's DNS on the `edge` network. Not an address:
+          # the container's address changes whenever it is recreated, and a raw IP here is the shape
+          # of bug where the site works until the first `docker compose up -d`.
+          - url: "http://armarium-ui:8790"
         responseForwarding:
           # The UI watches the queue over SSE; a buffered proxy turns a live queue into a page that
           # refreshes when it feels like it. 100ms is what Servitor runs.

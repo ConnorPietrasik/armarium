@@ -41,9 +41,8 @@ def apply_env_file(path: str | Path = ".env") -> None:
     except PermissionError as exc:
         print(  # noqa: T201
             f"warning: {p} exists but this process may not read it ({exc.strerror}), so it was skipped. "
-            "Fine if the configuration came from the environment (systemd's EnvironmentFile= reads as "
-            "root); if a setting is missing after this line, make the file readable by this user or move "
-            "it out of the checkout.",
+            "Fine if the configuration came from the environment; if a setting is missing after this "
+            "line, make the file readable by this user or move it out of the checkout.",
             file=sys.stderr,
         )
         return

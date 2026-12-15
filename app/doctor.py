@@ -122,7 +122,7 @@ def check_store(store: Store, *, server: bool, prefix: str = "/models") -> Check
             "blob_store",
             WARN,
             f"{store.root} does not exist yet: the service creates it on its first run "
-            "(deploy/setup.sh makes the parent and owns it to the service user)",
+            "(deploy/setup.sh makes the parent and owns it to the container's uid)",
         )
     try:
         probe = store.root / ".doctor-probe"
@@ -279,13 +279,15 @@ def check_traefik(cfg: Config) -> Check:
         addr = ipaddress.ip_address(upstream)
     except ValueError:
         return Check("traefik_routes", OK, f"only :{cfg.port} is routed, upstream {upstream} (a name)")
+    port = upstream_port or cfg.port
     if addr.is_loopback:
         return Check(
             "traefik_routes",
             WARN,
-            f"the service dials the loopback address {upstream}:{upstream_port or cfg.port}, which inside "
+            f"the service dials the loopback address {upstream}:{port}, which inside "
             "Traefik's container is the container itself — the app is never reached and every request 502s "
-            "with nothing in its log. Point the route at the docker host-gateway address",
+            "with nothing in its log. Point the route at the compose service name on the edge network: "
+            f"http://armarium-ui:{port}",
         )
     if cfg.bind in Config.WILDCARD_BINDS:
         return Check("traefik_routes", OK, f"only :{cfg.port} is routed, app on {cfg.bind}")
@@ -547,9 +549,9 @@ def open_reported_db(cfg: Config) -> tuple[DB, Check | None]:
         return DB.open(":memory:"), Check(
             "database_present",
             WARN,
-            f"{path} does not exist: nothing has run against it yet. Start the unit "
-            "(systemctl start armarium) and run this again — the service creates it as its own user, "
-            "and this program deliberately will not create it for him",
+            f"{path} does not exist: nothing has run against it yet. Start the stack "
+            "(docker compose up -d armarium-worker) and run this again — the container creates it as its own "
+            "uid, and this program deliberately will not create it for him",
         )
     return DB.open(path), None
 
@@ -563,9 +565,7 @@ def run(
     store: Store | None = None,
     host: bool | None = None,
     host_runner=None,
-    unit: str = "armarium",
     domain: str = "armarium-guest",
-    service_user: str = "armarium",
 ) -> Report:
     rep = Report()
     if db is None:
@@ -609,7 +609,7 @@ def run(
     if want_host:
         from app.doctor_host import host_checks, shell_runner
 
-        for c in host_checks(cfg, run=host_runner or shell_runner, unit=unit, domain=domain, service_user=service_user):
+        for c in host_checks(cfg, run=host_runner or shell_runner, domain=domain):
             rep.add_check(c)
     return rep
 
@@ -621,9 +621,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog="armarium-doctor")
     ap.add_argument("--local", action="store_true", help="dev-box subset (no host/libvirt checks)")
     ap.add_argument("--host", action="store_true", help="run the host checks even with --local")
-    ap.add_argument("--unit", default="armarium", help="systemd unit name (default: armarium)")
     ap.add_argument("--domain", default="armarium-guest", help="libvirt domain name of the scraper VM")
-    ap.add_argument("--service-user", default="armarium", help="user the unit runs as")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
     cfg = Config.from_env()
@@ -631,9 +629,7 @@ def main() -> int:
         cfg,
         local=args.local,
         host=True if args.host else None,
-        unit=args.unit,
         domain=args.domain,
-        service_user=args.service_user,
     )
     if args.json:
         print(json.dumps(rep.as_dict(), indent=1))

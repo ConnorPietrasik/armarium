@@ -90,7 +90,7 @@ There are two checks, and they aren't the same:
 
 ## 4. The panel's doctor — an `armarium` section, absent means skip
 
-The panel's `make update` takes a snapshot of `/opt/panel` (`.update-snapshot-*`) and rolls back on a failed doctor run (which it does twice per update, before and after the service restart), so this doctor section is load-bearing during an update. The servitor section is a template, but: **do not report red based on the results of the armarium doctor** — `deploy/doctor.sh` fails (exit code 2) in a lot of cases that have nothing to do with the panel config being synced (`vm_egress_rule` will fail on every box until somebody adds the forwarded rule manually, `vm_agent_model_key` will fail if you rotated the router key without rebuilding the guest, `systemd_unit` and the edge probe will fail when `armarium@ui` is restarting or stopped on purpose, `vm` will fail when the guest is off, etc). A `bad` is reserved for what this section can check itself (the panel's files): the edge key and the panel-do registry. The servitor section works on the same principle.
+The panel's `make update` takes a snapshot of `/opt/panel` (`.update-snapshot-*`) and rolls back on a failed doctor run (which it does twice per update, before and after the service restart), so this doctor section is load-bearing during an update. The servitor section is a template, but: **do not report red based on the results of the armarium doctor** — `deploy/doctor.sh` fails (exit code 2) in a lot of cases that have nothing to do with the panel config being synced (`vm_egress_rule` will fail on every box until somebody adds the forwarded rule manually, `vm_agent_model_key` will fail if you rotated the router key without rebuilding the guest, `containers` and the edge probe will fail while `armarium-ui` is being recreated or stopped on purpose, `vm` will fail when the guest is off, etc). A `bad` is reserved for what this section can check itself (the panel's files): the edge key and the panel-do registry. The servitor section works on the same principle.
 
 ```sh
 # `section` is the real helper (setup/07-doctor.sh:104) and the verbs under it are ok/warn/skip/bad/hint.
@@ -135,9 +135,9 @@ else
   if [ ! -x /opt/armarium-repo/deploy/doctor.sh ]; then
     warn "armarium is routed here but /opt/armarium-repo/deploy/doctor.sh is not installed (run deploy/setup.sh)"
   else
-    # `--host` because this runs on the server with sudo: without the host half the unit, its
-    # ReadWritePaths drop-in, the libvirt domain, the INPUT rules, the forwarded egress rule and the
-    # state-directory ownership are never asked. Capture the exit code and never let it end the section:
+    # `--host` because this runs on the server with sudo: without the host half the containers,
+    # the libvirt domain, the guest's rules, the published bindings and the state-directory ownership
+    # are never asked. Capture the exit code and never let it end the section:
     # `armarium doctor` FAILED is a warn here, whatever it says about the translation VM.
     status=0
     ( cd /opt/armarium-repo && sudo -E ./deploy/doctor.sh --host ) || status=$?
@@ -168,7 +168,7 @@ The five Armarium actions are written in portcullis's own `panel-do/main.go`, be
 
 All three that run scripts will run `checkManagedScript` first (like portcullis does to its auto-update clone scripts and servitor does too), as they run as root out of a checkout that an admin can edit. None of them takes an argument — `deploy/update.sh --ref <previous>` is how you roll back, and an argument would be one the whitelist would have to pattern match (so rollback is still an ssh act, step 7).
 
-The timeout is important: `panel-api` restricts actions to `timeout + 10` seconds (capped at 660), so the servitor actions are at 600 with a comment explaining why. `deploy/update.sh` restages the venv, waits for a new worker heartbeat — so use the same timeout and keep the comment. `Confirm: true` on update/sync/vm-restart, `false` on status/doctor.
+The timeout is important: `panel-api` restricts actions to `timeout + 10` seconds (capped at 660), so the servitor actions are at 600 with a comment explaining why. `deploy/update.sh` rebuilds the image, recreates the containers and waits for a new worker heartbeat — so use the same timeout and keep the comment. `Confirm: true` on update/sync/vm-restart, `false` on status/doctor.
 
 None of them deletes an object (the store is immutable), moves a translation pointer or edits an adapter file (a drafted adapter is quarantined, never edited in place — `python -m app.adapters_runtime quarantine --site <id>` is the operator's route to that, no panel action needed, same door as the pipeline). The purge (`app/purge.py`) is **not** wired to the panel at all: it's the one act in this system that destroys stored bytes and it doesn't want a button.
 
@@ -181,10 +181,14 @@ Add this to the env variable documentation above in that file, next to `SERVITOR
 ```sh
 #   ARMARIUM_UPDATE=1           run the armarium (translation VM) update as a best-effort tail AFTER the
 #                               host gates pass (0 = skip). Non-gating, exactly like the servitor one:
-#                               armarium's failure never rolls the host stack back. Its own rollback is
-#                               `make update` again in /opt/armarium-repo, or a `git checkout` of the
-#                               previous revision plus a restart — the app is a host checkout, not an image,
-#                               so there is no shape swap to undo here.
+#                               armarium's failure never rolls the host stack back.
+#
+#                               Its rollback is NOT the panel's snapshot: that covers /opt/panel and
+#                               knows nothing about an image built from /opt/armarium-repo. Roll back
+#                               with `deploy/update.sh --ref <previous sha>` (it checks out, rebuilds
+#                               and recreates), or by setting ARMARIUM_IMAGE_TAG back to the previous
+#                               sha in the app's .env and running `docker compose up -d` — the old
+#                               image is still on the box, so that second one needs no build.
 ```
 
 and this after the servitor block (before `update_set_status updated`):
@@ -219,7 +223,7 @@ if [[ "${ARMARIUM_UPDATE:-1}" == "1" ]]; then
     if (( ! managed_ok )); then
       warn "armarium: a managed script in /opt/armarium-repo/deploy (update/sync/doctor/guest-build.sh) failed the managed-script check — a writable path in the checkout chain is a replaceable root script (chmod go-w the offending path, never chown panel) — skipping its update"
     else
-      info "armarium: restaging the app (venv against constraints.txt, restart, fresh worker heartbeat; non-gating)"
+      info "armarium: rebuilding the app (image against constraints.txt, recreate, fresh worker heartbeat; non-gating)"
       # No `UPDATE_DOCTOR` pass-through: unlike servitor's, `deploy/update.sh` always finishes with its own
       # doctor and has no switch to skip it. Its exit code therefore means three different things, and the
       # tail says which one happened — 2 is "updated, and the doctor is red", which means the

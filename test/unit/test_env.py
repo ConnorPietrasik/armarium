@@ -70,7 +70,7 @@ def test_no_route_file_is_a_dev_box_not_a_failure(tmp_path):
 
 
 def test_a_route_may_not_point_at_an_address_the_app_does_not_listen_on(tmp_path):
-    """The app is a host process and Traefik is a container, so the route's upstream is a wiring fact."""
+    """The route dials a service name now; an address upstream only arises if someone writes one."""
     dyn = _route(tmp_path, "10.0.0.5")
     got = check_traefik(Config(traefik_dynamic=dyn, bind="10.0.0.5"))
     assert got.state == "ok" and "ARMARIUM_BIND" in got.detail, got.detail

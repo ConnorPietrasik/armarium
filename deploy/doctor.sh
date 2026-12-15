@@ -5,7 +5,7 @@ cd "$REPO"
 ENV_FILE="${ARMARIUM_ENV_FILE:-$REPO/.env}"
 if [ -f "$ENV_FILE" ]; then
   if [ ! -r "$ENV_FILE" ]; then
-    echo "cannot read $ENV_FILE (deploy/setup.sh makes it root:armarium 0640): run 'sudo make doctor'"
+    echo "cannot read $ENV_FILE: run 'sudo make doctor'"
     exit 2
   fi
   echo "  settings from $ENV_FILE"
@@ -31,13 +31,15 @@ case "$status" in
 esac
 
 PORT="${ARMARIUM_PORT:-0}"
-HOST="${ARMARIUM_BIND:-127.0.0.1}"
+# The UI publishes to loopback only, so the probe comes from loopback: ARMARIUM_BIND is the address
+# the listener binds *inside* the container and is not reachable from here.
+HOST="${ARMARIUM_PROBE_HOST:-127.0.0.1}"
 if command -v curl >/dev/null && [ "$PORT" != "0" ]; then
   if curl -fsS -m 5 "http://${HOST}:${PORT}/healthz" >/dev/null; then
     echo "    edge probe ok: ${HOST}:${PORT}/healthz answered"
   else
     echo "    FAIL edge probe: nothing answered on ${HOST}:${PORT}/healthz" >&2
-    echo "         (is the unit up? systemctl status armarium@ui — and is the bind address this box?)" >&2
+    echo "         (is it up? docker compose ps — and is ARMARIUM_PROBE_HOST this host's loopback?)" >&2
     [ "$status" -gt 1 ] || status=2
   fi
 fi
