@@ -348,12 +348,15 @@ def test_every_refusal_is_refused_for_the_reason_it_names(agents, draft, why):
     assert _chapter(agents["db"], agents["chapter_id"])["current_translation"] is None, "nothing is stored"
 
 
+ENDPOINT_REFUSAL = (
+    "the endpoint refused the model's call: reasoning_effort: 'medium' is not a level this model's chat template takes; model thorough"
+)
+
+
 def test_an_endpoint_refusal_is_the_reason_not_a_missing_file(agents):
     """A router that answers 400 makes `pi` exit 0 with nothing written, so the app must quote the 400."""
     agents["vm"].pi_script = _script({})
-    agents["vm"].pi_error = (
-        "the endpoint refused the model's call: reasoning_effort: 'medium' is not a level this model's chat template takes; model thorough"
-    )
+    agents["vm"].pi_error = ENDPOINT_REFUSAL
     out = _run(agents)
     run = repo.get_agent_run(agents["db"], out.jobs[-1]["job_id"])
     assert run["state"] == "refused", run["reason"]
@@ -707,6 +710,10 @@ def test_a_box_that_keeps_losing_runs_is_parked_rather_than_paid_forever(agents)
     assert len(agents["vm"].translate_jobs) == 3
 
 
+def _store_bytes(store: Store) -> int:
+    return sum(f.stat().st_size for f in store.root.rglob("*") if f.is_file())
+
+
 def test_the_box_is_allowed_only_as_many_runs_as_it_was_given(agents):
     """`provider.agent_concurrency` is the gate a bigger number will be read through."""
     provider = dict(agents["db"].setting("provider") or {})
@@ -723,12 +730,12 @@ def test_the_box_is_allowed_only_as_many_runs_as_it_was_given(agents):
         job_path="nowhere",
     )
 
-    before = agents["store"].used_bytes()
+    before = _store_bytes(agents["store"])
     out = agents["worker"].tick()
 
     assert out and "of 1 allowed" in str(out[0][1]), out
     assert agents["vm"].translate_jobs == [], "a full box got a job anyway"
-    assert agents["store"].used_bytes() == before, "a full box must not litter the store with job files"
+    assert _store_bytes(agents["store"]) == before, "a full box must not litter the store with job files"
     row = agents["db"].conn.execute("select state from jobs where type = 'translate'").fetchone()
     assert row["state"] == "ready", "a full box is a wait, not a failure"
 

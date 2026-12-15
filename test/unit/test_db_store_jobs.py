@@ -65,17 +65,6 @@ def test_extras_coexist_with_numbered_chapters(db, novel):
     assert [c["kind"] for c in order] == ["chapter", "extra", "synopsis"]
 
 
-def test_next_unfinished_is_reading_order(db, novel):
-    for n in (3, 1, 2):
-        repo.upsert_chapter(db, novel, number=n, title=f"c{n}")
-    ch = repo.next_unfinished(db, novel)
-    assert ch["number"] == 1
-    repo.set_chapter_state(db, ch["id"], "final")
-    assert repo.next_unfinished(db, novel)["number"] == 2
-    repo.set_chapter_state(db, int(repo.next_unfinished(db, novel)["id"]), "rejected")
-    assert repo.next_unfinished(db, novel)["number"] == 3
-
-
 def test_revisions_are_immutable_and_content_addressed(db, store, novel, chapter):
     novel_id, chapter_id = chapter
     rev = repo.get_revision(db, int(repo.get_chapter(db, chapter_id)["current_revision"]))
@@ -98,7 +87,7 @@ def test_store_roundtrip_and_immutability(store, novel):
     assert store.read_bytes(path, gzipped=True) == payload
     digest2, path2 = store.put_raw(novel, payload)
     assert (digest, path) == (digest2, path2), "content-addressed: no duplicate, no mutation"
-    assert store.used_bytes() > 0 and store.free_space_gb() > 0
+    assert store.novel_space(novel)["bytes"] > 0 and store.free_space_gb() > 0
 
 
 def test_translation_and_annotation_spans(db, store, novel, chapter):
@@ -320,7 +309,7 @@ def test_the_site_ledger_counts_asks_and_says_what_is_due(db):
     report = repo.site_pace_report(db, gap_s=3600)
     assert report[0]["host"] == "shape-b.example", report
     assert report[0]["fetches"] == 2 and report[0]["due"], report
-    assert repo.site_last_contact(db, "shape-b.example") == 6000.0
+    assert report[0]["last_at"] == 6000.0
 
 
 def test_claiming_a_site_slot_is_one_step(db):

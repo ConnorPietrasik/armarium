@@ -105,9 +105,6 @@ class Store:
     def text_of(self, path: str | None) -> str:
         return self.read_text(path) if path else ""
 
-    def used_bytes(self) -> int:
-        return sum(f.stat().st_size for f in self.root.rglob("*") if f.is_file())
-
     def novel_space(self, novel_id: int, *, kinds: tuple[str, ...] = PURGE_KINDS) -> dict:
         """What this novel occupies, without deleting anything."""
         files = total = 0

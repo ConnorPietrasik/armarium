@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.text.numerals import ChapterTitle, cn_to_int, is_monotonic, parse_chapter_title
+from app.text.numerals import ChapterTitle, cn_to_int, parse_chapter_title
 
 
 @pytest.mark.parametrize(
@@ -76,7 +76,7 @@ def test_url_number_is_not_the_chapter_number():
     by_url = [n for _, n in ((url, parse_chapter_title(title).number) for url, title in entries)]
     assert by_url == [1, 2, 61]
     assert all(url != number for url, number in zip([2, 3, 62], by_url, strict=True))
-    assert is_monotonic(by_url)
+    assert by_url == sorted(by_url)
 
 
 def test_ordering_is_by_title_not_url():
@@ -90,4 +90,4 @@ def test_extras_have_no_number_and_do_not_break_monotonicity():
     numbers = [p.number for p in parsed if p.number is not None]
     assert numbers == [1, 2]
     assert parsed[1].kind == "extra"
-    assert is_monotonic(numbers)
+    assert numbers == sorted(numbers)

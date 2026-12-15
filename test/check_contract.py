@@ -55,21 +55,38 @@ def source_files() -> list[Path]:
     return [p for d in SRC_DIRS for p in (ROOT / d).rglob("*.py") if "__pycache__" not in str(p)]
 
 
+DEPLOY_SUFFIXES = frozenset({".sh", ".py", ".in", ".conf", ".service", ".path", ".yml", ".yaml", ".json"})
+
+
+def deploy_files() -> list[Path]:
+    """What under deploy/ can name an env var. The image output is not source."""
+    return [p for p in sorted((ROOT / "deploy").rglob("*")) if p.is_file() and p.suffix in DEPLOY_SUFFIXES and "images" not in p.parts]
+
+
+def env_names_read(files: list[Path]) -> set[str]:
+    return {m for p in files if p.is_file() for m in ENV_RE.findall(p.read_text(encoding="utf-8"))}
+
+
 def check_env_names(rep: Report) -> None:
+    """An env var the app reads has to be in .env.example, or an operator never learns it exists.
+
+    A deploy script's own plumbing (a scratch path, a renderer's flags) is deliberately not held to
+    that: .env.example is the operator's list, not every name the shell happens to export.
+    """
     documented = set(ENV_RE.findall((ROOT / ".env.example").read_text(encoding="utf-8")))
-    used = set()
-    for path in source_files():
-        used |= {m for m in ENV_RE.findall(path.read_text(encoding="utf-8")) if not m.startswith("ARMARIUM_LIVE")}
-    live_only = {"ARMARIUM_LIVE"}
-    if missing := sorted(used - documented - live_only):
-        rep.fail("env names", f"read by code, absent from .env.example: {', '.join(missing)}")
-    elif extra := sorted(documented - used):
+    app = env_names_read(source_files()) - {"ARMARIUM_LIVE"}
+    scripts = env_names_read([*deploy_files(), ROOT / "Makefile"])
+    if missing := sorted(app - documented):
+        rep.fail("env names", f"read by the app, absent from .env.example: {', '.join(missing)}")
+    elif unread := sorted(documented - app - scripts):
+        rep.ok("env names", f"{len(documented)} documented ({len(unread)} read by nothing: {', '.join(unread)})")
+    else:
+        plumbing = len((app | scripts) - documented)
         rep.ok(
             "env names",
-            f"{len(documented)} documented ({len(extra)} not read by the app: {', '.join(extra)})",
+            f"{len(documented)} documented, every one read by something that runs"
+            + (f"; {plumbing} further names are a script's own plumbing" if plumbing else ""),
         )
-    else:
-        rep.ok("env names", f"{len(documented)} documented, all used")
     check_env_loading(rep)
 
 

@@ -237,18 +237,6 @@ class Registry:
             self._adapters.clear()
             self._digests.clear()
 
-    def register_class(self, cls, site_id: str | None = None, digest: str = "") -> Adapter:
-        problems = _contract_problems(cls)
-        if problems:
-            raise AdapterRejected(site_id or getattr(cls, "site_id", "?"), problems)
-        adapter: Adapter = cls()
-        if site_id and adapter.site_id != site_id:
-            raise AdapterRejected(site_id, [f"class says it is {adapter.site_id!r}, the caller said {site_id!r}"])
-        with self._lock:
-            self._adapters[adapter.site_id] = adapter
-            self._digests[adapter.site_id] = digest
-        return adapter
-
     def register(self, module: ModuleType, site_id: str | None = None, digest: str = "") -> Adapter:
         cls = _adapter_class(module)
         problems = _contract_problems(cls)

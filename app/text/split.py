@@ -38,10 +38,6 @@ class BulkDoc:
         return [c.number for c in self.chapters if c.number is not None]
 
 
-def count_headings(text: str) -> int:
-    return sum(1 for ln in text.split("\n") if HEADING.match(ln))
-
-
 def parse_header(header: str) -> tuple[dict[str, str], str]:
     """Field records + blurb out of the pre-first-chapter block."""
     fields: dict[str, str] = {}

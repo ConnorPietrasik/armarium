@@ -6,7 +6,6 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from app import agent_config
 from app.library import index as library_index
@@ -100,15 +99,6 @@ class Job:
     library_digest: str = ""
     file_digests: dict[str, str] = field(default_factory=dict)
     names: tuple[str, ...] = ()
-
-    def write_to(self, target: str | Path) -> Path:
-        root = Path(target)
-        root.mkdir(parents=True, exist_ok=True)
-        for rel, text in sorted(self.files.items()):
-            path = root / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-        return root
 
     def identity(self) -> str:
         """The run's id: the job digest with the revision folded in."""

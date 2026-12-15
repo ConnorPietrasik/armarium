@@ -320,7 +320,7 @@ The following checks pass:
 | rotate keys | edit both .env files, make update, then armarium-sync |
 | rebuild the guest image | `sudo -E unshare -m deploy/guest/build.sh`, then `virsh undefine/define/start`, then `make sync`. Any change under `app/guest/`, `adapters/`, `agent-config/` or `deploy/guest/` needs this — `make update` restarts the guest but never rebuilds it |
 
-The first four rows are commands because this repo ships no panel actions: the buttons (`armarium-status`, `-doctor`, `-sync`, `-vm-restart`) are what `deploy/portcullis/fragments.md` §5 asks the panel for.
+The first four rows are commands because this repo ships no panel actions: the buttons (`armarium-status`, `-doctor`, `-sync`, `-update`, `-vm-restart`) are what `deploy/portcullis/fragments.md` §5 asks the panel for.
 
 ## Tests
 

@@ -46,15 +46,6 @@ def _next_allowed(at: float, gap_s: int) -> float:
     return at + gap_s * (1.0 + random.uniform(-SITE_PACE_JITTER, SITE_PACE_JITTER))
 
 
-def site_last_contact(db: DB, host: str) -> float | None:
-    """When the guest was last told to fetch `host`, or None if it never has."""
-    host = site_host(host)
-    if not host:
-        return None
-    row = db.conn.execute("select last_at from site_contacts where host = ?", (host,)).fetchone()
-    return float(row["last_at"]) if row else None
-
-
 def release_site_wait(db: DB, url_or_host: str) -> bool:
     """Give a host back the bound it never spent."""
     host = site_host(url_or_host)
@@ -254,14 +245,6 @@ def chapters_in_order(db: DB, novel_id: int, states: tuple[str, ...] | None = No
             )
         )
     return list(db.conn.execute("select * from chapters where novel_id = ? order by (number is null), number, id", (novel_id,)))
-
-
-def next_unfinished(db: DB, novel_id: int) -> sqlite3.Row | None:
-    """Reading order, always lowest unfinished chapter number first."""
-    return db.conn.execute(
-        "select * from chapters where novel_id = ? and state not in ('final','rejected') and number is not null order by number limit 1",
-        (novel_id,),
-    ).fetchone()
 
 
 def add_revision(

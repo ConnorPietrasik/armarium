@@ -11,7 +11,7 @@ from app.text.html_extract import (
     parse_markdown,
 )
 from app.text.normalize import step
-from app.text.split import count_headings, parse_header, split_bulk
+from app.text.split import parse_header, split_bulk
 from test.mocks.synthetic_site import chapter_titles, pilot_like
 
 _SITE = pilot_like(book_id="27965", chapters=3)
@@ -76,11 +76,6 @@ def test_bulk_split_keeps_header_records():
     assert [c.number for c in doc.chapters] == [1, 2, 3]
     assert doc.chapters[0].title == CHAPTER_ONE.split(" ", 1)[1]
     assert doc.unparsed_headings == []
-
-
-def test_bulk_headings_are_counted_for_the_cross_check():
-    doc = split_bulk(BULK_SLICE)
-    assert count_headings(BULK_SLICE) == len(doc.chapters) == 3
 
 
 def test_parse_header_separates_blurb_from_metadata():

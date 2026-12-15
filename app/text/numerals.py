@@ -115,7 +115,3 @@ def parse_chapter_title(raw: str) -> ChapterTitle:
             return ChapterTitle(number, "chapter", rest.strip(" \t-－:：、.。_《》") or title)
 
     return ChapterTitle(None, "unknown", title)
-
-
-def is_monotonic(numbers: list[int]) -> bool:
-    return all(b > a for a, b in zip(numbers, numbers[1:], strict=False))

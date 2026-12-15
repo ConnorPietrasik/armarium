@@ -161,15 +161,6 @@ def test_the_digest_says_which_library_this_job_was(tmp_path):
     )
 
 
-def test_the_job_lays_out_on_disk_as_a_directory(tmp_path):
-    db = _db(tmp_path)
-    novel_id, lib = _novel(db, tmp_path)
-    job = assemble(db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib)
-    root = job.write_to(tmp_path / "run")
-    assert (root / "library" / "cast" / "明野.md").read_text(encoding="utf-8") == MINGYE
-    assert (root / "index.md").exists()
-
-
 def test_an_empty_chapter_is_not_a_job(tmp_path):
     db = _db(tmp_path)
     novel_id, lib = _novel(db, tmp_path)

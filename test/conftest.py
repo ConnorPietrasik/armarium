@@ -38,10 +38,10 @@ CHAPTER_ONE_TITLE = chapter_titles(61, "shape-a|titles")[0].split(" ", 1)[1]
 
 @pytest.fixture(scope="session", autouse=True)
 def reference_adapters_installed():
-    """Install the two reference adapters into the run-time registry for the whole session."""
+    """Install the two reference adapters the way the app installs any adapter: source through the gate."""
     REGISTRY.clear()
-    REGISTRY.register_class(shape_a.ShapeAAdapter, "shape_a")
-    REGISTRY.register_class(shape_b.ShapeBAdapter, "shape_b")
+    for module in (shape_a, shape_b):
+        REGISTRY.load_text(module.SITE_ID, Path(module.__file__).read_text(encoding="utf-8"))
     yield
     REGISTRY.clear()
 
