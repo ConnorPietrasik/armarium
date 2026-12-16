@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from urllib.parse import urlparse
 
 from app.db import DB, now
+from app.quiet import OFF, QuietWindow
 
 # --- novels ---------------------------------------------------------------
 
@@ -56,35 +57,47 @@ def release_site_wait(db: DB, url_or_host: str) -> bool:
     return row is not None and float(row["next_at"]) <= now() + 1.0
 
 
-def site_wait_s(db: DB, host: str, gap_s: int, *, ts: float | None = None) -> float:
-    """Seconds until this site may be asked again. 0 means now."""
+def site_wait_s(db: DB, host: str, gap_s: int, *, ts: float | None = None, quiet: QuietWindow = OFF) -> float:
+    """Seconds until this site may be asked again. 0 means now: the night and the owed gap, whichever outlasts the other."""
     gap_s = int(gap_s or 0)
-    if gap_s <= 0:
-        return 0.0
     host = site_host(host)
     if not host:
         return 0.0
-    row = db.conn.execute("select last_at, next_at from site_contacts where host = ?", (host,)).fetchone()
-    if row is None:
-        return 0.0
     at = float(ts if ts is not None else now())
-    nxt = row["next_at"]
-    if nxt is None:
-        return max(0.0, float(row["last_at"]) + gap_s - at)
-    return max(0.0, float(nxt) - at)
+    waits = []
+    dark = quiet.wait_s(host, at)
+    if dark > 0:
+        waits.append(dark)
+    if gap_s > 0:
+        row = db.conn.execute("select last_at, next_at from site_contacts where host = ?", (host,)).fetchone()
+        if row is not None:
+            nxt = row["next_at"]
+            owed = float(nxt) if nxt is not None else float(row["last_at"]) + gap_s
+            waits.append(max(0.0, owed - at))
+    return max(waits, default=0.0)
 
 
-def claim_site(db: DB, host: str, gap_s: int, *, job_id: int | None = None, ts: float | None = None) -> float:
+def claim_site(db: DB, host: str, gap_s: int, *, job_id: int | None = None, ts: float | None = None, quiet: QuietWindow) -> float:
     """Take this site's next slot, or say how long it is still owed — one transaction, so two
     workers cannot both see the slot free and both ask.
 
+    `quiet` is said out loud rather than defaulted: a caller that skipped it would spend the night's
+    slot without knowing there was a night.
+
     This is the ledger's only stamp: one claim is one ask, counted whether or not the request that
-    follows ever leaves the box.
+    follows ever leaves the box. A site in its dark period is refused before the write, so the night
+    spends neither its slot nor the `last_at` a report reads as a contact.
     """
     host = site_host(host)
-    if not host or gap_s <= 0:
+    gap_s = int(gap_s or 0)
+    if not host:
         return 0.0
     at = float(ts) if ts is not None else now()
+    dark = quiet.wait_s(host, at)
+    if dark > 0:
+        return dark
+    if gap_s <= 0:
+        return 0.0
     with db.write_transaction():
         row = db.conn.execute("select next_at from site_contacts where host = ?", (host,)).fetchone()
         if row is not None and row["next_at"] is not None and float(row["next_at"]) > at:
@@ -98,12 +111,12 @@ def claim_site(db: DB, host: str, gap_s: int, *, job_id: int | None = None, ts: 
     return 0.0
 
 
-def site_pace_report(db: DB, *, gap_s: int = 0) -> list[dict]:
+def site_pace_report(db: DB, *, gap_s: int = 0, quiet: QuietWindow = OFF) -> list[dict]:
     """What the app last asked of each site, newest first - the ledger, for the operator."""
     rows = db.conn.execute("select * from site_contacts order by last_at desc limit 50").fetchall()
     out = []
     for r in rows:
-        wait_s = site_wait_s(db, str(r["host"]), gap_s)
+        wait_s = site_wait_s(db, str(r["host"]), gap_s, quiet=quiet)
         out.append(
             {
                 "host": r["host"],

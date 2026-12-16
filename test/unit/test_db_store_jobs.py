@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import threading
 import time
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from app import jobs, repo
 from app.db import DB
+from app.quiet import OFF, QuietWindow
 
 
 def test_schema_matches_the_design_and_defaults_are_seeded(db):
@@ -334,13 +337,13 @@ def test_the_site_ledger_counts_asks_and_says_what_is_due(db):
     assert repo.site_host("   ") == ""
 
     assert repo.site_wait_s(db, "shape-b.example", 3600, ts=1000.0) == 0, "never asked is due now"
-    repo.claim_site(db, "https://shape-b.example/gl/a.html", 3600, ts=1000.0)
+    repo.claim_site(db, "https://shape-b.example/gl/a.html", 3600, ts=1000.0, quiet=OFF)
     wait = repo.site_wait_s(db, "http://shape-b.example/gl/b.html", 3600, ts=1060.0)
     assert 3600 * 0.75 - 60 <= wait <= 3600 * 1.25 - 60, wait
     assert repo.site_wait_s(db, "mirror.example", 3600, ts=1060.0) == 0, "another host is its own site"
     assert repo.site_wait_s(db, "shape-b.example", 0, ts=1060.0) == 0, "0 means no pacing"
 
-    repo.claim_site(db, "shape-b.example", 3600, job_id=7, ts=6000.0)
+    repo.claim_site(db, "shape-b.example", 3600, job_id=7, ts=6000.0, quiet=OFF)
     report = repo.site_pace_report(db, gap_s=3600)
     assert report[0]["host"] == "shape-b.example", report
     assert report[0]["fetches"] == 2 and report[0]["due"], report
@@ -349,12 +352,12 @@ def test_the_site_ledger_counts_asks_and_says_what_is_due(db):
 
 def test_claiming_a_site_slot_is_one_step(db):
     """Two workers must not both see the slot free: the claim is a check-and-set in one transaction."""
-    assert repo.claim_site(db, "shape-b.example", 3600, ts=1000.0) == 0, "a site never asked is free"
-    wait = repo.claim_site(db, "https://shape-b.example/gl/b.html", 3600, ts=1060.0)
+    assert repo.claim_site(db, "shape-b.example", 3600, ts=1000.0, quiet=OFF) == 0, "a site never asked is free"
+    wait = repo.claim_site(db, "https://shape-b.example/gl/b.html", 3600, ts=1060.0, quiet=OFF)
     assert 3600 * 0.75 - 60 <= wait <= 3600 * 1.25 - 60, wait
-    assert repo.claim_site(db, "mirror.example", 3600, ts=1060.0) == 0, "another host is its own site"
-    assert repo.claim_site(db, "shape-b.example", 0, ts=1060.0) == 0, "0 means no pacing"
-    assert repo.claim_site(db, "shape-b.example", 3600, ts=1000.0 + 3600 * 1.25 + 1) == 0, "and the slot closes"
+    assert repo.claim_site(db, "mirror.example", 3600, ts=1060.0, quiet=OFF) == 0, "another host is its own site"
+    assert repo.claim_site(db, "shape-b.example", 0, ts=1060.0, quiet=OFF) == 0, "0 means no pacing"
+    assert repo.claim_site(db, "shape-b.example", 3600, ts=1000.0 + 3600 * 1.25 + 1, quiet=OFF) == 0, "and the slot closes"
     row = db.conn.execute("select fetches, last_job_id from site_contacts where host = 'shape-b.example'").fetchone()
     assert row["fetches"] == 2, "a claim is the ask: one claim, one count"
 
@@ -364,7 +367,7 @@ def test_the_pace_noise_is_drawn_once_and_the_wait_therefore_closes(db):
     waits = []
     for i in range(40):
         host = f"site{i}.example"
-        repo.claim_site(db, f"https://{host}/a.html", 240, ts=1000.0)
+        repo.claim_site(db, f"https://{host}/a.html", 240, ts=1000.0, quiet=OFF)
         waits.append(repo.site_wait_s(db, host, 240, ts=1000.0))
     assert min(waits) >= 240 * 0.75 - 1 and max(waits) <= 240 * 1.25 + 1, (min(waits), max(waits))
     assert len({round(w) for w in waits}) > 10, f"every draw was the same number: {sorted(set(waits))[:3]}"
@@ -373,3 +376,68 @@ def test_the_pace_noise_is_drawn_once_and_the_wait_therefore_closes(db):
     assert repo.site_wait_s(db, "site0.example", 240, ts=1000.0) == first, "the wait moved between reads"
     assert repo.site_wait_s(db, "site0.example", 240, ts=1000.0 + first + 1) == 0, "and it does close"
     assert repo.site_wait_s(db, "site0.example", 240, ts=1000.0) == first
+
+
+def _quiet(**kw) -> QuietWindow:
+    return QuietWindow.from_settings(kw)
+
+
+def _night_of(host: str, ts: float) -> tuple[QuietWindow, float, float]:
+    """The window, and the night drawn for the local date holding `ts` — which is not necessarily
+    the night in force at `ts`."""
+    quiet = _quiet()
+    day = dt.datetime.fromtimestamp(ts, ZoneInfo(quiet.tz)).date()
+    return quiet, *quiet.night(host, day)
+
+
+def test_a_site_in_its_dark_period_is_refused_without_being_spent(db):
+    """The night spends neither the site's slot nor the `last_at` a report reads as a contact:
+    an ask refused before it left is not a contact with the site."""
+    quiet, opened, closes = _night_of("shape-b.example", 1000.0)
+    dark, lit = (opened + closes) / 2, closes + 3600
+
+    wait = repo.claim_site(db, "shape-b.example", 240, job_id=7, ts=dark, quiet=quiet)
+    assert wait > 0, "a dark site is refused"
+    assert repo.claim_site(db, "shape-b.example", 240, ts=dark, quiet=quiet) == wait
+    assert db.conn.execute("select count(*) n from site_contacts").fetchone()["n"] == 0, "nothing was stamped"
+
+    assert repo.claim_site(db, "shape-b.example", 240, job_id=7, ts=lit, quiet=quiet) == 0, "the same host is free in daylight"
+    assert repo.site_wait_s(db, "shape-b.example", 240, ts=dark, quiet=quiet) > 0
+
+
+def test_the_night_still_applies_when_the_gap_bound_is_turned_off(db):
+    """`site_request_gap_s = 0` is the operator turning per-request pacing off. It is not them
+    asking to be asked at four in the morning."""
+    quiet, opened, closes = _night_of("shape-b.example", 1000.0)
+    dark, lit = (opened + closes) / 2, closes + 3600
+    assert repo.claim_site(db, "shape-b.example", 0, ts=dark, quiet=quiet) > 0, "dark is dark, gap or no gap"
+    assert repo.claim_site(db, "shape-b.example", 0, ts=dark, quiet=OFF) == 0, "and with no opinion there is no window"
+    assert db.conn.execute("select count(*) n from site_contacts").fetchone()["n"] == 0
+
+    assert repo.claim_site(db, "shape-b.example", 0, ts=lit, quiet=quiet) == 0
+    assert db.conn.execute("select count(*) n from site_contacts").fetchone()["n"] == 0, "gap 0 stamps nothing, night or not"
+
+
+def test_the_report_says_whichever_of_night_and_owed_gap_outlasts(db):
+    """A site dark for two more hours but owed a slot in one is not due in one: the night holds."""
+    quiet, opened, closes = _night_of("shape-b.example", 1000.0)
+    dark = (opened + closes) / 2
+    db.conn.execute(
+        "insert into site_contacts(host, last_at, next_at, fetches, last_job_id) values(?,?,?,?,?)",
+        ("shape-b.example", dark - 10.0, closes + 7200.0, 1, None),
+    )
+    assert repo.site_wait_s(db, "shape-b.example", 240, ts=dark, quiet=quiet) == closes + 7200.0 - dark
+    assert repo.site_wait_s(db, "shape-b.example", 240, ts=closes + 1, quiet=quiet) == closes + 7200.0 - (closes + 1)
+
+
+def test_a_slot_owed_across_the_night_is_not_spent_inside_it(db):
+    """Claimed in daylight with a gap crossing into the night: the slot lands inside the night and
+    stays there. The night is not shortened to fit it, and the slot is not spent early either."""
+    quiet, opened, closes = _night_of("shape-b.example", 1000.0)
+    repo.claim_site(db, "shape-b.example", 3600, ts=opened - 600, quiet=quiet)
+    row = db.conn.execute("select next_at from site_contacts where host = 'shape-b.example'").fetchone()
+    assert opened < row["next_at"] < closes, (row["next_at"], opened, closes)
+
+    assert repo.claim_site(db, "shape-b.example", 3600, ts=closes - 60, quiet=quiet) > 0, "not a minute early"
+    assert db.conn.execute("select fetches from site_contacts where host = 'shape-b.example'").fetchone()["fetches"] == 1
+    assert repo.claim_site(db, "shape-b.example", 3600, ts=closes + 1, quiet=quiet) == 0

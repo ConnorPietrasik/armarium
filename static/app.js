@@ -318,7 +318,7 @@ async function tabBody(which, n, chapters) {
         h("tr", {}, ["type", "ch.", "state", "why"].map((t) => h("th", {}, t))),
         mine.map((j) => h("tr", {},
           h("td", {}, j.type), h("td", { class: "num" }, j.chapter_number ?? "—"), chip(j.state),
-          h("td", { class: "err" }, j.reason || "—"))))
+          h("td", { class: "err" }, j.last_error || "—"))))
         : h("p", { class: "muted" }, "none"));
   }
 
@@ -725,6 +725,11 @@ async function ops() {
     site_gap: h("input", { value: settings.site_request_gap_s ?? 240, size: 6, type: "number" }),
     scrape_batch: h("input", { value: settings.scrape_batch ?? 25, size: 6, type: "number" }),
     visit_budget: h("input", { value: settings.scrape_visit_budget_s ?? 420, size: 6, type: "number" }),
+    quiet_on: h("input", { type: "checkbox", checked: (settings.quiet_window || {}).enabled !== false ? "" : null }),
+    quiet_start: h("input", { value: (settings.quiet_window || {}).start ?? "04:00", size: 6 }),
+    quiet_mean: h("input", { value: ((settings.quiet_window || {}).mean_s ?? 25200) / 3600, size: 4, type: "number" }),
+    quiet_spread: h("input", { value: ((settings.quiet_window || {}).spread_s ?? 3600) / 3600, size: 4, type: "number" }),
+    quiet_jitter: h("input", { value: ((settings.quiet_window || {}).open_jitter_s ?? 3600) / 3600, size: 4, type: "number" }),
     max_output: h("input", { value: prov.max_output_tokens || "", size: 10,
                              placeholder: "whole window", type: "number" }),
     timeout_s: h("input", { value: prov.timeout_s ?? 1800, size: 6, type: "number" }),
@@ -756,7 +761,7 @@ async function ops() {
         h("td", { class: "num" }, j.chapter_number ?? "—"),
         chip(j.state),
         h("td", { class: "num" }, `${j.attempts}`),
-        h("td", { class: j.reason ? "err" : "muted" }, j.reason || "—")))),
+        h("td", { class: j.last_error ? "err" : "muted" }, j.last_error || "—")))),
 
     h("h2", {}, "sites, and when each may be asked again"),
     (q.sites || []).length ? h("table", {},
@@ -780,21 +785,29 @@ async function ops() {
         h("div", {}, "fix rounds"), f.fix_rounds,
         h("div", {}, "site gap s"), f.site_gap,
         h("div", {}, "pages per visit"), f.scrape_batch,
-        h("div", {}, "visit budget s"), f.visit_budget),
+        h("div", {}, "visit budget s"), f.visit_budget,
+        h("div", {}, "quiet window"), h("div", { class: "row" }, f.quiet_on, "off hours, opening at", f.quiet_start,
+          "hours long", f.quiet_mean, "+/-", f.quiet_spread, "opening jitter", f.quiet_jitter)),
       h("div", { class: "row" },
         h("button", {
           onclick: async () => {
-            await api("/api/settings", { method: "PUT", body: {
-              provider: { ...prov, base_url: f.base_url.value, model: f.model.value,
-                          api_key_env: f.api_key_env.value,
-                          max_output_tokens: Number(f.max_output.value) || null,
-                          roles: roleModels(f),
-                          timeout_s: Number(f.timeout_s.value) || 0 },
-              fix_rounds: Number(f.fix_rounds.value),
-              site_request_gap_s: Number(f.site_gap.value) || 0,
-              scrape_batch: Number(f.scrape_batch.value) || 0,
-              scrape_visit_budget_s: Number(f.visit_budget.value) || 0 } });
-            alert("saved");
+            try {
+              await api("/api/settings", { method: "PUT", body: {
+                provider: { ...prov, base_url: f.base_url.value, model: f.model.value,
+                            api_key_env: f.api_key_env.value,
+                            max_output_tokens: Number(f.max_output.value) || null,
+                            roles: roleModels(f),
+                            timeout_s: Number(f.timeout_s.value) || 0 },
+                fix_rounds: Number(f.fix_rounds.value),
+                site_request_gap_s: Number(f.site_gap.value) || 0,
+                scrape_batch: Number(f.scrape_batch.value) || 0,
+                scrape_visit_budget_s: Number(f.visit_budget.value) || 0,
+                quiet_window: { ...(settings.quiet_window || {}), enabled: f.quiet_on.checked,
+                                start: f.quiet_start.value, mean_s: Number(f.quiet_mean.value) * 3600,
+                                spread_s: Number(f.quiet_spread.value) * 3600,
+                                open_jitter_s: Number(f.quiet_jitter.value) * 3600 } } });
+              alert("saved");
+            } catch (err) { alert(err.message); }
           },
         }, "save"),
         h("button", {

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import datetime as dt
+from dataclasses import asdict
+from zoneinfo import ZoneInfo
+
 import pytest
 
 from app import jobs, repo
+from app.quiet import QuietWindow
 from app.worker import Worker
 from test.mocks import pi as pi_mock
 
@@ -288,3 +293,37 @@ def test_a_poll_that_never_happened_is_not_a_poll(db, store, worker, site, vm):
     assert again, again
     assert len(vm.probes) == probes + 1, "and once the bound is up the poll goes out"
     assert repo.get_novel(db, novel_id)["last_poll"]
+
+
+def test_quiet_window(db, store, worker, site, vm, monkeypatch):
+    """The dark period stops the loop for real: the job waits, the queue says why, and the site is
+    not asked — none of which the per-request bound alone would arrange."""
+    quiet = QuietWindow(start="00:00", tz="UTC", mean_s=6 * 3600.0, spread_s=0.0, open_jitter_s=0.0)
+    db.set_setting("quiet_window", asdict(quiet))
+    day = (dt.datetime.now(ZoneInfo("UTC")) - dt.timedelta(days=1)).date()
+    opened, closes = quiet.night(repo.site_host(site.url(BOOK)), day)
+    novel_id = add_novel(db, site)
+    asked = int(db.conn.execute("select id from jobs where type = 'scrape' order by id limit 1").fetchone()["id"])
+    jobs.enqueue(db, "poll", novel_id=novel_id)
+
+    # `repo.now` and `jobs.now` are one clock read from two modules, and both have to move: the
+    # queue's own is what `claim` compares `not_before` against, and the worker's is what the wait
+    # is measured from. Yesterday keeps the whole tick off the hour the suite happens to run at.
+    monkeypatch.setattr(repo, "now", lambda: opened + 60)
+    monkeypatch.setattr(jobs, "now", lambda: opened + 60)
+    out = worker.tick(max_jobs=8)
+
+    assert [job for job, _ in out] == [asked, asked + 1], "the scrape and the poll, both sent back"
+    assert all("quiet window" in line for _, line in out), out
+    row = db.conn.execute("select state, not_before, last_error from jobs where id = ?", (asked,)).fetchone()
+    assert row["state"] == "ready", "dark is not a failure"
+    assert quiet.label(closes) in str(row["last_error"]), row["last_error"]
+    assert db.conn.execute("select count(*) n from site_contacts").fetchone()["n"] == 0, "the night spends no slot"
+    assert vm.dispatches == [] and not vm.probes, "nothing left the box"
+    assert repo.get_novel(db, novel_id)["state"] != "scraping"
+
+    monkeypatch.setattr(repo, "now", lambda: closes + 3600)
+    monkeypatch.setattr(jobs, "now", lambda: closes + 3600)
+    again = worker.tick(max_jobs=8)
+    assert again and all("quiet window" not in line for _, line in again), again
+    assert len(vm.dispatches) == 1, "and once the night is over the same job goes out"

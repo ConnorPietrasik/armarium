@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import socket
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import asdict
+from zoneinfo import ZoneInfo
 
 from app import jobs, repo
+from app.quiet import QuietWindow
 from app.worker import (
     HEARTBEAT_KEEP_S,
     HEARTBEAT_PREFIX,
@@ -312,6 +316,76 @@ def test_a_novel_is_polled_weekly_give_or_take_a_couple_of_days(db):
     when = sorted(jobs.poll_at(repo.get_novel(db, i)) for i in ids)
     assert len(set(when)) == len(ids), f"every novel came due at the same instant: {when}"
     assert when[0] < now + week < when[-1], f"the spread is not around a week: {when}"
+
+
+def _window_that_blocks_now() -> dict:
+    """A [start, end) the current clock sits outside of, whatever hour the suite runs at."""
+    minutes = time.localtime().tm_hour * 60 + time.localtime().tm_min
+    fmt = lambda m: f"{(m % 1440) // 60:02d}:{(m % 1440) % 60:02d}"  # noqa: E731
+    return {"start": fmt(minutes + 60), "end": fmt(minutes + 120)}
+
+
+def test_the_providers_run_window_stops_translation_and_not_scraping(db, store, novel, chapter):
+    """It is a bound on the model — when the router will serve. A novel site has no opinion about
+    it, and holding the fetch to the router's schedule leaves the scraper idle by day and hammering
+    by night, which is the opposite of what either one wants."""
+    _, chapter_id = chapter
+    window = _window_that_blocks_now()
+    db.set_setting("provider", {"base_url": "https://llm.example/v1", "model": "m", "run_window": window})
+    jobs.enqueue(db, "scrape", novel_id=novel, chapter_id=chapter_id)
+
+    scrape = Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape")
+    agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    assert scrape.run_window is None, "the router's hours are not the scraper's"
+    assert agent.run_window == window
+    assert jobs.claim(db, "w", agent.types, window=agent.run_window) is None, "translation waits for the router"
+    assert jobs.counts(db)["ready"] == 1, "and the job is waiting, not lost"
+    assert scrape.tick(), "a scrape loop fetches through the router's quiet hours"
+
+
+def _dark_worker(db, store, *, purpose: str) -> tuple[Worker, QuietWindow, tuple[float, float]]:
+    """A worker whose quiet window is the shipped one — the suite pins it off by default — plus the
+    night it is about to be placed inside."""
+    worker = Worker(db=db, store=store, name=f"host:1:2:{purpose}:1", purpose=purpose)
+    quiet = QuietWindow()
+    db.set_setting("quiet_window", asdict(quiet))
+    today = dt.datetime.now(ZoneInfo(quiet.tz)).date()
+    return worker, quiet, quiet.night("shape-b.example", today)
+
+
+def test_a_site_in_its_dark_period_is_sent_back_with_a_reason_it_can_read(db, store, monkeypatch):
+    """Eight hours of nothing with no reason on it is indistinguishable from a scraper that has
+    stopped, so the wait says which site and until when."""
+    worker, quiet, (opened, closes) = _dark_worker(db, store, purpose="scrape")
+    host = "shape-b.example"
+    dark = (opened + closes) / 2
+    monkeypatch.setattr(repo, "now", lambda: dark)
+
+    for kind in ("scrape", "poll"):
+        job = jobs.Job(id=1, type=kind, novel_id=None, chapter_id=None, payload={}, attempts=0)
+        out = worker.pace(job, f"https://{host}/read/1.html")
+        assert out and out["waiting"].startswith("quiet window"), (kind, out)
+        assert quiet.label(closes) in out["waiting"], out["waiting"]
+        assert 0 < out["wait_s"] <= closes - dark + 1.0
+    assert db.conn.execute("select count(*) n from site_contacts").fetchone()["n"] == 0, "the slot is untouched"
+
+    monkeypatch.setattr(repo, "now", lambda: closes + 1)
+    assert worker.pace(job, f"https://{host}/read/1.html") is None, "and the same job runs once the night is over"
+
+
+def test_the_dark_period_covers_a_walk_that_only_renders_pages(db, store, monkeypatch):
+    """An evidence walk asks the site for pages, so the same night bounds it — and it claims no
+    pace slot, so the scrape loop is not serialised behind it for the length of the walk."""
+    worker, _quiet, (opened, closes) = _dark_worker(db, store, purpose="agent")
+    host = "shape-b.example"
+    quiet = worker.quiet_window
+    monkeypatch.setattr(repo, "now", lambda: (opened + closes) / 2)
+
+    dark = worker.quiet_wait(f"https://{host}/read/1.html", quiet)
+    assert dark and dark["waiting"].startswith("quiet window"), dark
+    assert db.conn.execute("select count(*) n from site_contacts").fetchone()["n"] == 0, "no pace slot claimed"
+    monkeypatch.setattr(repo, "now", lambda: closes + 3600)
+    assert worker.quiet_wait(f"https://{host}/read/1.html", quiet) is None
 
 
 def test_a_novel_with_a_poll_already_queued_is_not_due_again(db, novel):

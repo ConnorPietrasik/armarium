@@ -24,7 +24,7 @@ if str(REPO) not in sys.path:
 from adapters.examples import shape_a, shape_b  # noqa: E402
 from adapters.registry import REGISTRY  # noqa: E402
 from app import repo  # noqa: E402
-from app.db import DB  # noqa: E402
+from app.db import DB, DEFAULT_SETTINGS  # noqa: E402
 from app.fetch import HttpFetcher  # noqa: E402
 from app.llm import LLM, Provider  # noqa: E402
 from app.store import Store  # noqa: E402
@@ -44,6 +44,18 @@ def reference_adapters_installed():
         REGISTRY.load_text(module.SITE_ID, Path(module.__file__).read_text(encoding="utf-8"))
     yield
     REGISTRY.clear()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def dark_period_off():
+    """Pin the quiet window off for the whole suite, and let a test turn it back on by setting it.
+
+    The dark period is on by default and it is wall-clock: with it live, every test that scrapes a
+    mock site fails for a reason that has nothing to do with what any of them are testing.
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(DEFAULT_SETTINGS, "quiet_window", {"enabled": False})
+        yield
 
 
 @pytest.fixture

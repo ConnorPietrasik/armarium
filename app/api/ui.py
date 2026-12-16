@@ -28,6 +28,8 @@ from app.library.layout import Library, LibraryPath, root_beside
 from app.library.layout import at as library_at
 from app.llm import LLM, Provider
 from app.pipeline import anomaly
+from app.quiet import QuietWindow
+from app.quiet import rejected as quiet_rejected
 from app.store import Store
 from app.vm_client import VMClient, VMError
 
@@ -479,6 +481,11 @@ def create_ui_app(
         return {
             "counts": jobs.counts(db),
             "jobs": [dict(r) for r in jobs.queue(db, 200, state)],
+            "sites": repo.site_pace_report(
+                db,
+                gap_s=int(db.setting("site_request_gap_s") or 0),
+                quiet=QuietWindow.from_settings(db.setting("quiet_window")),
+            ),
             **worker_state(),
         }
 
@@ -790,6 +797,7 @@ def create_ui_app(
         "site_request_gap_s",
         "scrape_batch",
         "scrape_visit_budget_s",
+        "quiet_window",
     )
 
     @app.get("/api/settings")
@@ -801,12 +809,17 @@ def create_ui_app(
             "site_request_gap_s": db.setting("site_request_gap_s"),
             "scrape_batch": db.setting("scrape_batch"),
             "scrape_visit_budget_s": db.setting("scrape_visit_budget_s"),
+            "quiet_window": db.setting("quiet_window"),
             "preflight": db.setting("preflight"),
         }
 
     @app.put("/api/settings")
     async def put_settings(request: Request):
         body = await request.json()
+        if "quiet_window" in body:
+            bad = quiet_rejected(body["quiet_window"])
+            if bad:
+                return JSONResponse({"error": "; ".join(bad)}, status_code=400)
         for key in _SETTINGS_KEYS:
             if key in body:
                 db.set_setting(key, body[key])

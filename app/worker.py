@@ -26,6 +26,7 @@ from app import (
 from app.db import DB
 from app.jobs import Job
 from app.llm import LLM, LLModelError, Provider
+from app.quiet import QuietWindow
 from app.store import Store
 from app.vm_client import VMClient, VMError
 
@@ -291,6 +292,39 @@ class Worker:
     def provider(self) -> Provider:
         return Provider.from_settings(self.db.setting("provider") or {})
 
+    @property
+    def run_window(self) -> dict | None:
+        """The provider's run window, and only for agent work.
+
+        It is a bound on the model — when the router will serve — and passing it to the scrape loop
+        would stop fetching on the router's schedule. What stops fetching is `quiet_window`, which
+        is a property of the sites and not of the translation.
+        """
+        return None if self.purpose != "agent" else self.provider().run_window
+
+    @property
+    def quiet_window(self) -> QuietWindow:
+        """The dark period in force, from the operator's setting."""
+        return QuietWindow.from_settings(self.db.setting("quiet_window"))
+
+    def quiet_wait(self, url: str, quiet: QuietWindow) -> dict | None:
+        """Put a job back for the hours this site is dark, or None when it may be asked.
+
+        Checked here and again inside `repo.claim_site`, because this is the last thing before the
+        ask and the ledger has to hold the line on its own: `not_before` is a scheduling hint that
+        `jobs.finish` and `requeue_failed` both clear.
+        """
+        host = repo.site_host(url)
+        at = repo.now()
+        dark = quiet.wait_s(host, at) if host else 0.0
+        if dark <= 0:
+            return None
+        return {
+            "ok": True,
+            "waiting": f"quiet window: {host} is dark until {quiet.label(at + dark)} ({_minutes(dark)})",
+            "wait_s": dark + 1.0,
+        }
+
     def llm(self) -> LLM:
         return LLM(self.provider())
 
@@ -326,11 +360,11 @@ class Worker:
 
     def tick(self, *, max_jobs: int = 8) -> list[tuple[int, str]]:
         done: list[tuple[int, str]] = []
-        provider = self.provider()
+        window = self.run_window
         for _ in range(max_jobs):
             if self._stop:
                 break
-            job = jobs.claim(self.db, self.name, self.types, window=provider.run_window)
+            job = jobs.claim(self.db, self.name, self.types, window=window)
             if job is None:
                 break
             self._busy = {"job": job.id, "type": job.type, "started_at": repo.now()}
@@ -617,6 +651,12 @@ class Worker:
         novel_id = int(job.novel_id or 0)
         if not url or not site_id or not novel_id:
             return {"ok": False, "park": True, "reason": "adapter job is missing url, site_id or novel"}
+        # An evidence walk renders the site's pages, so it is an ask to that site like any other
+        # and the dark period covers it. It claims no pace slot: the walk has its own budget, and
+        # taking the ledger's slot would serialise it against the scrape loop for the same host.
+        dark = self.quiet_wait(url, self.quiet_window)
+        if dark:
+            return dark
         role = role_for(job)
         settings = dict(self.db.setting("provider") or {})
         in_flight = repo.latest_agent_run_for_novel(self.db, novel_id, role)
@@ -709,10 +749,19 @@ class Worker:
         cannot both see it free and both ask. The claim is the ledger's stamp: this job is what
         the site was asked for, whether or not the ask that follows ever leaves."""
         gap_s = self.pace_gap()
+        quiet = self.quiet_window
         host = repo.site_host(url)
-        if gap_s <= 0 or not host:
+        if not host:
             return None
-        wait_s = repo.claim_site(self.db, host, gap_s, job_id=job.id)
+        # Before the claim, so a site in its night is refused without being told it is owed
+        # something: the ask never left, and the slot it would have spent is still there for the
+        # first loop after the window opens.
+        dark = self.quiet_wait(url, quiet)
+        if dark:
+            return dark
+        if gap_s <= 0:
+            return None
+        wait_s = repo.claim_site(self.db, host, gap_s, job_id=job.id, quiet=quiet)
         if wait_s <= 0:
             return None
         return {

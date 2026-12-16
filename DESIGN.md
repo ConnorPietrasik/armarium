@@ -152,6 +152,8 @@ The spread matters more than the average. Detection weights regularity over rate
 
 So a 3k chapter is read in ten minutes and the gap is drawn around two minutes. A site that refuses us (403/429) has the novel marked blocked and its job parked; resuming is a human button.
 
+Around that gap sits a dark period: hours a site is not asked at all, `quiet_window`, six to eight hours round a seven-hour mean opening near 4am Pacific. The gap is what one ask looks like; the dark period is what a *day* looks like, and a site asked at the same hour of every day of the year is telling on itself however well the gaps are drawn. Both the opening and the length are drawn per host per day from the host and the date, so nothing is stored and no two days share a schedule — a window that opened at a fixed hour would keep the tell while looking like it had jitter. It is per host because it is the site being asked that decides whether we look like a bot: a global blackout spends a third of the day and then releases the whole backlog at once, which is the burst pattern it was meant to avoid. It bounds when a visit *starts*; a visit already under way runs to its budget.
+
 At that gap a visit fits a couple of chapters inside the 420-second visit budget, and a site may be asked once per `site_request_gap_s`; together that is roughly 30 chapters an hour, against a reading pace of 6. Beating the reader is the only thing the rate has to do.
 
 This is per-domain - different domains are independent and crawling 5 of them simultaneously costs nobody any reputation.
@@ -192,7 +194,7 @@ An anomaly is the chapter's and the novel's to carry, not the adapter's: a bad c
 
 Translation will happen on a manually configured model instance, chosen by you in Armarium Settings view at any time (no redeploy) and optionally overridden per novel.
 
-The setting is an OpenAI-compatible “chat-completions” endpoint: base URL (https://llm.pietrasik.top/v1 for example), model name, API key, optional timeout and extra HTTP headers, concurrency (default 3), and a run window (say 22:00 to 08:00) - the latter is just a convenience for overnight runs.
+The setting is an OpenAI-compatible “chat-completions” endpoint: base URL (https://llm.pietrasik.top/v1 for example), model name, API key, optional timeout and extra HTTP headers, concurrency (default 3), and a run window (say 22:00 to 08:00) - the latter is just a convenience for overnight runs, and it holds agent work only, because it says when the router will serve and a novel site has no opinion about that.
 
 There are no capability caps anywhere in the translation path. No per-role output limit: a request asks for the model’s own context window minus its prompt (naming a number is required, because a request that omits it gets the server’s tiny default).
 

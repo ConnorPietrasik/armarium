@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+from dataclasses import asdict
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from app import jobs, repo
+from app.quiet import QuietWindow
 from app.worker import Worker
 
 HEADERS = {"x-armarium-edge-key": "edge-key-123", "remote-groups": "admins"}
@@ -318,6 +322,43 @@ def test_settings_put_is_recorded_as_an_event(ui_client, seeded, db):
     ui_client.put("/api/settings", json={"fix_rounds": 2, "site_request_gap_s": 300})
     assert db.setting("fix_rounds") == 2 and db.setting("site_request_gap_s") == 300
     assert any(e["type"] == "settings" for e in db.recent_events(10))
+
+
+def test_the_quiet_window_is_only_saved_if_it_would_be_used(ui_client, seeded, db):
+    """The window is drawn from what is stored, on every ask, so a value that would be discarded
+    has to be refused at the door rather than quietly running as the default."""
+    window = {"start": "03:30", "tz": "Asia/Tokyo", "mean_s": 21600, "spread_s": 1800, "open_jitter_s": 900}
+    r = ui_client.put("/api/settings", json={"quiet_window": window})
+    assert r.status_code == 200, r.text
+    assert db.setting("quiet_window") == window
+
+    for bad in (
+        {"quiet_window": "nope"},
+        {"quiet_window": {"start": "4pm"}},
+        {"quiet_window": {"enabled": "no"}},
+        {"quiet_window": {"mean_s": 30}},
+        {"quiet_window": {"spread_s": 25200}},
+        {"quiet_window": {"mean_s": 25200, "hours": 7}},
+    ):
+        r = ui_client.put("/api/settings", json=bad)
+        assert r.status_code == 400, (bad, r.status_code)
+        assert r.json()["error"], bad
+
+    assert db.setting("quiet_window") == window, "and a refused window is the one already stored"
+
+
+def test_the_queue_says_which_sites_are_dark(ui_client, db, monkeypatch):
+    """The panel's sites table has to read the same window the worker refuses with, or it tells
+    the operator a dark site is due while the queue is holding it."""
+    quiet = QuietWindow(start="00:00", tz="UTC", mean_s=6 * 3600.0, spread_s=0.0, open_jitter_s=0.0)
+    db.set_setting("quiet_window", asdict(quiet))
+    day = dt.datetime.now(ZoneInfo("UTC")).date()
+    opened, closes = quiet.night("shape-b.example", day)
+    monkeypatch.setattr(repo, "now", lambda: (opened + closes) / 2)
+    repo.claim_site(db, "shape-b.example", 240, quiet=QuietWindow(enabled=False))
+    sites = {s["host"]: s for s in ui_client.get("/api/queue").json()["sites"]}
+    assert sites["shape-b.example"]["due"] is False
+    assert sites["shape-b.example"]["due_in_s"] == round(closes - (opened + closes) / 2)
 
 
 def test_doctor_reports_locally_without_lying_about_the_server(ui_client, seeded):

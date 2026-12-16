@@ -7,8 +7,10 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+from app.quiet import QuietWindow
 
 SCHEMA = """
 create table if not exists novels (
@@ -244,6 +246,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "site_request_gap_s": 240,
     "scrape_batch": 25,
     "scrape_visit_budget_s": 420,
+    "quiet_window": asdict(QuietWindow()),
 }
 
 

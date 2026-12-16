@@ -1,2 +1,1 @@
 OpenAPI docs for phone app
-Scraping quiet window to avoid being flagged as bot

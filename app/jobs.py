@@ -273,7 +273,11 @@ def _hm(s: str) -> int:
 
 
 def window_blocks(window: dict, ts: float) -> bool:
-    """True when the clock is outside [start, end) — a window that crosses midnight works."""
+    """True when the clock is outside [start, end) — a window that crosses midnight works.
+
+    The provider's, for agent work only: it says when the router will serve, and a novel site has no
+    opinion about it. Scraping is bounded by `app.quiet.QuietWindow` instead.
+    """
     start, end = window.get("start"), window.get("end")
     if not start or not end:
         return False

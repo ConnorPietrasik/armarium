@@ -6,6 +6,7 @@ import pytest
 
 from app import jobs, purge, repo
 from app.library.layout import root_beside
+from app.quiet import OFF
 from app.store import Store
 
 
@@ -112,7 +113,7 @@ def test_purging_leaves_alone_what_the_novel_does_not_own(ui_client, db, store, 
         "insert into adapters(site_id, adapter_version, hosts_json, state, source, created_at, diff_path) values(?,?,?,?,?,?,?)",
         ("shape-a", "1.0.0", "[]", "active", "agent", 1.0, adapter_path),
     )
-    repo.claim_site(db, "shape-a.example", 240)
+    repo.claim_site(db, "shape-a.example", 240, quiet=OFF)
 
     ui_client.post(f"/api/novels/{novel_id}/archive", json={"archived": True})
     out = ui_client.delete(f"/api/novels/{novel_id}")
