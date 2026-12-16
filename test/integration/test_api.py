@@ -410,6 +410,32 @@ def test_adding_a_novel_can_name_the_adapter(db, ui_client_with_vm, site):
     assert jobs.queue(db, 5), "the scrape job is queued"
 
 
+def test_adding_the_same_url_twice_is_answered_once_and_never_a_500(ui_client, db):
+    """A re-added URL is the same novel: the second add must name it again, not chase a phantom id."""
+    url = "https://nowhere-yet.example/read/1.html"
+    first = ui_client.post("/api/novels", json={"url": url})
+    assert first.status_code == 200, first.text
+    again = ui_client.post("/api/novels", json={"url": url})
+    assert again.status_code == 200, again.text
+    assert again.json()["novel_id"] == first.json()["novel_id"]
+    assert db.conn.execute("select count(*) n from novels").fetchone()["n"] == 1
+    assert db.conn.execute("select count(*) n from events where type = 'error'").fetchone()["n"] == 0
+
+
+def test_the_shelf_badges_a_novel_that_gained_chapters_and_clears_when_looked_at(ui_client, db, novel):
+    repo.upsert_chapter(db, novel, number=1, title="a")
+    assert ui_client.get("/api/novels").json()[0]["new_chapters"] == 0, "never looked at: nothing is new"
+
+    assert ui_client.post(f"/api/novels/{novel}/seen").json()["seen_chapter_id"] > 0
+    repo.upsert_chapter(db, novel, number=2, title="b")
+    repo.upsert_chapter(db, novel, number=3, title="c")
+    assert ui_client.get("/api/novels").json()[0]["new_chapters"] == 2
+
+    assert ui_client.post(f"/api/novels/{novel}/seen").status_code == 200
+    assert ui_client.get("/api/novels").json()[0]["new_chapters"] == 0
+    assert ui_client.post("/api/novels/999999/seen").status_code == 404
+
+
 def test_role_models_round_trip_through_settings(ui_client, seeded):
     r = ui_client.put(
         "/api/settings",

@@ -130,6 +130,13 @@ async function library() {
           h("div", { style: "display:flex;gap:6px;align-items:center;margin-bottom:6px" },
             chip(n.state),
             n.archived ? h("span", { class: "chip" }, "archived") : null,
+            n.new_chapters
+              ? h(
+                  "span",
+                  { class: "chip new", title: `${n.new_chapters} chapter(s) arrived since you last looked at this novel` },
+                  `${n.new_chapters} new`,
+                )
+              : null,
             n.alert === "flag"
               ? h("span", { class: "chip flag small", title: n.error }, "flag")
               : n.alert
@@ -179,6 +186,9 @@ async function novel(id, tab = "chapters") {
   const n = await api(`/api/novels/${id}`);
   const chapters = n.chapters.filter((c) => c.kind === "chapter");
   const body = h("div", {});
+  // Looking at the shelf is what retires the badge, so the count this page renders is the one from
+  // before that: the library already cleared it.
+  api(`/api/novels/${id}/seen`, { method: "POST" }).catch(() => {});
 
   const show = async (which) => {
     document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === which));
@@ -233,7 +243,8 @@ async function tabBody(which, n, chapters) {
     if (!chapters.length) return h("p", { class: "muted" }, "no chapters recorded — the scrape has not come back yet");
     return h("div", { class: "chapters" },
       chapters.map((c) => h("a", { href: `#/read/${c.id}` },
-        h("span", { class: "t" }, `${c.number ?? "?"}. ${c.title || "untitled"}`), chip(c.state))));
+        h("span", { class: "t" }, `${c.number ?? "?"}. ${c.title || "untitled"}`), chip(c.state),
+        c.failure_reason ? h("span", { class: `why ${c.state}` }, c.failure_reason) : null)));
   }
 
   if (which === "library") {
@@ -522,7 +533,10 @@ async function reader(chapterId) {
           ` show literal names (${names.length} pinned name(s) in this chapter — hover one for the ` +
           "source term and what it means)")
       : null,
-    paras.length ? proseBody : h("p", { class: "muted" }, "no current translation — this chapter is " + c.state));
+    paras.length
+      ? proseBody
+      : h("p", { class: "muted" }, "no current translation — this chapter is " + c.state +
+          (c.failure_reason ? `: ${c.failure_reason}` : "")));
 
   const aside = h("aside", {},
     h("div", { class: "panel" },
@@ -580,13 +594,49 @@ async function reader(chapterId) {
       h("button", { class: "mini", onclick: (ev) => showRaw(ev, chapterId) }, "show scraped bytes")));
 
   return h("section", {},
-    h("div", { style: "display:flex;gap:10px;align-items:center;margin-bottom:10px" },
+    h("div", { class: "reader-bar" },
       h("a", { href: `#/novel/${c.novel_id}/chapters` }, n.title || "novel"),
       h("span", { class: "muted" }, "·"),
       mine > 0 ? h("a", { href: `#/read/${sibs[mine - 1].id}` }, "← prev") : h("span", { class: "muted" }, "← prev"),
       mine >= 0 && mine < sibs.length - 1
-        ? h("a", { href: `#/read/${sibs[mine + 1].id}` }, "next →") : h("span", { class: "muted" }, "next →")),
+        ? h("a", { href: `#/read/${sibs[mine + 1].id}` }, "next →") : h("span", { class: "muted" }, "next →"),
+      h("div", { class: "spacer" }),
+      textSize(prose)),
     h("div", { class: "reader" }, prose, aside));
+}
+
+/* The prose size is this browser's preference, not the novel's: it is kept here, never in the db. */
+
+const SIZE_KEY = "armarium.prose-px";
+const SIZE_MIN = 14;
+const SIZE_MAX = 26;
+const SIZE_DEFAULT = 17.5;
+
+function prosePx() {
+  try {
+    const saved = Number(localStorage.getItem(SIZE_KEY));
+    return saved >= SIZE_MIN && saved <= SIZE_MAX ? saved : SIZE_DEFAULT;
+  } catch {
+    return SIZE_DEFAULT;
+  }
+}
+
+function textSize(prose) {
+  let px = prosePx();
+  const readout = h("span", { class: "muted small" });
+  const apply = (next) => {
+    px = Math.min(SIZE_MAX, Math.max(SIZE_MIN, Math.round(next * 2) / 2));
+    try {
+      localStorage.setItem(SIZE_KEY, String(px));
+    } catch {
+      /* a browser that refuses to remember it still reads at this size */
+    }
+    prose.style.setProperty("--prose-px", `${px}px`);
+    readout.textContent = `${px}px`;
+  };
+  apply(px);
+  const step = (by) => h("button", { class: "mini", title: "prose size", onclick: () => apply(px + by) }, by > 0 ? "A+" : "A\u2212");
+  return h("div", { class: "size" }, step(-1), readout, step(1));
 }
 
 function verdict(t) {

@@ -47,6 +47,41 @@ def test_reopening_the_same_file_is_idempotent(tmp_path):
     b.close()
 
 
+def test_readding_a_url_returns_that_novel_and_not_another_tables_rowid(db, novel):
+    """`lastrowid` belongs to the connection, not the table: an ignored insert leaves it naming another row."""
+    other = repo.create_novel(db, "https://shape-a.example/read/88888/", title="another")
+    for i in range(3):
+        db.event("scrape", f"tick {i}", novel_id=other)
+    last = db.conn.execute("select last_insert_rowid() x").fetchone()["x"]
+    assert last != novel, "the test needs the connection's last insert to be a row that is not a novel"
+    assert repo.create_novel(db, "https://shape-a.example/read/27965/", title="例书") == novel
+    assert db.conn.execute("select count(*) n from novels").fetchone()["n"] == 2
+
+
+def test_the_badge_counts_what_arrived_since_the_novel_was_looked_at(db, novel):
+    repo.upsert_chapter(db, novel, number=1, title="a")
+    repo.upsert_chapter(db, novel, number=2, title="b")
+    assert repo.new_chapters(db, novel) == 0, "a novel never looked at has nothing to be new against"
+
+    repo.mark_seen(db, novel)
+    assert repo.new_chapters(db, novel) == 0
+
+    three, _ = repo.upsert_chapter(db, novel, number=3, title="c")
+    repo.upsert_chapter(db, novel, number=3, title="c, renamed")  # a re-probe, not an arrival
+    assert repo.new_chapters(db, novel) == 1
+
+    repo.mark_seen(db, novel)
+    assert repo.new_chapters(db, novel) == 0
+    assert db.conn.execute("select seen_chapter_id s from novels where id = ?", (novel,)).fetchone()["s"] == three
+
+
+def test_a_novel_with_no_chapters_yet_still_badges_when_the_first_arrives(db, novel):
+    assert repo.mark_seen(db, novel) == 0
+    assert repo.new_chapters(db, novel) == 0
+    repo.upsert_chapter(db, novel, number=1, title="a")
+    assert repo.new_chapters(db, novel) == 1
+
+
 def test_chapter_upsert_is_idempotent(db, novel):
     first, created = repo.upsert_chapter(db, novel, number=1, title="A", url="u1")
     again, created_again = repo.upsert_chapter(db, novel, number=1, title="A renamed", url="u1")

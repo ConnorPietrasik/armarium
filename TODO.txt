@@ -1,2 +1,2 @@
-Containerize stuff
-A decent website with OpenAPI docs
+OpenAPI docs for phone app
+Scraping quiet window to avoid being flagged as bot

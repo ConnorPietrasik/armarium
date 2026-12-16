@@ -32,6 +32,7 @@ create table if not exists novels (
   bulk_sha256 text,
   bulk_bytes integer,
   last_read_number integer,                      -- drives queue priority: reading now
+  seen_chapter_id integer,                       -- newest chapter id looked at: everything above it is new
   library_path text,                             -- the hand-written library directory this novel owns
   archived integer not null default 0            -- off the shelf: hidden from the list, nothing runs for it
 );

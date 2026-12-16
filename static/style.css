@@ -80,6 +80,8 @@ a { color: var(--accent); }
 .chip.stalled, .chip.running, .chip.probing, .chip.flag { color: var(--warn); border-color: #4a4029; }
 .chip.rejected, .chip.blocked, .chip.failed, .chip.parked, .chip.quarantined { color: var(--fail); border-color: #4a2c2c; }
 .chip.extracted, .chip.translating, .chip.scraping { color: #79a7d0; border-color: #2b3a4a; }
+/* Chapters that arrived since the shelf was last looked at. */
+.chip.new { color: var(--accent); border-color: #4a4029; background: #2a2718; font-weight: 600; }
 
 table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -104,31 +106,39 @@ form.row input { flex: 1 1 220px; }
 
 .chapters { columns: 2 260px; column-gap: 22px; }
 .chapters a {
-  display: flex; justify-content: space-between; gap: 8px; padding: 3px 0;
+  display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 3px 0;
   color: var(--ink); text-decoration: none; font-size: 13.5px; break-inside: avoid;
 }
 .chapters a:hover span.t { color: var(--accent); }
 .chapters a span.t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+/* Why the chapter is where it is. The state chip names it; this says what the site did. */
+.chapters a .why { flex: 1 0 100%; font-size: 12px; line-height: 1.4; color: var(--muted); }
+.chapters a .why.failed, .chapters a .why.parked, .chapters a .why.rejected { color: var(--fail); }
+.chapters a .why.stalled, .chapters a .why.blocked { color: var(--warn); }
 
 /* --- reader --- */
 .reader { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 24px; align-items: start; }
 @media (max-width: 980px) { .reader { grid-template-columns: 1fr; } }
+.reader-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.size { display: flex; gap: 6px; align-items: center; }
+.size span { min-width: 38px; text-align: center; }
 .prose {
   background: #191b1f; border: 1px solid var(--line); border-radius: 10px;
   padding: 30px clamp(18px, 4vw, 54px) 44px;
+  --prose-px: 17.5px;
 }
 .prose p {
   color: var(--reading); font-family: Georgia, "Iowan Old Style", serif;
-  font-size: 17.5px; line-height: 1.78; margin: 0 0 1.05em; text-indent: 1.4em;
+  font-size: var(--prose-px); line-height: 1.78; margin: 0 0 1.05em; text-indent: 1.4em;
 }
-.prose p.note { text-indent: 0; border-left: 2px solid var(--line); padding-left: 12px; color: var(--muted); font-size: 15px; }
+.prose p.note { text-indent: 0; border-left: 2px solid var(--line); padding-left: 12px; color: var(--muted); font-size: calc(var(--prose-px) - 2.5px); }
 .prose p.hit { background: #2a2718; box-shadow: -6px 0 0 var(--accent); }
 /* A name the library pinned. The dot underlines it without pretending it is a hyperlink: the
    reader is reading, and the annotation is in the title attribute. */
 .prose .name { border-bottom: 1px dotted var(--accent); cursor: help; }
 .prose .name.lit { font-style: italic; }
 .prose .kept { border-bottom: 1px dotted var(--accent); cursor: help; }
-.prose h2 { color: var(--ink); text-transform: none; letter-spacing: 0; font-size: 20px; margin: 0 0 18px; }
+.prose h2 { color: var(--ink); text-transform: none; letter-spacing: 0; font-size: calc(var(--prose-px) + 2.5px); margin: 0 0 18px; }
 aside .panel { margin-bottom: 12px; }
 aside ol { margin: 0; padding-left: 18px; }
 aside li { margin: 0 0 8px; font-size: 13.5px; }

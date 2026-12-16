@@ -25,13 +25,13 @@ def create_novel(
     adapter_id: str | None = None,
     state: str = "queued",
 ) -> int:
-    created = db.insert(
+    # The id is read back by url, never taken from `lastrowid`: that names the connection's last
+    # insert of any table, and an ignored one leaves it pointing somewhere that is not this novel.
+    db.write(
         "insert or ignore into novels(url, title, author, state, created_at, source_lang, target_lang, "
         "fix_rounds, adapter_id) values(?,?,?,?,?,?,?,?,?)",
         (url, title, author, state, now(), source_lang, target_lang, fix_rounds, adapter_id),
     )
-    if created:
-        return created
     row = db.conn.execute("select id from novels where url = ?", (url,)).fetchone()
     return int(row["id"])
 
@@ -201,6 +201,28 @@ def novel_progress(db: DB, novel_id: int) -> dict:
     out = {r["state"]: r["n"] for r in rows}
     out["total"] = sum(out.values())
     return out
+
+
+def mark_seen(db: DB, novel_id: int) -> int:
+    """Say this novel has been looked at as far as its newest chapter. 0 when there are none yet."""
+    newest = db.conn.execute("select max(id) newest from chapters where novel_id = ?", (novel_id,)).fetchone()["newest"]
+    seen = int(newest) if newest is not None else 0
+    db.write("update novels set seen_chapter_id = ? where id = ?", (seen, novel_id))
+    return seen
+
+
+def new_chapters(db: DB, novel_id: int) -> int:
+    """Chapters that arrived since this novel was last looked at.
+
+    Chapter ids grow with arrival and a re-probe upserts rather than re-inserts, so the id alone says
+    what is new. A novel never looked at has nothing to be new against, so it reports none.
+    """
+    row = db.conn.execute(
+        "select count(*) n from chapters c join novels v on v.id = c.novel_id "
+        "where c.novel_id = ? and v.seen_chapter_id is not null and c.id > v.seen_chapter_id",
+        (novel_id,),
+    ).fetchone()
+    return int(row["n"])
 
 
 # --- chapters + revisions -------------------------------------------------

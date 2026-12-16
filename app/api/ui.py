@@ -187,6 +187,7 @@ def create_ui_app(
             {
                 **dict(r),
                 "progress": repo.novel_progress(db, int(r["id"])),
+                "new_chapters": repo.new_chapters(db, int(r["id"])),
                 "alert": anomaly.classify(r["error"]),
             }
             for r in rows
@@ -537,6 +538,13 @@ def create_ui_app(
     async def reading_position(novel_id: int, number: int):
         db.write("update novels set last_read_number = ? where id = ?", (number, novel_id))
         return {"ok": True}
+
+    @app.post("/api/novels/{novel_id}/seen")
+    async def seen(novel_id: int):
+        """Opening a novel is looking at its shelf: the badge counts what arrived after this."""
+        if repo.get_novel(db, novel_id) is None:
+            return JSONResponse({"error": "no such novel"}, status_code=404)
+        return {"ok": True, "seen_chapter_id": repo.mark_seen(db, novel_id)}
 
     # --- the markdown library ---------------------------------------------
 

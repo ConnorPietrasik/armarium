@@ -249,9 +249,9 @@ Both kinds are blocking findings.
 ## UI
 
 * Library: novel grid, progress (number of chapters up-to-date by stage), new-chapter badge
-* Novel page: list of chapters with state and failure reason, pause/resume/retry buttons, the library tab (cast cards, style, open questions), diff view of raw and translation
+* Novel page: list of chapters with state and failure reason, pause/resume/retry buttons, the library tab (cast cards, style, open questions)
 * Chapter page: reviewer findings + fixer iteration history; stalled chapters show residual findings verbatim
-* Reader: phone-first; paged text, font size/width, dark mode, keyboard nav; stores reading position; annotations shown as footnotes/tooltips; novel-level “cultural notes” panel
+* Reader: phone-first; font size, dark; stores reading position; annotations shown as footnotes/tooltips; novel-level “cultural notes” panel. Comparing the translation against what the site said is the reader’s “show scraped bytes” view.
 * Add novel: user pastes URL and clicks “start scraping”. UI will show a probe: first 5 chapters discovered then a dry-run translation of the first few paragraphs. Only then start a real run.
 * Queue: list of all jobs
 * Status (doctor page): app, VM, firewall state, model router connectivity
