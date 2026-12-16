@@ -92,12 +92,14 @@ def test_evidence_counts_requests_and_honours_the_pace(site):
         assert second["pages"], "waiting is not failing"
 
 
-def test_a_big_page_is_truncated_and_says_so(site):
-    with HttpFetcher() as fetch:
-        out = collect_evidence(fetch, site.url(SEED_A_PATH), limit=2, sleep=lambda _s: None)
-        for page in out["pages"]:
-            assert isinstance(page["truncated"], bool)
-            assert page["chars"] == len(page["text"])
+def test_a_big_page_is_carried_whole(site):
+    """Nothing shown to the agent is cut: a truncated page reads as a shorter book and invites guesses."""
+    big = "<html><body><p>" + ("the chapter text, repeated. " * 30_000) + "</p></body></html>"
+    fetch = DictFetcher({site.url(SEED_A_PATH): big.encode()})
+    out = collect_evidence(fetch, site.url(SEED_A_PATH), limit=1, sleep=lambda _s: None)
+    page = out["pages"][0]
+    assert page["chars"] == len(page["text"]) == len(big)
+    assert "truncated" not in page
 
 
 def test_the_shape_a_reference_adapter_passes(evidence_a):
@@ -207,21 +209,48 @@ def test_an_unsafe_draft_is_refused_before_it_is_loaded(evidence_a):
 
 
 def test_a_needs_browser_adapter_is_judged_by_the_box_that_fetches(evidence_a):
-    """The app's copy of the check replays bytes and has no browser, so it must not veto; the guest's is the verdict."""
+    """The bytes are one copy of a page and the DOM is another: which one grades a draft is the question."""
     seed = evidence_a["pages"][0]["url"]
     source = _broken(SHAPE_A_SOURCE, "needs_browser = False", "needs_browser = True")
 
-    assert accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a")["ok"]
+    # nothing was rendered, so the check has no copy of the page this draft says it reads
+    ungraded = accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a")
+    assert not ungraded["ok"]
+    assert any(f["kind"] == "browser" and f["blocking"] and "no rendered copy" in f["detail"] for f in ungraded["findings"]), ungraded[
+        "findings"
+    ]
 
-    can = accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a", rendering=True)
-    assert can["ok"], can["findings"]
+    # the same pages with the browser's copy beside them — a gather that went through the browser has
+    # one of every page — so the draft is graded, and the app's copy of the check does not veto it
+    rendered = [dict(p, rendered_b64=p["raw_b64"]) for p in evidence_a["pages"]]
+    graded = accept_adapter(source, rendered, seed_url=seed, site_id="shape_a")
+    assert graded["ok"], graded["findings"]
+    assert graded["tier"] == "browser" and graded["rendered"] == len(rendered)
+    assert accept_adapter(source, rendered, seed_url=seed, site_id="shape_a", rendering=True)["ok"]
 
-    cannot = accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a", rendering=False)
+    cannot = accept_adapter(source, rendered, seed_url=seed, site_id="shape_a", rendering=False)
     assert not cannot["ok"]
-    assert any(f["kind"] == "browser" and f["blocking"] for f in cannot["findings"]), cannot["findings"]
+    assert any(f["kind"] == "browser" and f["blocking"] and "no browser" in f["detail"] for f in cannot["findings"]), cannot["findings"]
 
-    isolated = guest_evidence.run_check(source, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False, rendering=False)
+    isolated = guest_evidence.run_check(source, rendered, url=seed, site_id="shape_a", isolated=False, rendering=False)
     assert not isolated["ok"] and any(f["kind"] == "browser" for f in isolated["findings"]), isolated
+
+
+def test_a_rendered_draft_is_graded_against_the_dom_not_the_bytes(evidence_a):
+    """The tier is real only if the check can tell the two copies apart: this one reads the DOM."""
+    seed = evidence_a["pages"][0]["url"]
+    chapter = next(p for p in evidence_a["pages"] if "/read/" in p["url"] and not p["url"].endswith("/"))
+    shell = base64.b64encode(b'<html><body><div id="Content"></div></body></html>').decode()
+    # a browser-shaped gather: a copy of every page, and on one of them the two copies disagree
+    pages = [dict(p, rendered_b64=p["raw_b64"], raw_b64=shell if p["url"] == chapter["url"] else p["raw_b64"]) for p in evidence_a["pages"]]
+    needs = _broken(SHAPE_A_SOURCE, "needs_browser = False", "needs_browser = True")
+
+    plain = accept_adapter(SHAPE_A_SOURCE, pages, seed_url=seed, site_id="shape_a")
+    assert not plain["ok"] and any(f["kind"] == "extract" for f in plain["findings"]), plain["findings"]
+
+    browser = accept_adapter(needs, pages, seed_url=seed, site_id="shape_a")
+    assert browser["ok"], browser["findings"]
+    assert browser["tier"] == "browser" and browser["samples"], "the DOM is what it extracted from"
 
 
 def test_an_adapter_that_finds_no_novel_is_refused(evidence_a):
@@ -290,3 +319,44 @@ def test_the_check_child_is_handed_none_of_the_app_secrets(monkeypatch):
     for secret in ("edge-credential", "machine-credential", "model-credential", "armarium.sqlite3"):
         assert secret not in json.dumps(env), f"{secret} rode into the child's environment"
     assert env.get("PYTHONPATH"), "the child cannot import the contract without it, and then every check hangs"
+
+
+def test_an_extract_that_is_a_permutation_of_the_page_is_blocked(evidence_a):
+    """The check that does not need an opinion.
+
+    A site under attack serves the chapter and a few hundred decoys and hides the decoys with CSS, so
+    the bytes are a permutation and the rendered page is the book. An adapter written against the
+    bytes produces the chapter's own sentences in an order no reader was shown — which is why it reads
+    like prose, and why a reviewer that misses it lets a scrambled book into the library. Only the
+    rendered page knows the order, so only the rendered page can settle it.
+    """
+    import base64
+
+    chapter = next(p for p in evidence_a["pages"] if "/read/" in p["url"] and not p["url"].endswith("/"))
+    seed = evidence_a["pages"][0]["url"]
+    para = "<p>{}</p>"
+    real = [f"paragraph number {i} of the chapter, long enough to be one" for i in range(1, 7)]
+    # the bytes: every paragraph, shuffled, and a copy of each hidden by CSS
+    served = "".join(para.format(t) for t in [real[3], real[0], real[5], real[1], real[4], real[2]])
+    hidden = "".join(f'<p style="display:none">{t}</p>' for t in reversed(real))
+    shell = "<html><body><h1 id='BookName'>Chapter 1</h1><span id='Content'>{}</span></body></html>"
+    bytes_page = shell.format(served + hidden)
+    # the page a reader sees: the same paragraphs, in order, and nothing else
+    seen = shell.format("".join(para.format(t) for t in real))
+    pages = [dict(p, rendered_b64="") for p in evidence_a["pages"]]
+    pages = [
+        dict(p, raw_b64=base64.b64encode(bytes_page.encode()).decode(), rendered_b64=base64.b64encode(seen.encode()).decode())
+        if p["url"] == chapter["url"]
+        else p
+        for p in pages
+    ]
+
+    out = accept_adapter(SHAPE_A_SOURCE, pages, seed_url=seed, site_id="shape_a")
+    blocked = [f for f in out["findings"] if f["kind"] == "needs_browser" and f["blocking"]]
+    assert blocked, out["findings"]
+    assert "order the rendered page does not have them in" in blocked[0]["detail"]
+
+    # and the same page read through the browser is the book, which is the whole point of the tier
+    honest = _broken(SHAPE_A_SOURCE, "needs_browser = False", "needs_browser = True")
+    good = accept_adapter(honest, pages, seed_url=seed, site_id="shape_a")
+    assert not [f for f in good["findings"] if f["kind"] == "needs_browser"], good["findings"]

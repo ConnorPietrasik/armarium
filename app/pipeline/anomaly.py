@@ -169,7 +169,7 @@ def park(db: DB, chapter_id: int, novel_id: int, anomalies: Sequence[Anomaly], *
     db.event("anomaly", detail, novel_id=novel_id, chapter_id=chapter_id)
     row = db.conn.execute("select state from novels where id = ?", (novel_id,)).fetchone()
     if row and row["state"] not in ("blocked",):
-        db.conn.execute("update novels set error = ? where id = ?", (f"{PARK_PREFIX}{detail[:400]}", novel_id))
+        db.conn.execute("update novels set error = ? where id = ?", (f"{PARK_PREFIX}{detail}", novel_id))
 
 
 def flag_novel(db: DB, novel_id: int, anomalies: Sequence[Anomaly]) -> None:
@@ -179,4 +179,4 @@ def flag_novel(db: DB, novel_id: int, anomalies: Sequence[Anomaly]) -> None:
     row = db.conn.execute("select state from novels where id = ?", (novel_id,)).fetchone()
     if row is None or row["state"] == "blocked":
         return
-    db.conn.execute("update novels set error = ? where id = ?", (f"{FLAG_PREFIX}{detail[:400]}", novel_id))
+    db.conn.execute("update novels set error = ? where id = ?", (f"{FLAG_PREFIX}{detail}", novel_id))

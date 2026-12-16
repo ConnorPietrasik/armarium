@@ -140,7 +140,7 @@ def wait(db: DB, job_id: int, *, until: float, reason: str) -> None:
     """Put a claimed row back to `ready` at a future moment, with the reason visible while it waits."""
     db.write(
         "update jobs set state = 'ready', claimed_by = null, claimed_at = null, last_error = ?, not_before = ? where id = ?",
-        (reason[:400], float(until), job_id),
+        (reason, float(until), job_id),
     )
 
 
@@ -171,7 +171,7 @@ def park(db: DB, job_id: int, reason: str) -> None:
     """Park a row whose *handler* decided retrying is pointless."""
     db.write(
         "update jobs set state = 'parked', last_error = ?, finished_at = ?, claimed_by = null where id = ?",
-        (reason[:400], now(), job_id),
+        (reason, now(), job_id),
     )
 
 
@@ -179,7 +179,7 @@ def park_ready_for_novel(db: DB, novel_id: int, reason: str) -> int:
     """Park what is waiting for one novel, and nothing that is in flight."""
     return db.changed(
         "update jobs set state = 'parked', claimed_by = null, finished_at = ?, last_error = ? where novel_id = ? and state = 'ready'",
-        (now(), reason[:400], novel_id),
+        (now(), reason, novel_id),
     )
 
 

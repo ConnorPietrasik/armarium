@@ -62,7 +62,7 @@ class HttpFetcher:
             raise Blocked(url, None, f"{type(e).__name__}: {e}") from e
         self.recorded.append({"url": url, "status": r.status_code, "ms": int((time.monotonic() - t0) * 1000)})
         if r.status_code in (401, 403, 429):
-            raise Blocked(url, r.status_code, r.text[:160])
+            raise Blocked(url, r.status_code, r.text)
         return Fetched(url=url, status=r.status_code, body=r.content, headers=dict(r.headers), via="http")
 
     def bytes_only(self) -> HttpFetcher:

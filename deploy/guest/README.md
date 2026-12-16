@@ -1,8 +1,8 @@
 # The scraper VM (`deploy/guest/`)
 
 The guest is a small Arch box whose jobs are: fetch novel pages, politely, through a proxy
-that refuses everything not on a list the app owns; post the result back over one unrouted
-port; and **run the translation agents** — headless `pi` runs, one per role per chapter, in
+that refuses the hosts on its own list and journals every request; post the result back over one
+unrouted port; and **run the translation agents** — headless `pi` runs, one per role per chapter, in
 here rather than in the app container, because the text they read is hostile scraped input and
 a tool-using agent eating it belongs in the box that already eats hostile web pages. It has no
 database and no panel. It reaches exactly one model endpoint, because the app
@@ -11,7 +11,7 @@ pushed that exception and nothing else.
 ```
 app container ── POST /dispatch/{probe,scrape} ──▶ guest agent :ARMARIUM_GUEST_PORT
       │                                                   ├─ adapter → HttpFetcher → 127.0.0.1 proxy → site
-      │                                                   │            └─ needs_browser → chromium --dump-dom → same proxy
+      │                                                   │            └─ needs_browser → chromium (CDP over Xvfb) → same proxy
       │                                                   ├─ POST /guest/router → the agent's one egress exception
       │                                                   └─ pi (read/grep/find/ls/write, never bash) ──▶ model router
       └──── POST /machine/{scrape,events} ◀───────────────┘
@@ -25,7 +25,8 @@ app container ── POST /dispatch/{probe,scrape} ──▶ guest agent :ARMARI
 | `build.sh` | Builds the image: pinned Arch bootstrap → `pacman -Syu` package set → the app's guest half → proxy, firewall, units → qcow2 + kernel + initrd + `manifest.json` → `domain.xml`. Run as root, from the repo, on the host that will run the VM. |
 | `pins.json` | The base tarball (URL + sha256), the package set, the pinned `pi` version, and disk/RAM/vCPU (16 GB / 8 vCPU / 32 G; `build.sh --dev` sizes to this host instead). `images/manifest.json` records which profile was built and what was actually installed after the full upgrade (`pi --version` included; the build refuses to ship if it does not match the pin). |
 | `parse_env.py` | Literal `.env` reader for the shell scripts. Nothing here sources `.env`: `build.sh` runs as root and a sourced env file executes whatever is in it. |
-| `guest/armarium-proxy.py` | The only way out of the guest, and it carries no policy: the firewall decides what it may reach. Loopback-bound by construction, and every request is one journald line. |
+| `guest/armarium-proxy.py` | The only way out of the guest. One piece of policy — `blocklist.json`, the hosts this box refuses before a byte leaves — and everything else about what may be reached is the firewall's business. Loopback-bound by construction, and every request is one journald line, refusals included. |
+| `blocklist.py`, `guest/blocklist.json` | The refused hosts, and the tool that grows the list from the proxy's own journal (`make blocklist` reads the running box's; `--apply` merges the proposals in). The list lands in the image on the next `build.sh`. |
 | `guest/armarium-nftables.sh` | Egress policy: drop by default, drop the guest's own addresses (RFC1918, loopback, link-local, 0/8) before the proxy's egress accept, allow only the proxy's uid on `ARMARIUM_EGRESS_PORTS` (production `80 443`, numbers only or the install refuses), DNS to the gateway, and the app's submit port; `ARMARIUM_EGRESS_PRIVATE` is the one exception; ingress: only the dispatch port from the edge/ops segments plus ssh from ops; everything else dropped and counted. It records what it installed to `/run/armarium/firewall-state.json` (python-written, group-readable) so `/guest/healthz` can tell the doctor what the kernel is actually doing. |
 | `guest/armarium-agent-smoke.sh` | "Does the agent runtime work in *this* box?" Not a daemon: renders `models.json`, writes a two-line invented chapter with two library entries, runs one translator turn as the unprivileged agent user, fails if `pi` is missing, if the agent reached the router but used none of its tools (it's supposed to *look names up*, not guess from the index line), or if it wrote no `draft.md`. Run by `local-loop.sh` when `ARMARIUM_PI_MODEL` is set, or by hand. |
 | `guest/systemd/armarium-nft.path` | The handoff that keeps the agent unprivileged: app pushes `/var/lib/armarium/router-exception.json`, agent leaves a `router-exception.<digest>.req` request file, `PathExistsGlob=` fires `armarium-nft-reload.service` (root-run); the process reading hostile text never gets the ability to open its own firewall. Triggered by `PathExistsGlob=`, not `PathChanged=`, because the agent publishes by `os.replace`. |
@@ -47,7 +48,7 @@ app container ── POST /dispatch/{probe,scrape} ──▶ guest agent :ARMARI
   root:armarium) holds the machine token *and* the model key: egress is confined to the router
   and the app's submit listener, plus whatever the web reaches through the proxy, and that is
   what the units and the firewall exist to keep true.
-* Five units. The agent holds the token; the proxy holds no policy at all; the nft
+* Five units. The agent holds the token; the proxy holds the refusal list and nothing else; the nft
   handoff is the only thing in the box that can change the firewall.
 * Two accounts: `armarium` (agent, and the uid the router exception is bound to) and
   `armarium-proxy` (proxy).

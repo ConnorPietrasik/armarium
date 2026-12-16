@@ -21,8 +21,8 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 MemoryDenyWriteExecute=no
 CapabilityBoundingSet=
-# the proxy carries no policy: the firewall decides what it may reach, this only says where it listens
 Environment=ARMARIUM_GUEST_PROXY_LISTEN=127.0.0.1:@PROXYPORT@
+Environment=ARMARIUM_BLOCKLIST=@BLOCKLIST@
 
 [Install]
 WantedBy=multi-user.target

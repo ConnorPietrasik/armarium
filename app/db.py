@@ -232,7 +232,9 @@ DEFAULT_SETTINGS: dict[str, object] = {
         # --- the adapter pipeline ---------------------------------------------------------------
         "adapter_rounds": 3,
         "adapter_evidence_pages": 5,
-        "adapter_evidence_budget_s": 900,
+        # A walk renders every page, and one render can take the browser's whole timeout: the budget
+        # has to cover the pages it bounds, or a slow site reads as a cut-off one.
+        "adapter_evidence_budget_s": 7200,
         "max_output_tokens": None,
         "context_window": None,
         "roles": {},

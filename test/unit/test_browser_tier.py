@@ -17,6 +17,28 @@ HTML = b"<html><body><p>chapter text</p></body></html>"
 PROXY = "http://127.0.0.1:8888"
 
 
+class _FakeProc:
+    """A browser process that is there, and is killed when the render is over."""
+
+    pid = 4242
+    stderr = None
+
+    def __init__(self, argv=None, **_kw):
+        self.argv = argv
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        pass
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
 class FakeBrowser:
     """Records what it was asked to render, and hands back a DOM."""
 
@@ -172,21 +194,123 @@ def test_a_render_that_dies_during_evidence_travels_as_its_own_error():
 # --- the renderer itself -----------------------------------------------------
 
 
-def test_the_argv_goes_through_the_proxy_and_keeps_one_profile_per_site(tmp_path):
+def test_the_argv_is_a_real_browser_and_goes_through_the_proxy(tmp_path):
     box = B.Chromium(bin="chromium", proxy="http://127.0.0.1:8888", profiles=tmp_path / "profiles")
-    argv = box.argv("https://a.example/read/1.html", site="a_example", user_agent="UA/1")
-    assert argv[0] == "chromium" and argv[-1] == "https://a.example/read/1.html"
+    argv = box.argv(9333, site="a_example", user_agent="UA/1")
+    assert argv[0] == "chromium" and argv[-1] == "about:blank", "the tier navigates itself, over CDP"
     assert "--proxy-server=http://127.0.0.1:8888" in argv, "egress is the proxy's gate, not chrome's"
     assert f"--user-data-dir={tmp_path / 'profiles' / 'a_example'}" in argv
-    assert "--user-agent=UA/1" in argv and "--dump-dom" in argv
-    assert any(a.startswith("--virtual-time-budget=") for a in argv), "JS needs time to run"
-    assert "--no-sandbox" in argv, "the agent unit has no capabilities to sandbox with"
+    assert "--user-agent=UA/1" in argv
+    assert "--remote-debugging-port=9333" in argv and "--remote-debugging-address=127.0.0.1" in argv
+    assert "--disable-blink-features=AutomationControlled" in argv, "attaching must not set navigator.webdriver"
+
+
+def test_the_argv_carries_no_tell_a_page_can_read(tmp_path):
+    """A site that will not answer plain HTTP is usually checking whether it is being read. --headless
+    says so in the user agent before a byte of content is fetched, and attaching without the blink flag
+    sets navigator.webdriver. Those are the tells; the rest of the launch line is not visible to a
+    page at all, --no-sandbox included."""
+    box = B.Chromium(bin="chromium", proxy=PROXY, profiles=tmp_path / "profiles")
+    argv = " ".join(box.argv(9333, site="a_example"))
+    for tell in ("--headless", "--disable-gpu", "--dump-dom", "--virtual-time-budget"):
+        assert tell not in argv, f"{tell} announces the tier to every site this box visits"
+    assert "--disable-blink-features=AutomationControlled" in argv, "and attaching must not set navigator.webdriver"
 
 
 def test_a_profile_name_that_is_not_a_path_cannot_escape_the_profiles_dir(tmp_path):
     box = B.Chromium(profiles=tmp_path / "profiles")
-    argued = next(a for a in box.argv("https://a/x", site="../../etc/passwd") if a.startswith("--user-data-dir="))
+    argued = next(a for a in box.argv(9333, site="../../etc/passwd") if a.startswith("--user-data-dir="))
     assert argued == f"--user-data-dir={tmp_path / 'profiles' / 'etc-passwd'}"
+
+
+def test_the_render_env_names_a_screen_and_a_place_for_the_browser_to_put_its_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    box = B.Chromium(profiles=tmp_path / "p")
+    box.screen.display = ":97"
+    env = box.env()
+    assert env["DISPLAY"] == ":97" and env["HOME"] == str(tmp_path / "p")
+    assert env["XDG_RUNTIME_DIR"] == str(tmp_path / "p" / "runtime"), "no runtime dir and chromium complains on every start"
+
+
+def test_a_screen_is_the_box_s_own_and_never_a_caller_s(tmp_path):
+    """A caller that could name the display could draw on another render's screen."""
+    box = B.Chromium(profiles=tmp_path / "p", screen=B.Screen(bin="no-such-Xvfb", sockets=tmp_path))
+    assert box.installed is False, "no browser and no screen: this box cannot render"
+    with pytest.raises(B.NoBrowser) as exc:
+        box.screen.start()
+    assert "no-such-Xvfb" in str(exc.value)
+
+
+def test_a_display_that_will_not_take_is_tried_again_on_the_next_number(tmp_path, monkeypatch):
+    """A stale socket from a server that died, or a number something else is on, is a reason to try
+    the next display — not to tell the operator this box cannot render."""
+    import subprocess as sp
+
+    (tmp_path / "X90").touch()  # a socket nobody serves: stale, not taken
+    tried: list[str] = []
+
+    class Dead:
+        """A server that exits at once, saying why — the only place the why exists."""
+
+        returncode = 1
+
+        def __init__(self, argv, **_kw):
+            tried.append(argv[1])
+            err = _kw.get("stderr")
+            if err is not None:
+                err.write(b"xvfb: Server already active for display 0\n")
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    class Up:
+        def __init__(self, argv, **_kw):
+            tried.append(argv[1])
+            (tmp_path / f"X{argv[1].lstrip(':')}").touch()
+            self.stderr = None
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return None
+
+        def send_signal(self, sig):
+            pass
+
+    calls = {"n": 0}
+
+    def popen(argv, **_kw):
+        calls["n"] += 1
+        return Up(argv) if calls["n"] > 1 else Dead(argv, **_kw)
+
+    monkeypatch.setattr(sp, "Popen", popen)
+    monkeypatch.setattr(B.shutil, "which", lambda _n: "/usr/bin/Xvfb")
+    screen = B.Screen(bin="Xvfb", sockets=tmp_path)
+    assert screen.start() == ":91"
+    assert tried == [":90", ":91"], "a display with a stale socket is tried, then abandoned"
+
+    calls["n"] = 0
+    monkeypatch.setattr(sp, "Popen", lambda argv, **_kw: Dead(argv, **_kw))
+    alone = B.Screen(bin="Xvfb", sockets=tmp_path)
+    with pytest.raises(B.NoBrowser) as exc:
+        alone.start()
+    assert "Server already active" in str(exc.value), "Xvfb's own words, or the operator is guessing"
+
+
+def test_the_strip_removes_what_a_reader_cannot_see():
+    """The bytes are the chapter and a hundred decoys; the page a reader sees is the chapter. A
+    renderer that hands back the first one hands an adapter a permutation to write against."""
+    script = B.VISIBLE_DOM
+    assert "checkVisibility" in script, "the browser's own answer is the only honest test of 'can a reader see this'"
+    assert "visibilityProperty" in script and "opacityProperty" in script, (
+        "…and it has to be asked about the ways CSS hides: a default call keeps `visibility:hidden` and `opacity:0`"
+    )
+    assert "outerHTML" in script and "remove" in script
+    assert 'closest("head")' in script, "the head is metadata, not furniture: title and og:novel:* must survive"
 
 
 def test_a_missing_binary_is_a_named_refusal_and_never_a_spawn(tmp_path):
@@ -195,6 +319,15 @@ def test_a_missing_binary_is_a_named_refusal_and_never_a_spawn(tmp_path):
     with pytest.raises(B.NoBrowser) as exc:
         box.render("https://a.example/x")
     assert "no-such-chromium-here" in str(exc.value)
+
+
+def _rendering_box(tmp_path):
+    """A box that can render: the binary, the screen and the door are all stubbed out."""
+    box = B.Chromium(proxy=PROXY, profiles=tmp_path / "p")
+    box.screen = B.Screen(bin="sh", sockets=tmp_path)
+    box.screen.display = ":97"
+    box.screen.proc = _FakeProc()  # a screen that is already up: nothing to start, nothing to wait for
+    return box
 
 
 def test_a_box_already_rendering_says_busy_and_not_missing(tmp_path, monkeypatch):
@@ -219,27 +352,30 @@ def test_a_render_with_no_proxy_is_refused_instead_of_hanging(tmp_path, monkeypa
     assert "ARMARIUM_GUEST_PROXY" in str(exc.value)
 
 
-def test_a_renderer_that_exits_non_zero_says_what_it_said(tmp_path, monkeypatch):
-    def run(argv, **_kw):
-        return subprocess.CompletedProcess(argv, 1, b"", b"chromium: error while loading shared libraries")
+def test_a_browser_that_never_opens_its_door_says_what_it_said(tmp_path, monkeypatch):
+    class Dead(_FakeProc):
+        def poll(self):
+            return 1
 
-    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(B.shutil, "which", lambda _n: "/usr/bin/chromium")
+    monkeypatch.setattr(B, "_free_port", lambda: 1)
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **_kw: Dead())
+    monkeypatch.setattr(B.Chromium, "_listening", lambda self, port, deadline: False)
     with pytest.raises(B.NoBrowser) as exc:
-        B.Chromium(proxy=PROXY, profiles=tmp_path / "p").render("https://a.example/x")
-    assert "shared libraries" in str(exc.value)
+        _rendering_box(tmp_path).render("https://a.example/x")
+    assert "browser door" in str(exc.value)
 
 
 def test_one_render_at_a_time_because_the_box_has_one_memory_ceiling(tmp_path, monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    def run(argv, **_kw):
+    def render(self, url, **_kw):
         started.set()
         release.wait(5)
-        return subprocess.CompletedProcess(argv, 0, HTML, b"")
+        return HTML
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(B.Chromium, "_render", render)
     monkeypatch.setattr(B.shutil, "which", lambda _n: "/usr/bin/chromium")
     box = B.Chromium(proxy=PROXY, profiles=tmp_path / "p", timeout_s=0.3)
     threading.Thread(target=lambda: box.render("https://a/1"), daemon=True).start()
@@ -250,18 +386,22 @@ def test_one_render_at_a_time_because_the_box_has_one_memory_ceiling(tmp_path, m
     release.set()
 
 
-def test_a_missing_dom_is_a_site_that_never_answered(tmp_path, monkeypatch):
-    """A load failure is the same fact the http tier raises `Blocked` for, so the app parks the
-    novel instead of retrying a page that is not there."""
+def test_a_page_the_browser_could_not_be_driven_on_is_the_site_answering(tmp_path, monkeypatch):
+    """A door that will not open is the site's answer, not the box's: the novel is parked, not
+    retried — the same fact the http tier raises `Blocked` for."""
+    from app.guest import cdp
 
-    def run(argv, **_kw):
-        return subprocess.CompletedProcess(argv, 0, b"", b"ERROR: Page load failed: net::ERR_NAME_NOT_RESOLVED")
+    async def refuse(url, **_kw):
+        raise cdp.CdpError("the browser on 1 has no page to drive")
 
-    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(B.shutil, "which", lambda _n: "/usr/bin/chromium")
+    monkeypatch.setattr(B, "_free_port", lambda: 1)
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **_kw: _FakeProc())
+    monkeypatch.setattr(B.Chromium, "_listening", lambda self, port, deadline: True)
+    monkeypatch.setattr(cdp, "render", refuse)
     with pytest.raises(Blocked) as exc:
-        B.Chromium(proxy=PROXY, profiles=tmp_path / "p").render("https://a.example/x")
-    assert "returned no DOM" in str(exc.value) and "ERR_NAME_NOT_RESOLVED" in str(exc.value)
+        _rendering_box(tmp_path).render("https://a.example/x")
+    assert "no page to drive" in str(exc.value)
 
 
 def test_the_agent_reports_whether_it_can_render(tmp_path, monkeypatch):
@@ -288,3 +428,127 @@ def test_the_guest_hands_the_adapter_s_identity_to_the_renderer(tmp_path):
     with guest.fetcher(None) as f:
         assert f.needs_browser is False and f.site == ""
     assert guest.fetcher(site="a.example").site == "a.example", "the evidence pass has no adapter: the site names the profile"
+
+
+# --- the render pass: the bytes and the DOM, side by side ---------------------
+
+
+class Pages:
+    """A fetcher over one page, with an optional browser, that records what it was asked for."""
+
+    def __init__(self, body: bytes = HTML, *, browser=None, dom: bytes = b"") -> None:
+        self.body = body
+        self.dom = dom or body
+        self.browser = browser
+        self.loads: list[bool] = []
+
+    def fetch(self, url, *, headers=None, browser=None):
+        self.loads.append(bool(browser))
+        return Fetched(url=url, status=200, body=self.dom if browser else self.body)
+
+    def bytes_only(self):
+        return self
+
+
+def test_a_render_pass_keeps_the_bytes_and_puts_the_dom_beside_them(site):
+    """A site that answers the same url twice has two copies of the page, and the evidence keeps both."""
+    import base64
+
+    from app.pacing import Pacer
+
+    fetch = Pages(
+        "<html><body><p>第一章</p></body></html>".encode(),
+        browser=FakeBrowser(),
+        dom="<html><body><p>第一章</p><p>广告</p></body></html>".encode(),
+    )
+    pace = Pacer()
+    out = collect_evidence(fetch, site.url("/read/27965/2.html"), limit=1, pacer=pace, sleep=lambda _s: None, render=True)
+    page = out["pages"][0]
+    assert page["rendered"] and page["raw_b64"] != page["rendered_b64"], "one copy is not two"
+    assert base64.b64decode(page["raw_b64"]) == "<html><body><p>第一章</p></body></html>".encode()
+    assert "广告" in base64.b64decode(page["rendered_b64"]).decode()
+    assert fetch.loads == [False, True], "the bytes first, then the render"
+    assert int((pace.to_dict().get("127.0.0.1") or {}).get("requests") or 0) >= 2, "a render is an ask, and it is counted"
+
+
+def test_rendering_is_not_the_default(site):
+    fetch = Pages(browser=FakeBrowser())
+    out = collect_evidence(fetch, site.url("/read/27965/2.html"), limit=1, sleep=lambda _s: None)
+    assert not out["pages"][0].get("rendered_b64"), "a page nobody asked to render has one copy"
+    assert fetch.loads == [False]
+
+
+def test_a_box_that_cannot_render_is_not_asked_even_when_a_round_does(site):
+    fetch = Pages()
+    out = collect_evidence(fetch, site.url("/read/27965/2.html"), limit=1, sleep=lambda _s: None, render=True)
+    assert out["pages"], "no browser is not a failed gather"
+    assert not out["pages"][0].get("rendered_b64")
+    assert fetch.loads == [False]
+
+
+# --- and the check reads the copy the draft says it reads ---------------------
+
+
+def test_the_replay_serves_the_tier_the_adapter_declared():
+    import base64
+
+    from app.scrape_contract import ReplayFetcher
+
+    raw = b"<html><body><p>bytes</p></body></html>"
+    dom = b"<html><body><p>dom</p></body></html>"
+    pages = [{"url": "https://a.example/1", "raw_b64": base64.b64encode(raw).decode(), "rendered_b64": base64.b64encode(dom).decode()}]
+
+    assert ReplayFetcher(pages).fetch("https://a.example/1").body == raw
+    assert ReplayFetcher(pages, browser=True).fetch("https://a.example/1").body == dom
+
+    only_bytes = [{"url": "https://a.example/1", "raw_b64": base64.b64encode(raw).decode()}]
+    with pytest.raises(FetchError) as exc:
+        ReplayFetcher(only_bytes, browser=True).fetch("https://a.example/1")
+    assert "not rendered" in str(exc.value), "silently handing over the bytes would grade the wrong copy"
+
+
+def test_the_coverage_guard_asks_the_pool_the_tier_serves():
+    """A browser-tier draft is graded against the DOM, so a page with no rendered copy is one it cannot read."""
+    import base64
+
+    from app.scrape_contract import ReplayFetcher
+
+    raw = base64.b64encode(b"<html><body><p>bytes</p></body></html>").decode()
+    dom = base64.b64encode(b"<html><body><p>dom</p></body></html>").decode()
+    both = [{"url": "https://a.example/1", "raw_b64": raw, "rendered_b64": dom}]
+    unrendered = [{"url": "https://a.example/1", "raw_b64": raw}]
+    assert ReplayFetcher(both, browser=True).has("https://a.example/1")
+    assert not ReplayFetcher(unrendered, browser=True).has("https://a.example/1"), "the DOM is the only copy this tier reads"
+    assert ReplayFetcher(unrendered).has("https://a.example/1")
+
+
+# --- what the renderer does not carry ----------------------------------------
+
+
+def test_the_renderer_loads_no_extension(tmp_path):
+    """`--load-extension` stops a headed chromium from opening its browser door at all: measured on
+    this image, and the door is the whole render tier. The box's list of hosts is armarium-proxy's
+    now, which is where egress is decided — see test_blocklist.py."""
+    from app.guest import browser as BR
+
+    argv = " ".join(BR.Chromium(profiles=tmp_path / "p").argv(9333, site="a"))
+    assert "load-extension" not in argv and "disable-extensions" not in argv
+
+
+def test_the_browsers_own_words_are_what_get_reported(tmp_path):
+    """A box with no desktop makes every browser complain about dbus and crashpad. Those lines are
+    true and useless; the line that says why the render failed is the one after them."""
+    from app.guest.browser import _tail
+
+    noisy = tmp_path / "noisy.log"
+    noisy.write_bytes(
+        b"[1:1:ERROR:bus.cc:405] Failed to connect to the bus\n"
+        b"[2:2:ERROR:crashpad/util/file_io_posix.cc:146] open /sys/.../cpufreq: No such file\n"
+        b"[3:3:ERROR:zygote_linux.cc:662] write: Broken pipe (32)\n"
+    )
+    assert "Broken pipe" in _tail(noisy)
+    assert "dbus" not in _tail(noisy) and "crashpad" not in _tail(noisy)
+    assert _tail(tmp_path / "nothing.log") == "no output"
+    bare = tmp_path / "bare.log"
+    bare.write_bytes(b"[1:1:ERROR:bus.cc:405] nothing else was said\n")
+    assert "bus.cc" in _tail(bare), "with nothing else, the noise is still the only answer there is"

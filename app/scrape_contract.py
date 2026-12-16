@@ -15,6 +15,7 @@ import httpx
 
 from adapters.base import Adapter, Blocked, Fetched, Fetcher, FetchError, cross_check, host_of
 from adapters.registry import Registry, check_source, sha256
+from app.guest.browser import BrowserBusy, NoBrowser
 from app.pacing import Pacer
 from app.text.encoding import decode_bytes
 from app.text.normalize import word_count
@@ -244,10 +245,8 @@ def run_scrape(
 # --- evidence, and the acceptance of a drafted adapter -----------------------
 
 EVIDENCE_PAGES = 8
-EVIDENCE_PAGE_BYTES = 400_000
 SAMPLE_CHAPTERS = 3
 RESERVED_OTHER = 2
-SAMPLE_CHARS = 4_000
 REPLAY_SLACK = 6
 
 _TAG = re.compile(r"<[^>]+>")
@@ -329,9 +328,15 @@ def collect_evidence(
     limit: int = EVIDENCE_PAGES,
     pacer: Pacer | None = None,
     budget_s: float | None = None,
+    render: bool = False,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
-    """Fetch the handful of pages an adapter has to be written against, without an adapter."""
+    """Fetch the handful of pages an adapter has to be written against, without an adapter.
+
+    `render` keeps the DOM the browser left beside each page's bytes — a second request per page, and
+    the only ground truth there is about a site that serves a machine a permutation and a reader a
+    book. The drafting pipeline asks for it on every walk.
+    """
     if not seed_url:
         raise ValueError("collect_evidence needs a url")
     pace = pacer or Pacer()
@@ -373,17 +378,38 @@ def collect_evidence(
             pace.record_sent(host)
         try:
             got = fetch.fetch(url)
+            render_error = ""
             # Markup with no words in it is a page whose words are JavaScript, so script and style
             # text is stripped before the count. Rendering is the only way an adapter for this site
             # can be written at all: the emptiness is the evidence. The gate is `installed`, not the
             # browser's presence — a guest always carries the object; the binary may be missing.
             markup = _TAG.sub(" ", _SCRIPTISH.sub(" ", decode_bytes(got.body).text))
             browser = getattr(fetch, "browser", None)
-            if not word_count(markup) and browser is not None and getattr(browser, "installed", True):
+            can_render = browser is not None and getattr(browser, "installed", True)
+            raw_body = got.body
+            rendered_body = None
+            words_in_bytes = word_count(markup)
+            if not words_in_bytes and can_render:
                 if host:
-                    # the render is a second request to the same host, so it is charged like one
+                    # the render is a second request to the same host: it waits its own turn and is
+                    # charged like one
+                    wait = pace.reserve(host)
+                    if wait > 0:
+                        sleep(wait)
                     pace.record_sent(host)
-                got = fetch.fetch(url, browser=True)
+                rendered_body = fetch.fetch(url, browser=True).body
+            elif render and can_render and host:
+                try:
+                    # The same page again through the browser: what the bytes say and what the page
+                    # shows are two answers, and a site that reorders or injects with JavaScript has both.
+                    wait = pace.reserve(host)
+                    if wait > 0:
+                        sleep(wait)
+                    pace.record_sent(host)
+                    dom = fetch.fetch(url, browser=True)
+                    rendered_body = dom.body
+                except (FetchError, NoBrowser, BrowserBusy) as e:
+                    render_error = f"{type(e).__name__}: {e}"
         except Blocked as e:
             if not [p for p in pages if p.get("text")]:
                 raise
@@ -409,28 +435,35 @@ def collect_evidence(
                 }
             )
             continue
-        decoded = decode_bytes(got.body)
+        decoded = decode_bytes(raw_body)
         text = decoded.text
-        truncated = len(got.body) > EVIDENCE_PAGE_BYTES
-        if truncated:
-            text = text[: EVIDENCE_PAGE_BYTES // 3]
-        pages.append(
-            {
-                "name": _name_for(url, len(pages) + 1),
-                "url": url,
-                "outside": outside,
-                "status": got.status or None,
-                "encoding": decoded.encoding,
-                "bytes": len(got.body),
-                "chars": len(text),
-                "truncated": truncated,
-                "depth": depth,
-                "text": text,
-                "raw_b64": base64.b64encode(got.body).decode(),
-            }
-        )
+        if rendered_body is not None and not words_in_bytes:
+            # the bytes were a shell: what a reader gets is the DOM, and that is the page's text
+            text = decode_bytes(rendered_body).text
+        page: dict[str, Any] = {
+            "name": _name_for(url, len(pages) + 1),
+            "url": url,
+            "outside": outside,
+            "status": got.status or None,
+            "encoding": decoded.encoding,
+            "bytes": len(got.body),
+            "chars": len(text),
+            "depth": depth,
+            "text": text,
+            "raw_b64": base64.b64encode(raw_body).decode(),
+        }
+        if rendered_body is not None:
+            page["rendered"] = True
+            page["bytes_empty"] = not words_in_bytes
+            page["rendered_chars"] = len(decode_bytes(rendered_body).text)
+            page["rendered_b64"] = base64.b64encode(rendered_body).decode()
+        elif render_error:
+            page["render_error"] = render_error
+        pages.append(page)
         if host:
-            pace.note_words(host, word_count(text))
+            # What a visitor reads here is a list of links, not a book: nothing to read, so the next
+            # ask is sized off the floor and not off 30,000 words of chapter titles.
+            pace.note_words(host, 0)
         if depth < 2:
             for link in page_links(text, url):
                 if _same_prefix(link, seed_url):
@@ -468,16 +501,27 @@ def pacing_for(pace: Pacer, url: str, walked: set[str]) -> dict:
 
 
 class ReplayFetcher:
-    """A Fetcher over pages somebody already fetched."""
+    """A Fetcher over pages somebody already fetched.
 
-    def __init__(self, pages: list[dict], *, cap: int | None = None) -> None:
+    A page can be in the set twice over: the bytes the site answered with, and the DOM its own
+    JavaScript left behind. `browser=True` asks for the second, and a draft that asks for a page
+    nobody rendered is told so — handing it the bytes instead would grade the browser tier against
+    the one copy of the page it says it cannot read.
+    """
+
+    def __init__(self, pages: list[dict], *, cap: int | None = None, browser: bool = False) -> None:
         self.by_url: dict[str, bytes] = {}
+        self.rendered: dict[str, bytes] = {}
+        self.browser = bool(browser)
         for page in pages:
             raw = base64.b64decode(str(page.get("raw_b64") or "")) if page.get("raw_b64") else b""
             if not raw and page.get("text"):
                 raw = str(page["text"]).encode("utf-8")
             if raw:
                 self.by_url[str(page["url"])] = raw
+            dom = base64.b64decode(str(page.get("rendered_b64") or "")) if page.get("rendered_b64") else b""
+            if dom:
+                self.rendered[str(page["url"])] = dom
         self.cap = int(cap) if cap else len(self.by_url) + REPLAY_SLACK
         self.asked: list[str] = []
         self.missing: list[str] = []
@@ -486,18 +530,57 @@ class ReplayFetcher:
         self.asked.append(url)
         if len(self.asked) > self.cap:
             raise FetchError(url, None, f"replay budget ({self.cap} fetches) exhausted")
-        raw = self.by_url.get(url)
+        render = self.browser if browser is None else bool(browser)
+        pool, absent = (self.rendered, "not rendered in the evidence set") if render else (self.by_url, "not in the evidence set")
+        raw = pool.get(url)
         if raw is None:
             self.missing.append(url)
-            raise FetchError(url, None, "not in the evidence set")
+            raise FetchError(url, None, absent)
         return Fetched(url=url, status=200, body=raw, headers={"content-type": "text/html; charset=utf-8"})
 
     def bytes_only(self) -> ReplayFetcher:
         return self
 
+    def has(self, url: str) -> bool:
+        """Is this url in the pool `fetch` serves from — the DOM for a browser tier, the bytes otherwise?"""
+        return url in (self.rendered if self.browser else self.by_url)
+
 
 def _finding(kind: str, detail: str, *, blocking: bool = True) -> dict:
-    return {"kind": kind, "detail": detail[:500], "blocking": blocking}
+    return {"kind": kind, "detail": detail, "blocking": blocking}
+
+
+def _visible(html: str) -> str:
+    """A page's words, without its markup — the text a reader would be reading."""
+    return _TAG.sub(" ", _SCRIPTISH.sub(" ", html))
+
+
+def _out_of_order(text: str, page: str, *, min_len: int = 12, max_examples: int = 2) -> tuple[int, list[str]]:
+    """How many of `text`'s own sentences the rendered page does not have in that order.
+
+    Each paragraph is matched from a cursor that only moves forwards, so a sentence the page repeats
+    (a refrain, a teaser) is matched at the occurrence that keeps the order instead of its first
+    appearance; a paragraph that can only be found backwards is the permutation being asked about.
+    """
+    flat = re.sub(r"\s+", "", page)
+    if not flat:
+        return 0, []
+    pos = -1
+    broken = 0
+    examples: list[str] = []
+    for para in (p.strip() for p in re.split(r"\n\s*\n|\n", text)):
+        chunk = re.sub(r"\s+", "", para)
+        if len(chunk) < min_len:
+            continue
+        at = flat.find(chunk, max(pos, 0))
+        if at >= 0:
+            pos = at
+            continue
+        if flat.find(chunk) >= 0:
+            broken += 1
+            if len(examples) < max_examples:
+                examples.append(f"{para[:24]}… sits before one that came earlier")
+    return broken, examples
 
 
 def accept_adapter(
@@ -524,7 +607,6 @@ def accept_adapter(
 
     registry = Registry()
     try:
-        probe_fetch = ReplayFetcher(pages)
         adapter = registry.load_text(site_id, source)
     except AdapterRejected as e:
         return {
@@ -532,6 +614,8 @@ def accept_adapter(
             "loaded": False,
             "findings": [_finding("contract", f"{e.site_id}: {p}") for p in e.problems],
         }
+    # the tier is the adapter's to declare and the fetcher's to honour, exactly as it is in a scrape
+    probe_fetch = ReplayFetcher(pages, browser=bool(adapter.needs_browser))
 
     seed_host = host_of(seed_url)
     if not adapter.matches(seed_url):
@@ -539,6 +623,7 @@ def accept_adapter(
     hosts = [str(h).lower() for h in adapter.hosts]
     if seed_host and not any(seed_host == h or seed_host.endswith("." + h.lstrip(".")) for h in hosts):
         findings.append(_finding("routing", f"hosts {hosts} do not cover the seed host {seed_host!r}", blocking=False))
+    rendered = [str(p.get("url")) for p in pages if p.get("rendered_b64")]
     if adapter.needs_browser and rendering is False:
         findings.append(
             _finding(
@@ -546,6 +631,14 @@ def accept_adapter(
                 "needs_browser is set and this box has no browser, so every chapter this adapter "
                 "fetches would come back empty. Rebuild the guest image, or write the adapter "
                 "against plain HTTP.",
+            )
+        )
+    elif adapter.needs_browser and not rendered:
+        findings.append(
+            _finding(
+                "browser",
+                "needs_browser is set and the evidence holds no rendered copy of any page, so this "
+                "draft was graded against the bytes it says it cannot use",
             )
         )
 
@@ -570,7 +663,7 @@ def accept_adapter(
     if pr is not None and not refs:
         findings.append(_finding("identity", "probe() returned only unnumbered references", blocking=False))
     for ref in refs[:max_chapters]:
-        if ref.url not in probe_fetch.by_url:
+        if not probe_fetch.has(ref.url):
             findings.append(
                 _finding(
                     "coverage",
@@ -613,6 +706,23 @@ def accept_adapter(
             )
         if not str(ch.title or "").strip():
             findings.append(_finding("identity", f"chapter {ref.number} has no title", blocking=False))
+        dom = probe_fetch.rendered.get(ref.url)
+        if dom:
+            # The one check that does not need an opinion. A site under attack serves the chapter and
+            # a few hundred decoys and hides the decoys with CSS, so the bytes are a permutation and
+            # the rendered page is the book. An extract built from the bytes is made of the chapter's
+            # own sentences — which is why it reads like prose — in an order no reader was ever shown.
+            broken, examples = _out_of_order(stripped, _visible(decode_bytes(dom).text))
+            if broken:
+                findings.append(
+                    _finding(
+                        "needs_browser",
+                        f"chapter {ref.number}: {broken} of its sentences come out in an order the rendered page "
+                        f"does not have them in ({'; '.join(examples)}). The bytes are not the page a reader "
+                        "sees. Set needs_browser = True and read the rendered copy in pages/ — it is the book.",
+                        blocking=True,
+                    )
+                )
         samples.append(
             {
                 "number": ref.number,
@@ -620,7 +730,7 @@ def accept_adapter(
                 "url": ref.url,
                 "chars": ch.body.char_count,
                 "blocks": len(ch.body.blocks),
-                "text": text[:SAMPLE_CHARS] + ("\n\n[…sample cut…]" if len(text) > SAMPLE_CHARS else ""),
+                "text": text,
             }
         )
     if pr is not None and len(refs) > max_chapters:
@@ -684,5 +794,7 @@ def accept_adapter(
         "bulk": bulk_note,
         "fetched": len(probe_fetch.asked),
         "evidence": len(pages),
+        "rendered": len(rendered),
+        "tier": "browser" if adapter.needs_browser else "http",
         "findings": findings,
     }

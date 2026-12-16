@@ -425,7 +425,7 @@ def finish_agent_run(
         "where job_id = ?",
         (
             state,
-            reason[:500],
+            reason,
             events_path or None,
             translation_id,
             json.dumps(files or [], ensure_ascii=False),

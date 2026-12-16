@@ -345,7 +345,7 @@ class Worker:
                     job.novel_id,
                     job.chapter_id,
                 )
-                jobs.finish(self.db, job.id, ok=False, error=str(e)[:400], park=True)
+                jobs.finish(self.db, job.id, ok=False, error=str(e), park=True)
                 done.append((job.id, f"parked: {type(e).__name__}: {e}"))
                 continue
             finally:
@@ -556,9 +556,9 @@ class Worker:
                 provider=provider,
             )
         except (agent_config.RoleConfig, translate_contract.Contract) as e:
-            return {"ok": False, "reason": str(e)[:400], "park": True}
+            return {"ok": False, "reason": str(e), "park": True}
         except OSError as e:
-            return {"ok": False, "wait_s": RETRY_S, "reason": f"library: {e}"[:400]}
+            return {"ok": False, "wait_s": RETRY_S, "reason": f"library: {e}"}
         in_flight = repo.latest_agent_run(self.db, int(job.chapter_id), role)
         verdict = self.silent_run_guard(job, role, in_flight, subject=f"chapter {job.chapter_id}")
         if verdict is not None:
@@ -644,9 +644,9 @@ class Worker:
                 site_id=site_id,
                 reason=str(e),
             )
-            return {"ok": False, "park": True, "reason": str(e)[:400]}
+            return {"ok": False, "park": True, "reason": str(e)}
         except OSError as e:
-            return {"ok": False, "wait_s": RETRY_S, "reason": f"adapter job files: {e}"[:400]}
+            return {"ok": False, "wait_s": RETRY_S, "reason": f"adapter job files: {e}"}
         return agent_dispatch.dispatch(
             self.db,
             self.store,
@@ -740,7 +740,7 @@ class Worker:
         try:
             health = self.vm.healthz()
         except VMError as e:
-            return f"the scraper VM did not answer: {e.reason[:160]}"
+            return f"the scraper VM did not answer: {e.reason}"
         loaded = dict(health.get("adapter_digests") or {})
         if site_id and self.store is not None and site_id not in loaded:
             pushed = (self.sync_adapters() or {}).get("pushed") or []
@@ -784,7 +784,7 @@ class Worker:
                     job.novel_id,
                 )
             if e.status == 409:
-                repo.set_novel_state(self.db, int(job.novel_id), "blocked", error=e.reason[:400])
+                repo.set_novel_state(self.db, int(job.novel_id), "blocked", error=e.reason)
             return {"ok": False, "reason": f"dispatch: {e.reason}", "park": e.status in (401, 409)}
         return {
             "ok": bool(out.get("submitted")),

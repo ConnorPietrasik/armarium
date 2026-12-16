@@ -300,6 +300,28 @@ def test_findings_are_lines_and_not_a_json_document():
     assert findings[2]["unknown_kind"] == "made_up_kind" and findings[2]["kind"] == "addition"
 
 
+def test_a_finding_wrapped_over_two_lines_is_one_finding():
+    """The brief's own example wraps. Cutting each finding at its first line hands the next round half
+    a sentence, which is how a round gets spent guessing what the reviewer meant."""
+    findings = parse_findings(
+        "\n".join(
+            [
+                "- [blocking] mis_parse: samples/03-chapter.md starts with the site's breadcrumb",
+                "  (页 > 仙侠 > 第3页) which sits above the article in pages/04.html; the",
+                "  container rule needs the <article> element",
+                "",
+                "- [cosmetic] register: " + '"swordsman" for 修士 is too casual',
+            ]
+        )
+    )
+    assert len(findings) == 2, findings
+    assert findings[0]["detail"] == (
+        "samples/03-chapter.md starts with the site's breadcrumb (页 > 仙侠 > 第3页) which sits "
+        "above the article in pages/04.html; the container rule needs the <article> element"
+    )
+    assert findings[1]["detail"] == '"swordsman" for 修士 is too casual'
+
+
 def test_compare_is_generous_about_length_and_honest_about_a_stub():
     source = "风很大。\n\n" * 200
     full = "The wind was loud.\n\n" * 200

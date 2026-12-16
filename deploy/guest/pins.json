@@ -19,7 +19,9 @@
     "openssh",
     "python",
     "python-httpx",
-    "rsync"
+    "python-websockets",
+    "rsync",
+    "xorg-server-xvfb"
   ],
   "pi": {
     "package": "@earendil-works/pi-coding-agent",
@@ -30,5 +32,5 @@
   "ram_mb": 16384,
   "vcpus": 8,
   "sizing_note": "Sized with headroom on a 50 GB host: 16 GB of RAM for two concurrent agent runs, 32 GB of root for the image. How many agent runs fit is decided by MemoryMax on armarium-agent.service, not by ram_mb.",
-  "note": "chromium is the browser tier, and it is the only way out for a page that will not answer plain HTTP: it renders through armarium-proxy, so it leaves the box the only way the box has. `fd` is not cosmetic: pi's find tool shells out to it and the box has no network to download one."
+  "note": "chromium is the browser tier, and it is the only way out for a page that will not answer plain HTTP: it renders through armarium-proxy, so it leaves the box the only way the box has. Xvfb is the screen a headed chromium draws on, and python-websockets carries the CDP wire it is driven over. `fd` is not cosmetic: pi's find tool shells out to it and the box has no network to download one."
 }

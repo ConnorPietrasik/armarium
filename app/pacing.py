@@ -21,7 +21,10 @@ class DomainState:
     last_request_at: float = 0.0
     next_allowed_at: float = 0.0
     requests: int = 0
-    last_words: int = 0
+    #: what the last fetch weighed. None is "nobody has weighed this site yet", 0 is "this page
+    #: weighed nothing a reader would read" — a table of contents, an author index. They are not the
+    #: same thing and the gap they draw is not the same gap.
+    last_words: int | None = None
 
 
 _DOMAIN_FIELDS = frozenset(f.name for f in fields(DomainState))
@@ -83,10 +86,15 @@ class Pacer:
         mult = min(pol.band_high, max(pol.band_low, math.exp(self.rng.gauss(0.0, pol.spread))))
         return max(pol.floor_s, base * mult)
 
-    def note_words(self, domain: str, words: int) -> None:
-        """What the last fetch weighed. It is what the next gap is shaped by."""
+    def note_words(self, domain: str, words: int | None) -> None:
+        """What the last fetch weighed. It is what the next gap is shaped by.
+
+        Pass the prose. A page with no article on it — a chapter list, an author index — weighed
+        nothing a reader read, and sizing the next wait off its markup puts a half-hour debt in front
+        of the first chapter of a book.
+        """
         with self.lock:
-            self.domain(domain).last_words = int(words or 0)
+            self.domain(domain).last_words = None if words is None else int(words)
 
     def reserve(self, domain: str) -> float:
         """Claim this domain's next slot: how long to wait before it opens.
@@ -163,4 +171,11 @@ def _read_state(path: Path) -> dict:
 def _is_state(domain: str, v: object) -> bool:
     if not isinstance(v, dict) or set(v) - _DOMAIN_FIELDS or v.get("domain") != domain:
         return False
-    return all(isinstance(v[k], (int, float)) and not isinstance(v[k], bool) for k in _NUMERIC_FIELDS if k in v)
+    for k in _NUMERIC_FIELDS:
+        if k not in v:
+            continue
+        if v[k] is None and k == "last_words":
+            continue  # an unweighed site, which is a state and not a corrupt one
+        if not isinstance(v[k], (int, float)) or isinstance(v[k], bool):
+            return False
+    return True

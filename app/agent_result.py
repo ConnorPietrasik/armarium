@@ -649,8 +649,8 @@ def _refuse(
 ) -> dict:
     endpoint = str(result.get("model_error") or "").strip()
     if endpoint:
-        problems = [{"kind": "endpoint", "detail": endpoint[:400]}, *(problems or [])]
-    detail = "; ".join(p["detail"] if isinstance(p, dict) else str(p) for p in (problems or ["refused"]))[:500]
+        problems = [{"kind": "endpoint", "detail": endpoint}, *(problems or [])]
+    detail = "; ".join(p["detail"] if isinstance(p, dict) else str(p) for p in (problems or ["refused"]))
     novel_id = int(result.get("novel_id") or 0) or None
     chapter_id = int(result.get("chapter_id") or 0) or None
     repo.finish_agent_run(
@@ -665,7 +665,7 @@ def _refuse(
         usage=usage,
     )
     if chapter_id:
-        repo.set_chapter_state(db, chapter_id, "failed", f"agent {result.get('role')}: {detail}"[:400])
+        repo.set_chapter_state(db, chapter_id, "failed", f"agent {result.get('role')}: {detail}")
     elif novel_id and result.get("role") in translate_contract.ADAPTER_ROLES:
         from app import adapter_loop
 

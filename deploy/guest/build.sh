@@ -203,7 +203,7 @@ GUEST_MODULES=(
   app/library/__init__.py app/library/entries.py app/library/index.py app/library/layout.py
   app/text/__init__.py app/text/encoding.py app/text/normalize.py
   app/text/html_extract.py app/text/split.py app/text/numerals.py
-  app/guest/__init__.py app/guest/agent.py app/guest/browser.py
+  app/guest/__init__.py app/guest/agent.py app/guest/browser.py app/guest/cdp.py
   adapters/__init__.py adapters/base.py adapters/registry.py
 )
 mkdir -p "$WORK/disk/opt/armarium"
@@ -223,8 +223,12 @@ chmod 0755 "$WORK/disk/usr/local/bin/armarium-proxy.py" \
   "$WORK/disk/usr/local/bin/armarium-agent-smoke.sh" \
   "$WORK/disk/usr/local/sbin/armarium-nftables.sh" "$WORK/disk/usr/local/sbin/armarium-bootreport.sh"
 rsync -a --chown=0:0 "$GUEST_SRC/systemd/" "$WORK/disk/etc/systemd/system/"
+[[ -f $GUEST_SRC/blocklist.json ]] || { echo "FATAL: deploy/guest/guest/blocklist.json is missing" >&2; exit 1; }
+install -D -m 0644 "$GUEST_SRC/blocklist.json" "$WORK/disk/opt/armarium/blocklist.json"
+chmod -R a-w "$WORK/disk/opt/armarium/blocklist.json"
 # the proxy listens where guest.env says it does, and only build.sh knows that port
 sed -i "s/@PROXYPORT@/${ARMARIUM_GUEST_PROXY##*:}/" "$WORK/disk/etc/systemd/system/armarium-proxy.service"
+sed -i "s|@BLOCKLIST@|${ARMARIUM_BLOCKLIST:-/opt/armarium/blocklist.json}|" "$WORK/disk/etc/systemd/system/armarium-proxy.service"
 
 AGENT_MEM_MB=$(( RAM_MB > 2048 ? RAM_MB - 1024 : 1024 ))
 install -d -m 0755 "$WORK/disk/etc/systemd/system/armarium-agent.service.d"
@@ -297,6 +301,7 @@ ARMARIUM_SUBMIT_HOST=$SUBMIT_HOST
 ARMARIUM_SUBMIT_PORT=$ARMARIUM_SUBMIT_PORT
 ARMARIUM_SUBMIT_TOKEN=${ARMARIUM_SUBMIT_TOKEN:-}
 ARMARIUM_LLM_API_KEY=${ARMARIUM_LLM_API_KEY:-}
+ARMARIUM_BLOCKLIST=${ARMARIUM_BLOCKLIST:-/opt/armarium/blocklist.json}
 ARMARIUM_ROUTER_EXCEPTION=/var/lib/armarium/router-exception.json
 ENV
 umask 022
@@ -465,6 +470,7 @@ SHIPPED_PAIRS+=(
   "/usr/local/sbin/armarium-nftables.sh	deploy/guest/guest/armarium-nftables.sh"
   "/usr/local/sbin/armarium-bootreport.sh	deploy/guest/guest/armarium-bootreport.sh"
   "/usr/local/bin/armarium-agent-smoke.sh	deploy/guest/guest/armarium-agent-smoke.sh"
+  "/opt/armarium/blocklist.json	deploy/guest/guest/blocklist.json"
 )
 for u in "$GUEST_SRC"/systemd/*.service "$GUEST_SRC"/systemd/*.path; do
   SHIPPED_PAIRS+=("/etc/systemd/system/$(basename "$u")	deploy/guest/guest/systemd/$(basename "$u")")

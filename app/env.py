@@ -16,6 +16,9 @@ DEFAULT_GUEST_PORT = 8790
 
 GUEST_REPO = "/opt/armarium"
 GUEST_AGENT_CONFIG = GUEST_REPO + "/agent-config"
+# The hosts this box refuses, read by armarium-proxy.
+GUEST_BLOCKLIST = GUEST_REPO + "/blocklist.json"
+BLOCKLIST_ENV = "ARMARIUM_BLOCKLIST"
 
 
 def parse_env_file(path: str | Path) -> dict[str, str]:

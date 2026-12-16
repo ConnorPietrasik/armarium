@@ -31,7 +31,7 @@ from app.fetch import HttpFetcher
 from app.guest.browser import BrowserBusy, Chromium, NoBrowser
 from app.pacing import Pacer
 
-AGENT_VERSION = "1.10.0"
+AGENT_VERSION = "1.11.0"
 FIREWALL_UNIT = "armarium-nft.service"
 KEY_PLACEHOLDER = "$ARMARIUM_LLM_API_KEY"
 KEY_ENV = "ARMARIUM_LLM_API_KEY"
@@ -297,6 +297,7 @@ class Guest:
                     url,
                     limit=int(payload.get("limit") or 0),
                     budget_s=float(payload.get("budget_s") or 0) or None,
+                    render=bool(payload.get("render")),
                     pacer=self.pacer,
                     sleep=self.sleep,
                 )
@@ -354,6 +355,8 @@ class Guest:
             "agents": {
                 "pi": shutil.which(self.pi_bin) or "not installed",
                 "browser": (shutil.which(self.browser.bin) if self.browser else "") or "not installed",
+                "screen": ("yes" if self.browser and self.browser.screen.available else "no Xvfb"),
+                "blocklist": (os.environ.get(env.BLOCKLIST_ENV) or env.GUEST_BLOCKLIST),
                 "key": bool(self.api_key),
                 "key_sha256": scrape_contract.key_sha256(self.api_key),
                 "config": str(self.config_root),

@@ -271,11 +271,22 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
 
 
 def _still_missing(db: DB, novel_id: int, payload: ScrapePayload) -> list[int]:
-    """Chapter numbers the site lists that this novel does not have yet."""
+    """Chapter numbers the site lists that this novel does not have the *text* of yet.
+
+    A row is not a chapter: the probe upserts the site's whole list before the first visit, so every
+    number the book has is already in `chapters`. Asking which rows are missing would answer "none"
+    after every visit, and a bounded visit would quietly be the last one.
+    """
     listed = payload.meta.get("chapters_list") or []
     if str(payload.mode) != "chapters" or not listed:
         return []
-    have = {int(r["number"]) for r in repo.chapters_in_order(db, novel_id) if r["number"] is not None}
+    have = {
+        int(r["number"])
+        for r in db.conn.execute(
+            "select number from chapters where novel_id = ? and number is not null and current_revision is not null",
+            (novel_id,),
+        )
+    }
     out: list[int] = []
     for c in listed:
         n = c.get("number")

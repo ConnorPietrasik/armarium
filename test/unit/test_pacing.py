@@ -77,8 +77,24 @@ def test_an_unmeasured_domain_falls_back_to_a_nominal_chapter(pacer):
     pacer.rng.seed(5)
     st = pacer.domain("fresh.example")
     pacer.reserve("fresh.example")
-    assert PACE.gap_s(0) == pytest.approx(PACE.reading_s(NOMINAL_WORDS) * WAIT_SHARE)
+    assert st.last_words is None, "never weighed is not the same as weighed nothing"
+    assert PACE.gap_s(None) == pytest.approx(PACE.reading_s(NOMINAL_WORDS) * WAIT_SHARE)
     assert st.next_allowed_at - pacer.clock() >= PACE.floor_s
+
+
+def test_a_page_nobody_reads_does_not_size_the_next_wait(pacer):
+    """A chapter list is skimmed. Weighing it as prose put a half-hour debt in front of the first
+    chapter of a book, because the pacer sized the next wait off 90KB of chapter titles."""
+    pacer.rng.seed(5)
+    pacer.note_words("toc.example", 0)
+    pacer.record_sent("toc.example")
+    st = pacer.domain("toc.example")
+    assert st.last_words == 0
+    assert PACE.gap_s(0) == pytest.approx(PACE.floor_s)
+    wait = pacer.reserve("toc.example")  # books the next slot
+    wait = pacer.reserve("toc.example")  # and this is the wait the skim bought
+    assert wait >= PACE.floor_s * PACE.band_low, f"the skim drew too short a wait: {wait}"
+    assert wait < PACE.reading_s(NOMINAL_WORDS) * WAIT_SHARE * PACE.band_high, "it was still sized off a chapter"
 
 
 def test_a_tiny_chapter_still_gets_the_floor(pacer):

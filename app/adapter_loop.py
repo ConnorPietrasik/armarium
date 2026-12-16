@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from pathlib import Path
@@ -17,6 +18,9 @@ from app.vm_client import VMClient, VMError
 
 EXAMPLES = ("shape_a.py", "shape_b.py")
 CONTRACT_FILE = "contract/adapters_base.py"
+# The contract names the types an adapter returns; these are the functions it may call. Sent with it
+# because a drafter that guesses a name here spends the round on an ImportError instead of the site.
+TEXT_MODULES = ("encoding.py", "html_extract.py", "normalize.py", "numerals.py", "split.py")
 
 EVIDENCE_KIND = "adapter_evidence"
 DRAFT_KIND = "adapter_drafts"
@@ -33,7 +37,7 @@ class Pipeline(Exception):
 def _no_evidence(url: str, detail: str) -> Pipeline:
     """Why the evidence pass could not fetch it, in the words an operator can act on."""
     host = host_of(url)
-    return Pipeline(f"could not gather evidence from {host or url}: {str(detail or '')[:240]}")
+    return Pipeline(f"could not gather evidence from {host or url}: {detail or ''}")
 
 
 def gather(
@@ -44,8 +48,16 @@ def gather(
     url: str,
     novel_id: int,
     evidence_path: str = "",
+    render: bool = True,
 ) -> tuple[dict, str]:
-    """The pages an adapter is to be written against, from the guest, once per novel."""
+    """The pages an adapter is to be written against, from the guest, once per novel.
+
+    Every page is loaded twice: the bytes the site answered with, and the page its own JavaScript
+    left on the screen. That second copy is the only ground truth there is about a site that serves
+    a permutation to a machine and a book to a reader — without it, nothing in the pipeline can tell
+    an extract that reads like prose from one that is a shuffled copy of the chapter. It costs a
+    request a page.
+    """
     if evidence_path:
         try:
             return json.loads(store.text_of(evidence_path)), evidence_path
@@ -57,7 +69,7 @@ def gather(
     limit = int(settings.get("adapter_evidence_pages") or scrape_contract.EVIDENCE_PAGES)
     budget = float(settings.get("adapter_evidence_budget_s") or 0) or None
     try:
-        out = vm.fetch_pages(url, limit=limit, budget_s=budget)
+        out = vm.fetch_pages(url, limit=limit, budget_s=budget, render=render)
     except VMError as e:
         raise _no_evidence(url, e.detail) from e
     pages = [p for p in (out.get("pages") or []) if isinstance(p, dict)]
@@ -67,11 +79,12 @@ def gather(
     _, path = store.put_text(
         EVIDENCE_KIND,
         novel_id,
-        json.dumps({"url": url, "pages": pages, "pacing": out.get("pacing")}),
+        json.dumps({"url": url, "pages": pages, "pacing": out.get("pacing"), "rendered": bool(render)}),
     )
+    shown = sum(1 for p in pages if p.get("rendered_b64"))
     db.event(
         "adapter",
-        f"evidence gathered from {url}: {len(pages)} page(s)",
+        f"evidence gathered from {url}: {len(pages)} page(s)" + (f", {shown} of them through the browser" if render else ""),
         novel_id=novel_id,
     )
     return {"url": url, "pages": pages}, path
@@ -96,16 +109,26 @@ def page_files(evidence: dict) -> dict[str, str]:
             )
             continue
         files[name] = text
-        manifest.append(
-            {
-                "file": name,
-                "url": page.get("url"),
-                "status": page.get("status"),
-                "outside": bool(page.get("outside")),
-                "chars": len(text),
-                "truncated": bool(page.get("truncated")),
-            }
-        )
+        entry: dict[str, Any] = {
+            "file": name,
+            "url": page.get("url"),
+            "status": page.get("status"),
+            "outside": bool(page.get("outside")),
+            "chars": len(text),
+        }
+        if page.get("rendered_b64"):
+            dom = base64.b64decode(str(page["rendered_b64"])).decode("utf-8", "replace")
+            shown = f"pages/{i:02d}-{_slug(str(page.get('name') or page.get('url') or 'page'))}.rendered.html"
+            files[shown] = dom
+            entry["rendered"] = shown
+            entry["rendered_chars"] = len(dom)
+            if page.get("bytes_empty"):
+                entry["bytes_empty"] = True
+            else:
+                entry["same_as_bytes"] = _in_order(text, dom)
+        elif page.get("render_error"):
+            entry["render_error"] = str(page["render_error"])
+        manifest.append(entry)
     files["pages/manifest.json"] = json.dumps(
         {
             "seed_url": evidence.get("url") or "",
@@ -113,7 +136,10 @@ def page_files(evidence: dict) -> dict[str, str]:
             "note": (
                 "`outside: true` means the page is on the same host but not under the seed's own path "
                 "— usually the whole-novel download page. A page with no `file` is one the site did "
-                "not give: the status and error are the fact, and it is a fact worth reading."
+                "not give: the status and error are the fact, and it is a fact worth reading. "
+                "`rendered` is the same url loaded through a browser: when `same_as_bytes` is false "
+                "the two disagree, and one of them is not the page a reader sees. `bytes_empty` means "
+                "the bytes carried no words, so the rendered copy is the page."
             ),
         },
         indent=1,
@@ -122,15 +148,41 @@ def page_files(evidence: dict) -> dict[str, str]:
     return files
 
 
+_SCRIPTISH = re.compile(r"<(script|style)\b.*?</\1>", re.S | re.I)
+_TAGISH = re.compile(r"<[^>]+>")
+
+
+def _in_order(raw: str, dom: str) -> bool:
+    """Are the bytes' own sentences still in the order the browser left them?
+
+    A site that reorders or injects with JavaScript answers the same url a second time, and this is
+    the one-line fact that says so without asking a model to diff two files. Anything the browser
+    added between them is fine; anything moved is not. Both sides are compared as bare text, so a
+    wrapper the browser adds inside a sentence is not a move.
+    """
+    plain = re.sub(r"\s+", "", _TAGISH.sub(" ", _SCRIPTISH.sub(" ", dom)))
+    chunks = [c for c in (re.sub(r"\s+", "", x) for x in _TAGISH.split(_SCRIPTISH.sub(" ", raw))) if len(c) >= 6]
+    if not chunks:
+        return True
+    pos = -1
+    for chunk in chunks:
+        pos = plain.find(chunk, pos + 1)
+        if pos < 0:
+            return False
+    return True
+
+
 def _slug(text: str) -> str:
     out = re.sub(r"[^A-Za-z0-9._-]+", "-", text.split("//")[-1]).strip("-.")
     return (out or "page")[:48]
 
 
 def _examples() -> dict[str, str]:
-    root = Path(__file__).resolve().parents[1] / "adapters" / "examples"
-    files = {f"examples/{name}": (root / name).read_text(encoding="utf-8") for name in EXAMPLES}
-    files[CONTRACT_FILE] = (root.parent / "base.py").read_text(encoding="utf-8")
+    root = Path(__file__).resolve().parents[1]
+    files = {f"examples/{name}": (root / "adapters" / "examples" / name).read_text(encoding="utf-8") for name in EXAMPLES}
+    files[CONTRACT_FILE] = (root / "adapters" / "base.py").read_text(encoding="utf-8")
+    for name in TEXT_MODULES:
+        files[f"contract/text/{name}"] = (root / "app" / "text" / name).read_text(encoding="utf-8")
     return files
 
 
@@ -199,6 +251,7 @@ def review_job(
 
 def _draft_brief(*, url: str, site_id: str, round_: int, evidence: dict, prior: dict | None) -> str:
     shown = [p for p in evidence.get("pages") or [] if p.get("text")]
+    rendered = [p for p in shown if p.get("rendered_b64")]
     lines = [
         f"# adapter drafting: round {round_} for `{site_id}`",
         "",
@@ -212,15 +265,41 @@ def _draft_brief(*, url: str, site_id: str, round_: int, evidence: dict, prior: 
         "`pages/manifest.json` first: it tells you which page was pasted, which are under the same "
         "path, and which are off it (that is where a whole-novel download tends to be).",
     ]
+    if rendered:
+        disagreeing = [p for p in rendered if not p.get("bytes_empty") and not _in_order(str(p.get("text") or ""), _dom_of(p))]
+        lines += [
+            "",
+            f"{len(rendered)} of these pages were also loaded through a browser, and the manifest names "
+            "that copy beside the bytes. Where `same_as_bytes` is false the two disagree — the site "
+            "reorders, injects or hides something in JavaScript — and one of them is not what a reader "
+            "sees. Decide which one is the book, write the adapter for that one, and say in "
+            "`report.md` which page proves it. If the rendered copy is the book, that is what "
+            "`needs_browser = True` is for.",
+        ]
+        if disagreeing:
+            lines += [
+                "",
+                f"On {len(disagreeing)} page(s) the bytes and the browser do not agree; those are the ones to settle first.",
+            ]
     if round_ > 1:
         lines += [
             "",
             "This is a second attempt. `previous/adapter.py` is the code, `findings.md` is what was "
             "wrong with it. Answer the findings; do not re-litigate the site.",
         ]
+        if prior and prior.get("rewalk"):
+            lines += [
+                "",
+                "The site was walked again for this round, so `pages/` is this round's fetch: match a "
+                "finding's page references by url in the manifest, not by file name.",
+            ]
     if prior and prior.get("error"):
         lines += ["", f"The last attempt also failed to run: {prior['error']}"]
     return "\n".join(lines) + "\n"
+
+
+def _dom_of(page: dict) -> str:
+    return base64.b64decode(str(page.get("rendered_b64") or "")).decode("utf-8", "replace")
 
 
 def _review_brief(*, url: str, site_id: str, checks: dict, round_: int = 1) -> str:
@@ -272,7 +351,7 @@ def check(
     novel_id: int,
 ) -> dict:
     """Run the draft over the pages it came from — here *and* in the guest — and merge what they say."""
-    pages = [p for p in (evidence.get("pages") or []) if p.get("raw_b64")]
+    pages = [p for p in (evidence.get("pages") or []) if p.get("raw_b64") or p.get("rendered_b64")]
     graded = len(pages) >= MIN_GRADED_PAGES
     here = guest_evidence.run_check(
         source,
@@ -289,7 +368,7 @@ def check(
             findings.append(
                 {
                     "kind": "check",
-                    "detail": f"the guest did not run its own check of this draft: {e.detail[:200]}",
+                    "detail": f"the guest did not run its own check of this draft: {e.detail}",
                     "blocking": False,
                 }
             )
@@ -325,6 +404,8 @@ def check(
         "bulk": here.get("bulk"),
         "evidence": here.get("evidence"),
         "fetched": here.get("fetched"),
+        "tier": here.get("tier"),
+        "rendered": here.get("rendered"),
         "app_said": here.get("ok"),
         "guest_said": there.get("ok") if there else None,
     }
@@ -353,8 +434,14 @@ def enqueue_draft(
     evidence_path: str = "",
     findings: list[dict] | None = None,
     prior_draft: str = "",
+    render: bool = True,
 ) -> int | None:
-    """Queue a drafting run. `findings` is the reason a second round exists."""
+    """Queue a drafting run. `findings` is the reason a second round exists.
+
+    `render` walks the site through the browser as well as over HTTP. It is the default because the
+    bytes alone cannot answer whether an extract is the page; passing False is for a walk whose
+    evidence is already in hand, where `evidence_path` must then be set or new pages replace them.
+    """
     held = repo.adapter_row(db, site_id)
     if held is not None and str(held["state"]) != "active":
         db.event("adapter", f"{site_id} is {held['state']}: no draft queued for it", novel_id=novel_id)
@@ -363,11 +450,35 @@ def enqueue_draft(
         "url": url,
         "site_id": site_id,
         "round": round_,
-        "evidence": evidence_path,
+        "evidence": "" if render else evidence_path,
+        "render": bool(render),
         "findings": findings or [],
         "prior_draft": prior_draft,
     }
+    if render:
+        db.event("adapter", f"{site_id} round {round_}: the site will be walked through the browser this time", novel_id=novel_id)
     return jobs_enqueue(db, "adapter_draft", novel_id=novel_id, payload=payload)
+
+
+# What a round says when the bytes it was given are not the page. A finding of either kind means the
+# next round is shown the rendered page instead of being asked to read the same bytes again.
+RENDER_KINDS = frozenset({"needs_browser", "browser"})
+
+
+def wants_render(findings: list[dict] | None, evidence: dict | None = None) -> bool:
+    """Should the next round pay for rendered pages?
+
+    Only when something said the bytes are not the page, and only while the last walk could still
+    answer it: pages that already carry a DOM have, a box with no browser never will, and a walk
+    whose renders all errored has not — that one earns the ask again.
+    """
+    if not any(str(f.get("kind") or "") in RENDER_KINDS for f in findings or []):
+        return False
+    held = evidence or {}
+    pages = held.get("pages") or []
+    if any(p.get("rendered_b64") for p in pages):
+        return False
+    return not held.get("rendered") or any(p.get("render_error") for p in pages)
 
 
 def enqueue_review(
@@ -419,8 +530,17 @@ def build_adapter_job(
             checks=checks,
             round_=round_,
         )
-    evidence, path = gather(db, store, vm, url=url, novel_id=novel_id, evidence_path=str(payload.get("evidence") or ""))
-    if path != str(payload.get("evidence") or ""):
+    evidence, path = gather(
+        db,
+        store,
+        vm,
+        url=url,
+        novel_id=novel_id,
+        evidence_path=str(payload.get("evidence") or ""),
+        render=bool(payload.get("render")),
+    )
+    walked = path != str(payload.get("evidence") or "")
+    if walked:
         from app import jobs
 
         payload["evidence"] = path
@@ -433,6 +553,7 @@ def build_adapter_job(
             "report": str(before.get("report") or ""),
             "findings": list(payload.get("findings") or []),
             "error": str(payload.get("error") or ""),
+            "rewalk": walked,
         }
         if not prior["source"]:
             raise Pipeline(
@@ -487,7 +608,7 @@ def activate(
         )
     except Exception as e:
         reason = f"the accepted draft was refused at install: {e}"
-        repo.set_novel_state(db, novel_id, "failed", error=reason[:400])
+        repo.set_novel_state(db, novel_id, "failed", error=reason)
         db.event("adapter", reason, novel_id=novel_id)
         return {"ok": False, "reason": reason}
 
@@ -505,7 +626,7 @@ def activate(
         except VMError as e:
             db.event(
                 "adapter",
-                f"{site_id} installed but not in the guest yet: {e.detail[:160]} (the worker will push it again)",
+                f"{site_id} installed but not in the guest yet: {e.detail} (the worker will push it again)",
                 novel_id=novel_id,
             )
     return probe_and_queue(db, vm, novel_id=novel_id, url=url, site_id=site_id)
@@ -528,8 +649,8 @@ def probe_and_queue(db: DB, vm: VMClient | None, *, novel_id: int, url: str, sit
     try:
         probe = vm.probe(url, site_id)
     except VMError as e:
-        reason = f"the adapter was accepted but could not probe the URL it was written for: {e.detail[:200]}"
-        repo.set_novel_state(db, novel_id, "failed", error=reason[:400])
+        reason = f"the adapter was accepted but could not probe the URL it was written for: {e.detail}"
+        repo.set_novel_state(db, novel_id, "failed", error=reason)
         db.event("adapter", reason, novel_id=novel_id)
         return {"ok": False, "reason": reason}
     repo.set_novel_meta(
@@ -572,15 +693,15 @@ def _version_of(source: str) -> str:
 def park(db: DB, novel_id: int, *, rounds: int, findings: list[dict], site_id: str, reason: str = "") -> None:
     """Stop, say why, and leave it for a person."""
     lead = str(reason or "").strip().rstrip(".") or f"stopped after {rounds} round(s)"
-    detail = "; ".join(f"{f.get('kind')}: {f.get('detail')}" for f in findings[:3])
+    detail = "; ".join(f"{f.get('kind')}: {f.get('detail')}" for f in findings)
     text = f"adapter drafting for `{site_id}` {lead} ({rounds} round(s))."
     if detail:
-        text = text[:-1] + f": {detail[:300]}."
+        text = text[:-1] + f": {detail}."
     text += (
         " The evidence, each draft and each check are stored; the novel needs an adapter written by "
         "hand or a second look at what was fetched."
     )
-    repo.set_novel_state(db, novel_id, "failed", error=text[:400])
+    repo.set_novel_state(db, novel_id, "failed", error=text)
     db.event("adapter", text, novel_id=novel_id)
 
 

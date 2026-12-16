@@ -620,6 +620,8 @@ FINDING_KINDS = (
     "unannotated_wordplay",
     "mis_parse",
     "chrome_in_body",
+    "needs_browser",
+    "browser",
     "missing_chapters",
     "wrong_number",
     "wrong_identity",
@@ -632,22 +634,30 @@ FINDING_KINDS = (
 
 
 def parse_findings(text: str) -> list[dict]:
-    """Read `findings.md` as the structured list it is asked to be."""
+    """Read `findings.md` as the structured list it is asked to be.
+
+    A finding is its bullet plus every line that runs until the next bullet, because that is how a
+    sentence gets finished across a wrap. Taking only the line the bullet started on hands the next
+    round the first half of an argument, ending mid-word, and a round spent guessing the rest of a
+    sentence is a round lost.
+    """
     out: list[dict] = []
+    open_row: dict | None = None
     for line in text.splitlines():
         m = re.match(r"^\s*[-*]\s*\[(blocking|cosmetic)\]\s*([a-z_]+)\s*(?:¶\s*(\d+))?\s*[:—-]\s*(.+)$", line)
-        if not m:
-            continue
-        kind = m.group(2)
-        out.append(
-            {
+        if m:
+            kind = m.group(2)
+            open_row = {
                 "severity": m.group(1),
                 "kind": kind if kind in FINDING_KINDS else "addition",
                 "paragraph": int(m.group(3)) if m.group(3) else None,
                 "detail": m.group(4).strip(),
                 "unknown_kind": "" if kind in FINDING_KINDS else kind,
             }
-        )
+            out.append(open_row)
+            continue
+        if open_row is not None and line.strip() and not line.lstrip().startswith("#"):
+            open_row["detail"] = f"{open_row['detail']} {line.strip()}".strip()
     return out
 
 

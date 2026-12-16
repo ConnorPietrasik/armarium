@@ -231,6 +231,33 @@ def test_a_partial_visit_queues_the_rest_of_the_book(db, store, vm, vm_client, s
     assert any("stored no text" in e["message"] for e in db.recent_events(20, novel_id))
 
 
+def test_a_probed_book_still_queues_the_rest_after_a_bounded_visit(db, store, vm, vm_client, submit_server, site):
+    """The probe writes the whole chapter list before anything is fetched, so "have this chapter" cannot mean "has a row".
+
+    This is the order the product actually runs in — activate, probe, upsert every number, queue one
+    bounded visit — and with rows as the measure the follow-up comes back empty and the book stops at
+    whatever one visit fetched.
+    """
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    probe = vm_client.probe(site.url(BOOK_URL_TPL), "shape_a")
+    for c in probe["chapters"]:
+        repo.upsert_chapter(db, novel_id, number=c.get("number"), title=c.get("title"), url=c.get("url"), kind=c.get("kind"))
+    listed = [c["number"] for c in probe["chapters"] if c.get("number") is not None]
+    assert len(listed) > 2, "a book with two chapters proves nothing about the rest of it"
+
+    vm_client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL_TPL),
+        mode="chapters",
+        chapters=listed[:2],
+        limit=2,
+        submit_to=submit_server.base_url,
+    )
+    scrapes = [j for j in jobs.queue(db, 300) if j["type"] == "scrape"]
+    assert len(scrapes) == 1, "the rows existed and nothing was queued: the book would stop here"
+    assert scrapes[0]["payload"]["chapters"] == listed[2:], scrapes[0]["payload"]["chapters"][:8]
+
+
 def test_the_worker_tells_the_guest_how_long_a_visit_may_take(db, store, vm, vm_client, submit_server, site):
     """`scrape_visit_budget_s` reaches the guest on every dispatch."""
     db.set_setting("scrape_visit_budget_s", 420)

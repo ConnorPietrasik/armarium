@@ -111,6 +111,7 @@ def apply_draft(
             evidence_path=str(payload.get("evidence") or ""),
             findings=blocking,
             prior_draft=draft_path,
+            render=adapter_loop.wants_render(blocking, evidence),
         )
         nxt = "redraft" if queued is not None else "no redraft: the site is out of service"
 
@@ -120,7 +121,7 @@ def apply_draft(
         db,
         str(result["job_id"]),
         state="done",
-        reason=said[:400],
+        reason=said,
         events_path=events_path,
         files=sorted(readback.files),
         usage=usage,
@@ -137,7 +138,7 @@ def apply_draft(
         "round": round_,
         "check_ok": bool(checks.get("ok")),
         "blocking": len(blocking),
-        "findings": [dict(f) for f in (checks.get("findings") or [])][:40],
+        "findings": [dict(f) for f in (checks.get("findings") or [])],
         "next": nxt,
     }
 
@@ -222,6 +223,7 @@ def apply_review(
             evidence_path=str(draft.get("evidence") or ""),
             findings=all_blocking,
             prior_draft=str(payload.get("draft") or ""),
+            render=adapter_loop.wants_render(all_blocking, _evidence_of(store, draft)),
         )
         nxt = "redraft" if queued is not None else "no redraft: the site is out of service"
 
@@ -235,7 +237,7 @@ def apply_review(
         db,
         str(result["job_id"]),
         state="done",
-        reason=said[:400],
+        reason=said,
         events_path=events_path,
         files=sorted(readback.files),
         usage=usage,
@@ -246,7 +248,7 @@ def apply_review(
         "job_id": result["job_id"],
         "site_id": site_id,
         "blocking": len(blocking),
-        "findings": added[:40],
+        "findings": added,
         "next": nxt,
     }
 
@@ -264,6 +266,11 @@ def _model_for(db: DB, role: str) -> str:
 
 def _draft_of(db: DB, store: Store, payload: dict) -> dict:
     return _read(store, str(payload.get("draft") or ""))
+
+
+def _evidence_of(store: Store, draft: dict) -> dict:
+    """The pages the draft was written from, so a redraft knows whether it has already seen them rendered."""
+    return _read(store, str(draft.get("evidence") or ""))
 
 
 def _read(store: Store, path: str) -> dict:
@@ -292,7 +299,7 @@ def _refuse(
     """Refuse an answer the pipeline cannot use, and stop rather than re-ask."""
     novel_id = int(result["novel_id"] or 0) or 0
     queue_id = int(stored["queue_job_id"] or 0) if stored["queue_job_id"] is not None else 0
-    detail = "; ".join(problems)[:400]
+    detail = "; ".join(problems)
     _close(db, stored, queue_id, ok=False)
     repo.finish_agent_run(
         db,
@@ -303,6 +310,6 @@ def _refuse(
         usage=usage,
     )
     if novel_id:
-        repo.set_novel_state(db, novel_id, "failed", error=f"adapter pipeline: {detail}"[:400])
+        repo.set_novel_state(db, novel_id, "failed", error=f"adapter pipeline: {detail}")
     db.event("adapter", f"refused {result.get('role')} answer: {detail}", novel_id=novel_id)
     return {"ok": False, "error": detail, "problems": [{"kind": "refused", "detail": p} for p in problems]}

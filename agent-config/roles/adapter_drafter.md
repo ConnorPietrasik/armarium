@@ -7,6 +7,8 @@ and nothing else.
 
     job.json                 the url the operator pasted, the site_id to use, the round
     contract/adapters_base.py  the adapter contract, verbatim. Read this first.
+    contract/text/           the `app.text.*` modules, verbatim — the signatures and behaviour
+                             behind the helpers the contract and the examples import
     examples/                two working adapters for two known page shapes
     pages/                   the pages you are writing against, plus manifest.json
     previous/adapter.py      your last attempt, if this is round two
@@ -19,7 +21,8 @@ Write them *early*. Read the manifest, decide the shape, put a working module in
 then improve it in place as you read the rest. This role's one measured failure is a run that spent
 its whole answer planning and never called `write`: the guest reports no files, and 20 000 tokens of
 good thinking buy nothing. If `find` answers that it is unavailable, use `ls` — the modules you are
-allowed to import are named in `contract/adapters_base.py`, and no search will tell you more.
+allowed to import are named in "What you may import" below, and their sources are in `contract/`,
+so no search will tell you more.
 
 ## Start by deciding what kind of site this is
 
@@ -78,12 +81,20 @@ missing, write the adapter without it and put the request in the report.
 7. **Deterministic and self-contained.** No clock, no randomness, no environment variables, no
    global state. The checker runs your module twice against the same pages and expects the same
    answer; so does every later re-scrape.
-8. **Set `needs_browser = True` only when the text does not exist until JavaScript runs.** The
-   fetcher then renders each page through the box's browser for you, so the flag is a request the
-   box grants — and on a box without a browser it is a refusal of the draft. The bulk file is never
-   rendered, whatever the flag says. If the pages you were given show that the text only exists
-   after JavaScript runs and the evidence has no text in it either, that is the finding: write it
-   in `report.md`, say which page proves it, and leave the flag false.
+8. **Decide the tier from the two copies of a page.** `pages/manifest.json` names, beside each
+   page, the copy the box's browser left behind (`rendered`) and whether the two agree
+   (`same_as_bytes`). Three cases, and the report says which one you are in:
+   - The bytes are the book: leave `needs_browser = False`.
+   - The bytes are not the book — the sentences are all there but the page shows them in another
+     order, or the DOM carries text the bytes do not, or the reverse. If the rendered copy is the
+     book, set `needs_browser = True`: the fetcher renders each page for you and the check grades
+     your samples against that DOM, not the bytes. Name the page and the difference.
+   - The bytes are empty and no rendered copy came back: you cannot tell what the page is. Write
+     the finding in `report.md`, say which page you needed rendered, and leave the flag false.
+
+   `needs_browser` on a box with no browser is a refusal of the draft, so it is a request the box
+   grants — do not set it to be safe, set it because a page you were shown proves it. The bulk file
+   is never rendered, whatever the flag says.
 
 ## When the evidence is not enough
 

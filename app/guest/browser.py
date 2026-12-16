@@ -1,35 +1,78 @@
-"""The browser tier: the guest's headless chromium, for sites that will not answer plain HTTP."""
+"""The browser tier: a real browser on this box, for sites whose bytes are not the page.
+
+Headed, on a virtual screen, with the automation tells turned off. That is not decoration: a page
+that will not answer plain HTTP is usually a page checking whether it is being read by a machine, and
+`--headless` announces exactly that in the user agent before a single byte of content is fetched.
+The screen costs one process and a socket; the difference is whether the site answers at all.
+"""
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 from adapters.base import Blocked, FetchError
+from app.guest import cdp
 
 BROWSER = "chromium"
+DISPLAY_BASE = 90
+DISPLAY_LAST = 99
 
-# `--dump-dom` prints the DOM once the page's own JS has run, and `--virtual-time-budget` is how
-# long it waits for that JS. There is no HTTP status in this mode: a 403 wall renders its body and
-# exits 0, so a wall looks like a page whose content parsed into nothing, and an adapter's own
-# "nothing parsed" rule is what has to catch it. Egress is the firewall's business, not chrome's:
-# this box reaches nothing but the proxy, whose own address space the firewall has already taken
-# away from it: the guest can reach the web, and not your network.
+# What a real browser is asked for. No --headless (it says so in the user agent before a byte of
+# content is fetched) and no --disable-gpu (both are tells, and neither is needed to render here). The
+# blink flag is the one that matters most: without it, attaching over CDP sets navigator.webdriver,
+# which is the first thing a bot check looks at.
+#
+# --no-sandbox is the one tell that stays, and it is not one a page can see. Chromium's own sandbox
+# cannot start under `armarium-agent.service`: NoNewPrivileges=yes makes the setuid helper fail to
+# move to new namespaces, and the unprivileged-namespace path cores instead — both measured on this
+# image. The box's boundary is the VM, the uid and the egress ruleset, which is where it already is;
+# relaxing the unit so a browser it spawns can escalate would be the wrong side of that trade.
 FLAGS = (
-    "--headless=new",
-    "--disable-gpu",
+    "--disable-blink-features=AutomationControlled",
     "--no-sandbox",
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader",
     "--disable-dev-shm-usage",
     "--disable-background-networking",
     "--disable-component-update",
     "--no-first-run",
     "--no-default-browser-check",
+    "--disable-session-crashed-bubble",
+    "--window-size=1280,1024",
 )
+
+# What a reader sees, and nothing else. A site under attack serves the chapter and a hundred
+# decoys and hides the decoys with CSS: the bytes are a permutation, the *rendered* page is the book.
+# Removing every element the browser would not paint leaves the page a reader is looking at, with its
+# structure intact — so an adapter's own selectors still work, and the text they pull is in order.
+# The head is metadata, not furniture: title and og:novel:* stay, or a browser-tier adapter can
+# never read the book's name.
+VISIBLE_DOM = r"""
+(() => {
+  const KEEP = new Set(["HTML", "HEAD", "BODY"]);
+  const hidden = [];
+  for (const el of document.querySelectorAll("*")) {
+    if (KEEP.has(el.tagName) || el.closest("head")) continue;
+    let visible = false;
+    try { visible = el.checkVisibility({checkOpacity: true, opacityProperty: true, checkVisibilityCSS: true, visibilityProperty: true}); } catch (e) { visible = true; }
+    if (!visible) hidden.push(el);
+  }
+  for (const el of hidden) el.remove();
+  return "<!doctype html>\n" + document.documentElement.outerHTML;
+})()
+"""
 
 _SLUG = re.compile(r"[^a-z0-9_-]+")
 
@@ -47,8 +90,102 @@ def _site_dir(profiles: Path, site: str) -> Path:
     return profiles / name
 
 
-def _last(lines: list[str]) -> str:
-    return lines[-1][:200] if lines else ""
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _last(lines: list[bytes]) -> str:
+    return lines[-1].decode("utf-8", "replace").strip() if lines else ""
+
+
+class Screen:
+    """One virtual screen for the box, started on the first render and kept for the process.
+
+    A browser with no screen is a browser with no rendering, and a rendering that has not happened is
+    not a page. Started here rather than by systemd because the agent owns its lifetime: nothing is
+    left drawing on a dead agent's display, and stopping it on the way out means the next start does
+    not inherit a socket nobody serves.
+    """
+
+    def __init__(self, bin: str = "Xvfb", sockets: Path | str = Path("/tmp/.X11-unix")) -> None:
+        self.bin = bin
+        self.sockets = Path(sockets)
+        self.display = ""
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.log: Path | None = None
+        self._at_exit = False
+
+    @property
+    def available(self) -> bool:
+        return bool(shutil.which(self.bin))
+
+    def start(self) -> str:
+        if self.proc is not None and self.proc.poll() is None:
+            return self.display
+        if not self.available:
+            raise NoBrowser(f"{self.bin} is not installed here: a headed browser needs a screen to draw on")
+        last = ""
+        for n in range(DISPLAY_BASE, DISPLAY_LAST + 1):
+            why = self._try(n)
+            if why is None:
+                if not self._at_exit:
+                    atexit.register(self.stop)
+                    self._at_exit = True
+                return self.display
+            last = why
+        self.display = ""
+        raise NoBrowser(f"{self.bin} would not take a screen from :{DISPLAY_BASE} to :{DISPLAY_LAST}: {last}")
+
+    def _try(self, n: int) -> str | None:
+        """One display: None when it came up, and the reason when it did not.
+
+        A display that will not take is not an incapacity. A stale socket from a server that died, or
+        a number something else is already on, is a reason to try the next one — and Xvfb's own last
+        line is in the reason, because that is the only place it exists.
+        """
+        self.display = f":{n}"
+        # To a file, not a pipe: a long-lived child that outwrites a pipe buffer stops writing.
+        fd, path = tempfile.mkstemp(prefix="armarium-xvfb", suffix=".log")
+        self.log = Path(path)
+        try:
+            with os.fdopen(fd, "wb") as err:
+                self.proc = subprocess.Popen(
+                    [self.bin, self.display, "-screen", "0", "1280x1024x24", "-nolisten", "tcp"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=err,
+                )
+        except OSError as e:
+            raise NoBrowser(f"{self.bin} could not be started: {type(e).__name__}: {e}") from e
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if self.proc.poll() is None and (self.sockets / f"X{n}").exists():
+                return None
+            if self.proc.poll() is not None:
+                said = _last(self.log.read_bytes().splitlines()) if self.log else ""
+                code, self.proc = self.proc.returncode, None
+                self._drop_log()
+                return f":{n} exited {code}: {said or 'no output'}"
+            time.sleep(0.1)
+        self.stop()
+        return f":{n} never came up in 20s"
+
+    def _drop_log(self) -> None:
+        log, self.log = self.log, None
+        if log is not None:
+            with contextlib.suppress(OSError):
+                log.unlink()
+
+    def stop(self) -> None:
+        proc, self.proc, self.display = self.proc, None, ""
+        if proc is not None and proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        self._drop_log()
 
 
 class Chromium:
@@ -63,33 +200,51 @@ class Chromium:
         bin: str = BROWSER,
         proxy: str = "",
         profiles: Path | str = Path("/var/lib/armarium/browsers"),
-        budget_ms: int = 8_000,
-        timeout_s: float = 300.0,
+        timeout_s: float = 1800.0,
+        screen: Screen | None = None,
+        settle_idle_ms: int = 700,
+        settle_max_s: float = 300.0,
     ) -> None:
         self.bin = bin
         self.proxy = proxy
         self.profiles = Path(profiles)
-        self.budget_ms = int(budget_ms)
         self.timeout_s = float(timeout_s)
+        self.settle_idle_ms = int(settle_idle_ms)
+        self.settle_max_s = float(settle_max_s)
+        # Nothing blocks adverts in here. It used to be an extension, and `--load-extension` stops a
+        # headed chromium from opening its browser door at all — measured on this image, headed and
+        # headless alike. The list is armarium-proxy's now, which is where egress is decided anyway.
+        self.screen = screen or Screen()
         self._one_at_a_time = threading.Lock()
 
     @property
     def installed(self) -> bool:
-        return bool(shutil.which(self.bin))
+        return bool(shutil.which(self.bin)) and self.screen.available
 
-    def argv(self, url: str, *, site: str = "", user_agent: str = "") -> list[str]:
+    def argv(self, port: int, *, site: str = "", user_agent: str = "") -> list[str]:
         out = [
             self.bin,
             *FLAGS,
             f"--user-data-dir={_site_dir(self.profiles, site)}",
-            f"--virtual-time-budget={self.budget_ms}",
-            "--dump-dom",
+            f"--remote-debugging-port={port}",
+            "--remote-debugging-address=127.0.0.1",
         ]
         if self.proxy:
             out.append(f"--proxy-server={self.proxy}")
         if user_agent:
             out.append(f"--user-agent={user_agent}")
-        return [*out, url]
+        return [*out, "about:blank"]
+
+    def env(self) -> dict[str, str]:
+        runtime = self.profiles / "runtime"
+        return {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.profiles),
+            "LANG": "C.UTF-8",
+            "DISPLAY": self.screen.display,
+            "XDG_RUNTIME_DIR": str(runtime),
+            "XDG_CACHE_HOME": str(self.profiles / "cache"),
+        }
 
     def render(self, url: str, *, site: str = "", user_agent: str = "") -> bytes:
         if not self.installed:
@@ -98,8 +253,6 @@ class Chromium:
             # Nothing in this box may reach a site directly, so a render without the proxy is not a
             # slow fetch: it is a page that would sit in the firewall's drop counter for the timeout.
             raise FetchError(url, None, f"{self.bin} has no proxy to render through: set ARMARIUM_GUEST_PROXY")
-        # One budget for the whole call: the wait for the lock and the render itself share it, so a
-        # contended render cannot outlast the bound the caller was given.
         deadline = time.monotonic() + self.timeout_s
         if not self._one_at_a_time.acquire(timeout=self.timeout_s):
             raise BrowserBusy(f"this box was already rendering for {self.timeout_s:.0f}s")
@@ -107,35 +260,96 @@ class Chromium:
             profile = _site_dir(self.profiles, site)
             try:
                 profile.mkdir(parents=True, exist_ok=True)
+                runtime = self.profiles / "runtime"
+                runtime.mkdir(parents=True, exist_ok=True)
+                runtime.chmod(0o700)  # chromium refuses a runtime dir the world can read
             except OSError as e:
                 # A profile the box cannot make is not a browser the box has not: say which.
                 raise FetchError(url, None, f"cannot create the render profile at {profile}: {e}") from e
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if deadline - time.monotonic() <= 0:
                 raise FetchError(url, None, f"{self.bin} waited {self.timeout_s:.0f}s for the box and never started on {url}")
-            proc = subprocess.run(
-                self.argv(url, site=site, user_agent=user_agent),
-                capture_output=True,
-                timeout=remaining,
-                check=False,
-                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.profiles), "LANG": "C.UTF-8"},
-            )
-        except subprocess.TimeoutExpired as e:
-            # A page that will not finish is the site's, not the box's: the box rendered fine.
-            raise FetchError(url, None, f"{self.bin} did not finish {url} in {self.timeout_s:.0f}s") from e
-        except OSError as e:
-            raise NoBrowser(f"{self.bin} could not be started: {type(e).__name__}: {e}") from e
+            return self._render(url, profile=profile, deadline=deadline, user_agent=user_agent)
         finally:
             self._one_at_a_time.release()
-        if proc.returncode != 0:
-            err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
-            raise NoBrowser(f"{self.bin} exited {proc.returncode} on {url}: {(err[-1] if err else 'no output')[:200]}")
-        body = proc.stdout or b""
+
+    def _render(self, url: str, *, profile: Path, deadline: float, user_agent: str) -> bytes:
+        self.screen.start()
+        port = _free_port()
+        # To a file, not a pipe: a browser that outwrites a 64KB pipe buffer stops writing, and a
+        # browser that has stopped writing never opens its door. The file is the reason it did not.
+        log = profile / f"chromium-{port}.log"
+        try:
+            with log.open("wb") as err:
+                try:
+                    proc = subprocess.Popen(
+                        self.argv(port, site=str(profile.name), user_agent=user_agent),
+                        stdout=subprocess.DEVNULL,
+                        stderr=err,
+                        env=self.env(),
+                    )
+                except OSError as e:
+                    raise NoBrowser(f"{self.bin} could not be started: {type(e).__name__}: {e}") from e
+                try:
+                    # The door opens in seconds when it is going to; the floor is for a start that
+                    # was made to wait, the deadline for one that was not.
+                    if not self._listening(port, deadline=max(deadline, time.monotonic() + 120.0)):
+                        raise NoBrowser(f"{self.bin} never opened its browser door on {port} for {url}: {_tail(log)}")
+                    import asyncio
+
+                    # A slow day is the site's, not the box's: the render gets what is left of the
+                    # caller's budget, recomputed now, floored so a contended start does not strand
+                    # the page mid-load.
+                    budget = max(300.0, deadline - time.monotonic() - 5.0)
+                    body = asyncio.run(
+                        cdp.render(
+                            url,
+                            port=port,
+                            script=VISIBLE_DOM,
+                            idle_ms=self.settle_idle_ms,
+                            settle_max_s=min(self.settle_max_s, budget),
+                            timeout_s=budget,
+                        )
+                    ).encode("utf-8")
+                except cdp.CdpError as e:
+                    # A page the browser would not drive is the site's answer, not the box's: park it.
+                    raise Blocked(url, None, f"{self.bin} could not be driven on {url}: {_tail(log)} {e}") from e
+                finally:
+                    self._stop(proc)
+        finally:
+            with contextlib.suppress(OSError):
+                log.unlink()
         if not body.strip():
-            # A load failure exits 0 with an empty DOM and says why on stderr, so the reason is here
-            # and nowhere else: "net::ERR_NAME_NOT_RESOLVED", not "the page was empty".
-            err = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
-            # Blocked, as the http tier raises for a transport error, so a site that never answers is
-            # parked by the app instead of retried: the box has no way to see a 403 here.
-            raise Blocked(url, None, f"{self.bin} returned no DOM for {url}" + (f": {_last(err)}" if err else ""))
+            raise Blocked(url, None, f"{self.bin} returned no page for {url}")
         return body
+
+    def _listening(self, port: int, *, deadline: float) -> bool:
+        while time.monotonic() < deadline:
+            try:
+                cdp.tabs(port, timeout_s=2.0)
+                return True
+            except Exception:
+                time.sleep(0.2)
+        return False
+
+    def _stop(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _tail(path: Path) -> str:
+    """What a browser said, minus what every browser on a box with no desktop says.
+
+    dbus and crashpad complain on every start here and say nothing about the render; the line that
+    matters is the last one that is not noise.
+    """
+    try:
+        lines = [ln.strip() for ln in path.read_bytes().decode("utf-8", "replace").splitlines() if ln.strip()]
+    except OSError:
+        return "no output"
+    quiet = [ln for ln in lines if not any(w in ln for w in ("dbus", "bus.cc", "crashpad", "cpufreq"))]
+    return (quiet or lines)[-1] if (quiet or lines) else "no output"

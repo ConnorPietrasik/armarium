@@ -67,11 +67,18 @@ class Politeness:
     band_high: float = 2.5
     floor_s: int = 30
 
-    def reading_s(self, words: int) -> float:
-        """How long a reader takes over `words`."""
-        return max(0, words or NOMINAL_WORDS) * 60.0 / self.wpm
+    def reading_s(self, words: int | None = None) -> float:
+        """How long a reader takes over `words`.
 
-    def gap_s(self, words: int = 0) -> float:
+        None is a site the pacer has never weighed, and a chapter is what a site is for, so that is
+        the assumption. 0 is a page that weighed nothing a reader would read — a chapter list — and
+        for those the floor is the right wait.
+        """
+        if words is None:
+            words = NOMINAL_WORDS
+        return max(0, int(words)) * 60.0 / self.wpm
+
+    def gap_s(self, words: int | None = None) -> float:
         """The middle of the next wait: the reading time of what was just fetched, scaled.
 
         `spread` is the log-normal sigma the pacer draws around it, inside `band_low`/`band_high`

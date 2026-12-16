@@ -254,7 +254,7 @@ class LLM:
         if r.status_code in RETRY_STATUS:
             raise LLModelError(f"router {r.status_code}", status=r.status_code, retryable=True)
         if r.status_code >= 400:
-            raise LLModelError(f"router {r.status_code}: {r.text[:200]}", status=r.status_code)
+            raise LLModelError(f"router {r.status_code}: {r.text}", status=r.status_code)
         try:
             data = r.json()
             choice = (data.get("choices") or [{}])[0]

@@ -1,0 +1,20 @@
+{
+  "note": "Hosts this box will not fetch, refused by armarium-proxy before a byte leaves it. This is the whole list: nothing is downloaded, and the proxy's journal is the record of every refusal. Grow it from that journal — a host earns a line only when it serves advertising or tracking and nothing a reader needs. Subdomains are covered by the entry that names them.",
+  "hosts": [
+    "51.la",
+    "alimama.com",
+    "cnzz.com",
+    "cpro.baidustatic.com",
+    "doubleclick.net",
+    "google-analytics.com",
+    "googleadservices.com",
+    "googlesyndication.com",
+    "googletagmanager.com",
+    "hm.baidu.com",
+    "pos.baidu.com",
+    "push.zhanzhang.baidu.com",
+    "static.cloudflareinsights.com",
+    "tanx.com",
+    "umeng.com"
+  ]
+}

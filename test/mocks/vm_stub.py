@@ -72,6 +72,7 @@ class MockVM:
         self.router_lag_s = 0.0
         self.evidence_calls = 0
         self.evidence_limits: list[int] = []
+        self.evidence_renders: list[bool] = []
         self.adapters: dict[str, str] = {}
         self.adapter_versions: dict[str, str] = {}
         self.refused_adapters: dict[str, list[str]] = {}
@@ -325,6 +326,7 @@ class MockVM:
             raise ValueError("evidence request names no url")
         self.evidence_calls += 1
         self.evidence_limits.append(int(payload.get("limit") or 0))
+        self.evidence_renders.append(bool(payload.get("render")))
         try:
             with self._fetcher() as fetch:
                 out = guest_evidence.gather(
@@ -332,6 +334,7 @@ class MockVM:
                     url,
                     limit=int(payload.get("limit") or 0),
                     budget_s=float(payload.get("budget_s") or 0) or None,
+                    render=bool(payload.get("render")),
                     pacer=self.pacer,
                     sleep=self.clock.advance,
                 )

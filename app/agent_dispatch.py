@@ -118,9 +118,9 @@ def dispatch(
     try:
         store.put_text("agent_jobs", int(job.novel_id or 0), text)
     except OSError as e:
-        repo.finish_agent_run(db, payload["job_id"], state="refused", reason=str(e)[:400])
+        repo.finish_agent_run(db, payload["job_id"], state="refused", reason=str(e))
         db.event("agent", f"{role} job file was not stored: {e}", job.novel_id, job.chapter_id)
-        return {"ok": False, "park": True, "reason": f"agent job file: {e}"[:400]}
+        return {"ok": False, "park": True, "reason": f"agent job file: {e}"}
     try:
         push_router(db, vm, provider, resolver=resolver)
         out = vm.dispatch_translate(payload)
@@ -129,11 +129,11 @@ def dispatch(
         db.event("agent", f"{role}: {e}", job.novel_id, job.chapter_id)
         return {"ok": False, "reason": str(e)}
     except RouterNotInstalled as e:
-        repo.finish_agent_run(db, payload["job_id"], state="refused", reason=str(e)[:400])
+        repo.finish_agent_run(db, payload["job_id"], state="refused", reason=str(e))
         db.event("agent", f"{role} waits: {e}", job.novel_id, job.chapter_id)
-        return {"ok": False, "wait_s": ROUTER_RETRY_S, "reason": str(e)[:400]}
+        return {"ok": False, "wait_s": ROUTER_RETRY_S, "reason": str(e)}
     except VMError as e:
-        repo.finish_agent_run(db, payload["job_id"], state="refused", reason=e.reason[:400])
+        repo.finish_agent_run(db, payload["job_id"], state="refused", reason=e.reason)
         db.event("agent", f"{role} dispatch failed: {e.reason}", job.novel_id, job.chapter_id)
         return {"ok": False, "reason": f"agent dispatch: {e.reason}", "park": e.status == 401}
     db.event(
@@ -144,7 +144,7 @@ def dispatch(
     )
     state = str(out.get("state") or "")
     if state == "refused":
-        said = str(out.get("reason") or "the app refused the answer")[:400]
+        said = str(out.get("reason") or "the app refused the answer")
         db.event("agent", f"{role} run refused: {said}", job.novel_id, job.chapter_id)
         return {
             "ok": False,
@@ -198,7 +198,7 @@ def wait_for_router(
         try:
             info = vm.healthz()
         except VMError as e:
-            raise RouterNotInstalled(f"the guest stopped answering while its firewall was being updated: {e.reason[:160]}") from e
+            raise RouterNotInstalled(f"the guest stopped answering while its firewall was being updated: {e.reason}") from e
         verdict, detail = router_verdict(info, want)
         if verdict == "match":
             return detail

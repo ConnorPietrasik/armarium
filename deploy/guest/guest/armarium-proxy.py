@@ -1,16 +1,21 @@
 #!/usr/bin/python3
 """The scraper VM's egress proxy: the only way anything leaves the guest.
 
-It carries no policy of its own. The guest firewall grants web egress to this uid and nowhere
-else, so this is where that grant lands; what it may reach is the firewall's business
-(`armarium-nftables.sh` drops the private ranges). Its value now is that every request the box
-makes is one journald line.
+It carries one piece of policy, and it is the shortest one there is: a list of hosts this box will
+not fetch. Everything else about what may be reached is the firewall's business
+(`armarium-nftables.sh` drops the private ranges), and its value stays that every request the box
+makes is one journald line — including the ones the list turns away.
+
+The list lives here and not in the browser because this is where egress is decided. An extension
+that blocks the same hosts was measured to stop a headed chromium from starting at all, and a
+browser that will not start is not a page.
 """
 
 from __future__ import annotations
 
 import contextlib
 import http.server
+import json
 import os
 import selectors
 import socket
@@ -18,14 +23,41 @@ import socketserver
 import sys
 
 DEFAULT_LISTEN = "127.0.0.1:8888"
+DEFAULT_BLOCKLIST = "/opt/armarium/blocklist.json"
 BUFSIZE = 65536
+
+
+def load_blocklist(path: str = DEFAULT_BLOCKLIST) -> tuple[str, ...]:
+    """The hosts, lower-cased. An unreadable or malformed list is an empty one: a proxy that will not
+    start because a list is missing takes the whole box offline to protect it from adverts."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.loads(fh.read())
+    except OSError, ValueError:
+        return ()
+    hosts = data.get("hosts") if isinstance(data, dict) else None
+    if not isinstance(hosts, list):
+        return ()
+    return tuple(sorted({str(h).strip().lower().lstrip(".") for h in hosts if str(h).strip()}))
+
+
+def blocked(host: str, names: tuple[str, ...]) -> bool:
+    host = (host or "").lower().rstrip(".")
+    return any(host == n or host.endswith("." + n) for n in names)
 
 
 class Proxy(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    #: filled in by `main`; a test can set it to drive the list without a file
+    blocklist: tuple[str, ...] = ()
+
     def log_message(self, fmt: str, *args) -> None:
         print(f"armarium-proxy: {fmt % args}", file=sys.stderr, flush=True)
+
+    def _refuse(self, host: str) -> None:
+        print(f"armarium-proxy: refused {host} (on the box's list)", file=sys.stderr, flush=True)
+        self.send_error(403, f"{host} is on this box's list")
 
     # --- verbs ------------------------------------------------------------
 
@@ -35,6 +67,9 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             target = (host, int(port or 443))
         except ValueError:
             self.send_error(400, "bad CONNECT target")
+            return
+        if blocked(host, self.blocklist):
+            self._refuse(host)
             return
         try:
             remote = socket.create_connection(target, timeout=30)
@@ -60,6 +95,9 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         port = u.port or 80
         if not host:
             self.send_error(400, "not an absolute URI (this proxy is for CONNECT and http://)")
+            return
+        if blocked(host, self.blocklist):
+            self._refuse(host)
             return
         try:
             remote = socket.create_connection((host, port), timeout=30)
@@ -122,8 +160,9 @@ def main() -> int:
         print(f"armarium-proxy: refusing to bind {host}: loopback only", file=sys.stderr)
         return 2
     port = int(port or 8888)
+    Proxy.blocklist = load_blocklist(os.environ.get("ARMARIUM_BLOCKLIST") or DEFAULT_BLOCKLIST)
     srv = Server(("127.0.0.1", port), Proxy)
-    print(f"armarium-proxy: 127.0.0.1:{port}, no policy of its own", file=sys.stderr, flush=True)
+    print(f"armarium-proxy: 127.0.0.1:{port}, {len(Proxy.blocklist)} host(s) on the list", file=sys.stderr, flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

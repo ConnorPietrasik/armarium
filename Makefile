@@ -6,7 +6,7 @@ PY_BOOT := python3
 ENV_FILE := $(if $(ARMARIUM_ENV_FILE),$(ARMARIUM_ENV_FILE),.env)
 ENV_LOAD := if [ -f $(ENV_FILE) ]; then while IFS= read -r line; do case "$$line" in [A-Za-z_]*) n=$${line%%=*}; v=$$(printf '%s' "$$line" | cut -s -d= -f2-); export "$$n=$$v" ;; esac; done < $(ENV_FILE); fi
 
-.PHONY: venv check test test-live lint format guest sync update doctor doctor-local deploy compose image up down ps logs
+.PHONY: venv check test test-live lint format guest sync update doctor doctor-local deploy compose image up down ps logs blocklist
 
 $(VENV_STAMP): pyproject.toml
 	$(PY_BOOT) -m venv .venv
@@ -15,6 +15,9 @@ $(VENV_STAMP): pyproject.toml
 	@true > $(VENV_STAMP)
 
 venv: $(VENV_STAMP)
+
+blocklist:
+	./deploy/guest/blocklist.py --guest
 
 lock: venv
 	@{ echo "# The versions this suite passes on, pinned so a deploy cannot drift into a version nobody tested."; \

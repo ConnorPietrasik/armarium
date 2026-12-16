@@ -51,6 +51,13 @@ plausible prose that every later stage will translate with great care for six hu
 6. **Does it only work on these pages?** A selector keyed to something present only on page one,
    a regex anchored to a string from the seed page, an `id` that appears three times in the
    document. Compare two pages of the same book and see whether the rule still holds.
+7. **Is the extract the page, or a permutation of it?** Where `pages/manifest.json` marks a page
+   `rendered`, open the bytes and the `.rendered.html` beside them. Sites of this family reorder,
+   inject or hide with JavaScript, and an adapter that reads the bytes faithfully will hand back
+   every sentence of the chapter in the site's order — which reads like prose and is not the book.
+   That is `needs_browser`, it is blocking, and it is the one finding here that sends the draft back
+   for a round with rendered pages instead of for a better selector. Say which page disagrees and
+   what the browser's copy does instead.
 
 ## How to write a finding
 
@@ -65,8 +72,8 @@ One line each, starting with a dash:
 Name the page file inside the detail — a drafter on round two has to find the evidence without
 guessing what you were looking at.
 
-Kinds: `mis_parse`, `chrome_in_body`, `missing_chapters`, `wrong_number`, `wrong_identity`,
-`overfetch`, `note_lost`, `fragile`, `unsafe`, `other`.
+Kinds: `mis_parse`, `chrome_in_body`, `needs_browser`, `browser`, `missing_chapters`,
+`wrong_number`, `wrong_identity`, `overfetch`, `note_lost`, `fragile`, `unsafe`, `other`.
 
 `blocking` means one of two things: the pipeline would store text that is not the chapter, or it
 would ask a site for more than it should. Nothing else earns that word — a draft you would have

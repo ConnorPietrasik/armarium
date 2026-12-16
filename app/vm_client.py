@@ -74,10 +74,10 @@ class VMClient:
         if r.status_code == 401:
             raise VMError("VM rejected ARMARIUM_SUBMIT_TOKEN (401)", status=401)
         if r.status_code == 409 and scrape_refused:
-            raise VMError(f"the site ended the visit: {r.text[:200]}", status=409)
+            raise VMError(f"the site ended the visit: {r.text}", status=409)
         if r.status_code >= 400:
             raise VMError(
-                f"{'the box refused the job' if not scrape_refused else 'VM ' + path} ({r.status_code}): {r.text[:200]}",
+                f"{'the box refused the job' if not scrape_refused else 'VM ' + path} ({r.status_code}): {r.text}",
                 status=r.status_code,
             )
         try:
@@ -117,14 +117,16 @@ class VMClient:
             {"site_id": site_id, "source": source, "digest": digest, "note": note},
         )
 
-    def fetch_pages(self, url: str, *, limit: int | None = None, budget_s: float | None = None) -> dict:
-        """Fetch the pages an adapter has to be written from."""
+    def fetch_pages(self, url: str, *, limit: int | None = None, budget_s: float | None = None, render: bool = False) -> dict:
+        """Fetch the pages an adapter has to be written from. `render` loads each one through the box's browser too."""
         body: dict = {"url": url}
         if limit:
             body["limit"] = int(limit)
         budget = float(budget_s or 0)
         if budget:
             body["budget_s"] = budget
+        if render:
+            body["render"] = True
         return self._post("/dispatch/evidence", body)
 
     def check_adapter(self, site_id: str, source: str, pages: list[dict], url: str = "", *, timeout_s: float = 180.0) -> dict:

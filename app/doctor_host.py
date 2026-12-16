@@ -111,7 +111,7 @@ def check_containers(run: Runner) -> Check:
             ]
         )
         if code != 0:
-            return Check("containers", SKIP, out[:160])
+            return Check("containers", SKIP, out)
         state, health, policy, exit_code = (out.split("|") + ["", "", "", ""])[:4]
         if state != "running":
             # A crash loop reads as `restarting` carrying the last crash's exit code, so a non-zero
@@ -393,7 +393,7 @@ def check_edge_reach(run: Runner, cfg: Config, *, network: str = EDGE_NETWORK) -
         return Check("edge_reach", SKIP, "no armarium-ui container to ask about")
     code, out = run(["docker", "inspect", "-f", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", names[0]])
     if code != 0:
-        return Check("edge_reach", SKIP, out[:160])
+        return Check("edge_reach", SKIP, out)
     attached = out.split()
     if network not in attached:
         return Check(

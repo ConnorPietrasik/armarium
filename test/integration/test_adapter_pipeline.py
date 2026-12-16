@@ -77,6 +77,18 @@ def _bad_draft() -> PiRun:
     )
 
 
+def _browser_draft() -> PiRun:
+    """A draft that says the page only exists after JavaScript runs — and was shown bytes, not a DOM."""
+    patched = SHAPE_A_SOURCE.replace("needs_browser = False", "needs_browser = True", 1)
+    assert patched != SHAPE_A_SOURCE, "shape_a changed shape; this patch needs updating"
+    return PiRun(
+        files={
+            "out/adapter.py": patched,
+            "out/report.md": "# report\n\nThe bytes are a shell; the chapter is in the DOM.\n",
+        }
+    )
+
+
 @pytest.fixture
 def pipe_db(tmp_path) -> DB:
     return DB.open(tmp_path / "pipe.sqlite3")
@@ -225,6 +237,26 @@ def test_the_evidence_is_gathered_once_and_reused_by_the_next_round(pipe):
     second = vm.translate_jobs[-1]
     assert second["files"].get("previous/adapter.py"), "round two was not shown the file it corrects"
     assert "socket" in second["files"]["findings.md"], "…or told why it was sent back"
+
+
+def test_every_walk_asks_for_the_dom_and_a_walk_that_was_asked_is_not_repeated(pipe):
+    """The bytes cannot say whether an extract is the page, so every walk loads each page twice.
+
+    A box with no browser answers that request with nothing — and walking the site a second time to
+    ask the same question of the same box is a loop, not a fallback. The novel parks instead, with
+    the finding that says why.
+    """
+    vm = pipe["vm"]
+    pipe["db"].set_setting("provider", {**(pipe["db"].setting("provider") or {}), "adapter_rounds": 3})
+    vm.pi_script = {"adapter_drafter": _browser_draft()}
+    _start(pipe)
+    pipe["worker"].tick(max_jobs=1)
+
+    assert vm.evidence_calls == 1 and vm.evidence_renders == [True], "the first walk was asked for the DOM as well as the bytes"
+    queued = [j for j in _queue(pipe["db"]) if j["type"] == "adapter_draft"]
+    assert len(queued) == 1, queued
+    assert queued[0]["payload"]["render"] is False, "the box was already asked; asking again is not an answer"
+    assert queued[0]["payload"]["evidence"], "the pages it has are the pages the next round reads"
 
 
 def test_a_draft_that_keeps_failing_parks_the_novel_instead_of_spinning(pipe):

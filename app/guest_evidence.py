@@ -40,6 +40,7 @@ def gather(
     pacer: Pacer | None = None,
     limit: int | None = None,
     budget_s: float | None = None,
+    render: bool = False,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
     """The pages an adapter is to be written from, fetched politely and bounded."""
@@ -48,7 +49,7 @@ def gather(
         raise ValueError("evidence request names no url")
     pages = int(limit or scrape_contract.EVIDENCE_PAGES)
     try:
-        return scrape_contract.collect_evidence(fetch, target, limit=pages, pacer=pacer, budget_s=budget_s, sleep=sleep)
+        return scrape_contract.collect_evidence(fetch, target, limit=pages, pacer=pacer, budget_s=budget_s, render=render, sleep=sleep)
     except Blocked as e:
         raise Refused(str(e), status=e.status) from e
     except FetchError as e:
@@ -135,7 +136,7 @@ def _run_in_child(src: str, pages: list[dict], *, seed: str, site_id: str, timeo
         return _failed_verdict(
             site_id,
             len(pages),
-            f"the isolated check process exited {proc.returncode}: {(err[-1] if err else 'no output')[:200]}",
+            f"the isolated check process exited {proc.returncode}: {(err[-1] if err else 'no output')}",
         )
     try:
         out = json.loads((proc.stdout or b"").decode("utf-8", "replace"))
@@ -202,7 +203,7 @@ def run_check(
         kind, value = box[0]
         if kind == "ok":
             return value
-        return _failed_verdict(site_id, len(pages), f"{type(value).__name__}: {str(value)[:200]}")
+        return _failed_verdict(site_id, len(pages), f"{type(value).__name__}: {value}")
 
 
 def main() -> int:
@@ -238,7 +239,7 @@ def summary(out: dict) -> dict[str, Any]:
         "ok": bool(out.get("ok")),
         "site_id": out.get("site_id"),
         "blocking": len(blocking),
-        "first": (str(blocking[0]["detail"])[:160] if blocking else ""),
+        "first": (str(blocking[0]["detail"]) if blocking else ""),
         "evidence": out.get("evidence"),
         "fetched": out.get("fetched"),
     }
