@@ -35,3 +35,4 @@ The models in `app/api/models.py` (what a route answers) and `app/api/bodies.py`
 
 # Dev
 - Unparenthesised except A, B: is fine. Python 14, PEP 758.
+- Send test output to a temp file so you don't have to rerun if you need more info

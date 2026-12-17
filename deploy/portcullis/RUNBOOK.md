@@ -35,9 +35,22 @@ Blast radius, not convenience, decides it. The Services view still works from a 
 because `panel-do list-containers` runs `docker ps -a` and filters the `panel.manage` label rather
 than reading any compose file. Rollback stays `deploy/update.sh --ref <previous sha>`.
 
-## Container won’t fix
+## Landed: the draft check moved into the guest
 
-`app/adapter_loop.check` runs model-written Python on every draft — the local run always happens, the guest run is best-effort. It runs in a child with none of the app's secrets and only an AST name gate (`adapters/registry.check_source`): no seccomp, netns or filesystem confinement, so it can open the DB and make outbound requests. A container does not fix that, because the app needs egress to the model router and the guest and the container inherits both. Fix it with a throwaway no-egress sandbox, or move the check into the guest.
+The draft check used to run model-written Python on every draft in a child here, with only an AST name gate (`adapters/registry.check_source`) between it and the app’s secrets. That gate was never a sandbox, and it is trivially walkable: `e.__traceback__.tb_frame.f_globals["__builtins__"]["__import__"]("os")` uses no forbidden name, no forbidden attribute and no import statement, and it hands back the process’s real environment. A container did not fix it either, because the app needs egress to the model router and the guest. So the check moved into the guest, and the app was left unable to run a draft **by default and by gate** — not by anything an attacker could not walk around from inside its own process:
+
+- `Registry` refuses to load unless it was built to execute (`Registry(executes=True)`). The default is refuse, so a stray `load_text` in app code raises `ExecDenied` instead of running.
+- `executes` has **no default** on `accept_adapter` or `guest_evidence.run_check`, so a call that means “run this” cannot look like the call that means “don’t”. Nothing outside `app/guest/` may pass a truthy one: `test/check_contract.py` fails the build on it (gate: *only the guest executes*).
+- The one registry built to execute lives in the guest’s own module (`app/guest/agent.py`), which the test stub that stands in for the guest imports too; every `Registry` built anywhere else refuses by default.
+- `materialize` writes the adapters to the shelf directory and loads nothing. Nothing in the app reads that directory back; it is there so an operator on the box can read what is in service.
+- The adapter check is a dispatch: `adapter_loop.check` sends the draft to the guest over `vm.check_adapter` and waits. With no guest configured the draft is *not* graded — it comes back a blocking refusal, so nothing activates unproven. A guest that is unreachable is asked a few times before that happens, and a guest that answers with a refusal is not treated as an outage.
+- `check_source` survives as a lint that gives the drafting model useful errors. It is documented as not being a boundary, and there is a test pinning that it accepts the frame walk.
+
+So the honest statement is: nothing in this repository *has* the ability to run a draft unless someone adds a call that asks for it, and the one gate that would notice is a lint. That is a great deal better than a denylist standing in for a sandbox, and it is not the same thing as a capability the process does not have.
+
+The consequence worth knowing: **grading an adapter now requires the guest.** A draft cannot be proven on a dev box with no VM, and `make test-live` is the only way to see a real adapter go green.
+
+What this does not cover: the guest still executes with the guest’s own privileges, which is the point — it is the box built to read hostile sites, with kernel-enforced egress. And a *quarantined* adapter is stopped by the table, not by the guest forgetting it: the box keeps the file until it is replaced or rebuilt.
 
 ## Container won’t change
 

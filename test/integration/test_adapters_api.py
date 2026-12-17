@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from adapters.registry import Registry
 from app import adapters_runtime, repo
 
 SITE = "goodsite"
@@ -24,16 +23,6 @@ def source_for(version: str, *, trailing: str = "") -> str:
     text = text.replace('SITE_ID = "shape_a"', f'SITE_ID = "{SITE}"', 1)
     text = re.sub(r"HOSTS: tuple\[str, \.\.\.\] = \([^)]*\)", f'HOSTS: tuple[str, ...] = ("{SITE}.example",)', text, count=1)
     return text.replace('ADAPTER_VERSION = "1.0.0"', f'ADAPTER_VERSION = "{version}"', 1) + trailing
-
-
-@pytest.fixture(autouse=True)
-def panel_registry(monkeypatch):
-    """The panel's own registry, not the session's: the session's shape_a belongs to other tests."""
-    from app.api import ui as ui_mod
-
-    fresh = Registry()
-    monkeypatch.setattr(ui_mod, "REGISTRY", fresh)
-    return fresh
 
 
 @pytest.fixture
@@ -95,6 +84,22 @@ def test_a_quarantined_site_is_shown_as_out_of_service(two_versions, ui_client):
     assert row["state"] == "quarantined" and row["version"] == "1.1.0"
 
 
+def test_the_screen_says_whether_the_box_holds_the_adapter(two_versions, store, ui_client_with_vm, vm):
+    """The one honest answer to "is this running anywhere": what the guest says it loaded."""
+    from app.vm_client import VMClient
+
+    guest = VMClient("127.0.0.1", vm.port, "vm-token")
+    assert adapters_runtime.sync_to_vm(guest, two_versions, store)["pushed"] == [SITE]
+    row = ui_client_with_vm.get("/api/adapters").json()["adapters"][0]
+    assert row["in_guest"] is True, row
+
+
+def test_the_screen_says_nothing_about_a_box_it_cannot_ask(two_versions, ui_client):
+    """No guest configured is not the same as a guest that does not hold it."""
+    row = ui_client.get("/api/adapters").json()["adapters"][0]
+    assert row["in_guest"] is None, row
+
+
 # --- reading the code -------------------------------------------------------
 
 
@@ -108,12 +113,12 @@ def test_the_source_comes_back_as_text_and_never_as_a_path(two_versions, ui_clie
 # --- the one act ------------------------------------------------------------
 
 
-def test_quarantine_takes_it_out_of_service_and_the_process_stops_running_it(two_versions, ui_client, panel_registry):
-    assert SITE in panel_registry, "the panel loaded the site's adapter when it came up"
+def test_quarantine_takes_it_out_of_service(two_versions, ui_client):
     r = ui_client.post(f"/api/adapters/{SITE}/quarantine", json={"reason": "mis-parsed the table of contents"})
     assert r.status_code == 200, r.text
-    assert r.json()["version"] == "1.1.0" and SITE not in panel_registry, "a quarantined adapter stops running here"
+    assert r.json()["version"] == "1.1.0"
     assert repo.adapter_row(two_versions, SITE)["state"] == "quarantined"
+    assert repo.active_adapter(two_versions, SITE) is None, "a quarantined adapter is no longer in service"
     events = [e["message"] for e in two_versions.conn.execute("select message from events").fetchall()]
     assert any("mis-parsed the table of contents" in m for m in events), "a quarantine with no reason is a rumour"
     assert ui_client.post("/api/adapters/nosuchsite/quarantine", json={}).status_code == 404
@@ -135,13 +140,12 @@ def test_a_new_version_puts_a_quarantined_site_back_in_service(two_versions, sto
     assert 'ADAPTER_VERSION = "1.2.0"' in ui_client.get(f"/api/adapters/{SITE}/source").text
 
 
-def test_adding_a_novel_for_a_quarantined_site_is_refused(two_versions, ui_client, panel_registry):
+def test_adding_a_novel_for_a_quarantined_site_is_refused(two_versions, ui_client):
     adapters_runtime.quarantine(two_versions, SITE, "mis-parsed the table of contents")
     url = f"https://{SITE}.example/read/1"
-    for _ in range(2):  # while this process still holds the adapter, and after it has forgotten it
+    for _ in range(2):
         r = ui_client.post("/api/novels", json={"url": url})
         assert r.status_code == 409 and "quarantined" in r.json()["error"], r.text
-        panel_registry.clear()
     assert two_versions.conn.execute("select count(*) from novels where url = ?", (url,)).fetchone()[0] == 0
 
 
@@ -161,8 +165,7 @@ def test_quarantining_twice_says_it_was_already_out_of_service(two_versions, ui_
     assert any("was already out of service" in m for m in events), events
 
 
-def test_an_adapter_installed_while_the_panel_was_asleep_is_still_found(two_versions, ui_client, panel_registry):
-    panel_registry.clear()
+def test_an_adapter_installed_while_the_panel_was_asleep_is_still_found(two_versions, ui_client):
     body = ui_client.post("/api/novels", json={"url": f"https://{SITE}.example/read/2"}).json()
     assert body["note"] == "no VM configured: recorded, not probed"
     assert repo.get_novel(two_versions, body["novel_id"])["adapter_id"] == SITE
@@ -178,7 +181,7 @@ def test_a_quarantined_site_gets_no_new_draft(two_versions, novel):
 # --- what a quarantine means for the queue ----------------------------------
 
 
-def test_a_quarantined_adapter_is_not_dispatched_even_though_the_box_still_holds_it(db, store, vm, submit_server, panel_registry):
+def test_a_quarantined_adapter_is_not_dispatched_even_though_the_box_still_holds_it(db, store, vm, submit_server):
     """The guest keeps what it was last pushed until it is replaced or rebuilt, so the app is the gate."""
     from app.vm_client import VMClient
     from app.worker import Worker

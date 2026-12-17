@@ -864,7 +864,7 @@ function versionLine(a) {
     ` · ${(a.hosts || []).join(", ") || "no hosts declared"}`,
     ` · ${a.novels} novel(s) recorded against it`,
     a.digest ? ` · sha256 ${a.digest.slice(0, 12)}…` : " · no source in the store",
-    a.loaded_in_app ? " · loaded in this process" : "");
+    a.in_guest === null || a.in_guest === undefined ? "" : a.in_guest ? " · running in the guest" : " · not in the guest");
 }
 
 async function adapters() {

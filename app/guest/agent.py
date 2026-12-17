@@ -21,9 +21,8 @@ from typing import Any
 
 import httpx
 
-from adapters import REGISTRY
 from adapters.base import Blocked, FetchError
-from adapters.registry import AdapterRejected, check_source
+from adapters.registry import AdapterRejected, Registry, check_source
 from adapters.registry import sha256 as adapter_sha256
 from app import env, guest_evidence, scrape_contract, translate_contract
 from app.env import DEFAULT_GUEST_PORT, GUEST_AGENT_CONFIG
@@ -32,6 +31,9 @@ from app.guest.browser import BrowserBusy, Chromium, NoBrowser
 from app.pacing import Pacer
 
 AGENT_VERSION = "1.11.0"
+# This module is the guest's, and the guest is the only place adapters run: the one registry that
+# executes belongs here.
+REGISTRY = Registry(executes=True)
 FIREWALL_UNIT = "armarium-nft.service"
 KEY_PLACEHOLDER = "$ARMARIUM_LLM_API_KEY"
 KEY_ENV = "ARMARIUM_LLM_API_KEY"
@@ -110,6 +112,10 @@ class Guest:
         self.pacing_path = self.state_dir / "pacing.json"
         self.pacer = Pacer.load(self.pacing_path)
         self.started = time.time()
+        # This process's identity, stable for its lifetime and different after a restart or a rebuild.
+        # The app keys its "the guest refused these bytes" memory on it, so a box that came back fresh
+        # is asked again rather than remembered as having said no.
+        self.boot = f"{os.getpid()}@{self.started:.0f}"
         self.journal: list[dict] = []
         self.dispatches: list[dict] = []
         self.probes: list[str] = []
@@ -256,11 +262,11 @@ class Guest:
         if not problems and digest and digest != mine:
             problems = [f"digest mismatch: sent {digest[:12]}, these bytes hash to {mine[:12]}"]
         if problems:
-            raise GuestError(f"adapter {site_id} refused: " + "; ".join(problems), status=422)
+            raise GuestError(f"adapter {site_id} refused: " + "; ".join(problems), status=scrape_contract.GUEST_REFUSED_S)
         try:
             adapter = REGISTRY.load_text(site_id, source)
         except AdapterRejected as e:
-            raise GuestError("; ".join(e.problems), status=422) from e
+            raise GuestError("; ".join(e.problems), status=scrape_contract.GUEST_REFUSED_S) from e
         self.refused_adapters.pop(site_id, None)
         target = self.state_dir / "adapters"
         target.mkdir(parents=True, exist_ok=True)
@@ -309,7 +315,11 @@ class Guest:
         return out
 
     def check_adapter(self, payload: dict, *, timeout_s: float | None = None) -> dict:
-        """Run a drafted adapter over the pages it was drafted from, and report what came out."""
+        """Run a drafted adapter over the pages it was drafted from, and report what came out.
+
+        This is the only place a draft is executed anywhere: the app sends the draft home to be graded
+        precisely so that it does not have to. `executes=True` is that sentence in code.
+        """
         try:
             return guest_evidence.run_check(
                 str(payload.get("source") or ""),
@@ -318,6 +328,7 @@ class Guest:
                 site_id=str(payload.get("site_id") or ""),
                 timeout_s=float(timeout_s or payload.get("timeout_s") or 0) or guest_evidence.DEFAULT_CHECK_TIMEOUT_S,
                 rendering=self.browser.installed,
+                executes=True,
             )
         except ValueError as e:
             raise GuestError(str(e), status=422) from e
@@ -346,6 +357,7 @@ class Guest:
         return {
             "ok": True,
             "agent_version": AGENT_VERSION,
+            "boot": self.boot,
             "adapters": {sid: a.adapter_version for sid, a in REGISTRY.items()},
             "adapter_digests": REGISTRY.digests(),
             "refused_adapters": {s: p for s, p in self.refused_adapters.items() if (directory / f"{s}.py").exists()},

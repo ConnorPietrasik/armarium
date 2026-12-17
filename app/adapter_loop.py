@@ -1,16 +1,17 @@
-"""From "here is a URL" to an active adapter, with a model in the middle and code on both sides."""
+"""From "here is a URL" to an active adapter, with a model in the middle and the code run in the guest."""
 
 from __future__ import annotations
 
 import base64
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 from adapters.base import host_of
 from adapters.registry import sha256 as adapter_sha256
-from app import adapters_runtime, guest_evidence, repo, scrape_contract
+from app import adapters_runtime, repo, scrape_contract
 from app.db import DB
 from app.store import Store
 from app.translate_contract import Job
@@ -313,7 +314,7 @@ def _review_brief(*, url: str, site_id: str, checks: dict, round_: int = 1) -> s
                 "",
                 f"The automated run said: {'ok' if checks.get('ok') else 'not ok'}; "
                 f"{len(blocking)} blocking finding(s); probe found "
-                f"{checks.get('probe', {}).get('chapters', '?')} chapter reference(s); "
+                f"{(checks.get('probe') or {}).get('chapters', '?')} chapter reference(s); "
                 f"{len(checks.get('samples') or [])} chapter(s) extracted.",
                 "",
                 "Your instructions are in `agent-config/roles/adapter_reviewer.md`. The machine already "
@@ -339,6 +340,11 @@ def _findings_md(findings: list[dict]) -> str:
 
 MIN_GRADED_PAGES = 2
 
+# A guest that is merely unreachable is not a verdict on the draft, so a transport failure is asked
+# about a few times before it is allowed to park a novel. A refusal is not retried: the guest answered.
+CHECK_ATTEMPTS = 3
+CHECK_RETRY_S = 5.0
+
 
 def check(
     db: DB,
@@ -349,33 +355,82 @@ def check(
     source: str,
     evidence: dict,
     novel_id: int,
+    sleep: object = time.sleep,
 ) -> dict:
-    """Run the draft over the pages it came from — here *and* in the guest — and merge what they say."""
+    """Send the draft to the guest and report what it says.
+
+    The check *is* the execution, and the guest is the only place adapters execute, so there is no
+    local copy of this any more: running the draft here would be running model-written code from a
+    hostile site inside the process that holds the edge key. A draft this box cannot ask about is a
+    refusal, not a pass.
+    """
     pages = [p for p in (evidence.get("pages") or []) if p.get("raw_b64") or p.get("rendered_b64")]
     graded = len(pages) >= MIN_GRADED_PAGES
-    here = guest_evidence.run_check(
-        source,
-        pages,
-        url=str(evidence.get("url") or ""),
-        site_id=site_id,
-    )
-    findings = [dict(f) for f in here.get("findings") or []]
+    url = str(evidence.get("url") or "")
     there: dict[str, Any] | None = None
-    if vm is not None:
-        try:
-            there = vm.check_adapter(site_id, source, pages, str(evidence.get("url") or ""))
-        except VMError as e:
-            findings.append(
-                {
-                    "kind": "check",
-                    "detail": f"the guest did not run its own check of this draft: {e.detail}",
-                    "blocking": False,
-                }
-            )
-        else:
+    findings: list[dict] = []
+    #: why nothing ran, in the operator's words, or "" when something did
+    never_ran = ""
+    #: nothing ran it *and nobody can say why* — the guest was not there to answer, which is the one
+    #: case where a redraft would be answering an infrastructure failure the drafter cannot act on
+    unavailable = False
+    if vm is None:
+        never_ran = "no scraper VM is configured"
+        unavailable = True
+        findings.append(
+            {
+                "kind": "check",
+                "detail": (
+                    f"nothing ran this draft: {never_ran}. Adapters execute in the guest and nowhere else,"
+                    " and an unexecuted draft is not evidence that it works"
+                ),
+                "blocking": True,
+            }
+        )
+    elif not pages:
+        never_ran = "the evidence pass brought no page to send"
+        findings.append(
+            {
+                "kind": "coverage",
+                "detail": f"nothing was sent to the guest: {never_ran}",
+                "blocking": True,
+            }
+        )
+    else:
+        for attempt in range(1, CHECK_ATTEMPTS + 1):
+            try:
+                there = vm.check_adapter(site_id, source, pages, url)
+            except VMError as e:
+                if e.status == scrape_contract.GUEST_REFUSED_S:
+                    # It took the request and said no, which is an answer and not an outage: no retry, and
+                    # not `unavailable` either, because the guest is up and speaking.
+                    never_ran = "the guest refused to run it"
+                    findings.append(
+                        {
+                            "kind": "check",
+                            "detail": f"the guest refused to run this check: {e.detail}",
+                            "blocking": True,
+                        }
+                    )
+                    break
+                if attempt < CHECK_ATTEMPTS:
+                    sleep(CHECK_RETRY_S)
+                    continue
+                never_ran = f"the guest did not answer: {e.detail}"
+                unavailable = True
+                findings.append(
+                    {
+                        "kind": "check",
+                        "detail": f"nothing ran this draft: {never_ran}, after {CHECK_ATTEMPTS} attempt(s)",
+                        "blocking": True,
+                    }
+                )
+                break
             for f in there.get("findings") or []:
                 findings.append({**dict(f), "detail": f"[guest] {f.get('detail')}"})
-    ok = bool(here.get("ok")) and (there is None or bool(there.get("ok")))
+            break
+    said = there or {}
+    ok = bool(said.get("ok"))
     if not graded:
         findings.insert(
             0,
@@ -391,31 +446,32 @@ def check(
     out = {
         "ok": ok,
         "graded": graded,
+        "unavailable": unavailable,
         "evidence_pages": len(pages),
-        "loaded": bool(here.get("loaded")),
+        "loaded": bool(said.get("loaded")),
         "site_id": site_id,
+        "hosts": [str(h) for h in said.get("hosts") or ()],
         "digest": adapter_sha256(source),
         "findings": findings,
         "blocking": [f for f in findings if f.get("blocking")],
-        "probe": here.get("probe"),
+        "probe": said.get("probe"),
         "samples": [
-            {k: v for k, v in s.items() if k != "text"} | {"chars": len(str(s.get("text") or ""))} for s in here.get("samples") or []
+            {k: v for k, v in s.items() if k != "text"} | {"chars": len(str(s.get("text") or ""))} for s in said.get("samples") or []
         ],
-        "bulk": here.get("bulk"),
-        "evidence": here.get("evidence"),
-        "fetched": here.get("fetched"),
-        "tier": here.get("tier"),
-        "rendered": here.get("rendered"),
-        "app_said": here.get("ok"),
-        "guest_said": there.get("ok") if there else None,
+        "bulk": said.get("bulk"),
+        "evidence": said.get("evidence"),
+        "fetched": said.get("fetched"),
+        "tier": said.get("tier"),
+        "rendered": said.get("rendered"),
+        "guest_said": there.get("ok") if there is not None else None,
     }
-    _, path = store.put_text(CHECK_KIND, novel_id, json.dumps(out | {"samples": here.get("samples")}))
+    _, path = store.put_text(CHECK_KIND, novel_id, json.dumps(out | {"samples": said.get("samples")}))
     out["path"] = path
     db.event(
         "adapter",
         f"check of {site_id}: "
         + ("not graded" if not graded else ("ok" if ok else f"{len(out['blocking'])} blocking"))
-        + ("" if there is not None else " (app only: guest unreachable)"),
+        + (f" (never ran: {never_ran})" if never_ran else ""),
         novel_id=novel_id,
     )
     return out
@@ -624,9 +680,16 @@ def activate(
         try:
             vm.push_adapter(site_id, source, adapter_sha256(source), note=f"novel {novel_id}")
         except VMError as e:
+            # A refusal is about the bytes and the sync will not send them again; anything else is the
+            # guest not answering, and the worker's sync loop tries that one on every pass.
             db.event(
                 "adapter",
-                f"{site_id} installed but not in the guest yet: {e.detail} (the worker will push it again)",
+                f"{site_id} installed but not in the guest yet: {e.detail}"
+                + (
+                    " (the guest refused these bytes, so the worker will not push them again until the source changes)"
+                    if e.status == scrape_contract.GUEST_REFUSED_S
+                    else " (the worker will push it again)"
+                ),
                 novel_id=novel_id,
             )
     return probe_and_queue(db, vm, novel_id=novel_id, url=url, site_id=site_id)

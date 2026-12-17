@@ -14,7 +14,7 @@ from urllib.parse import urljoin
 import httpx
 
 from adapters.base import Adapter, Blocked, Fetched, Fetcher, FetchError, cross_check, host_of
-from adapters.registry import Registry, check_source, sha256
+from adapters.registry import SITE_ID_MAX, Registry, check_source, sha256
 from app.guest.browser import BrowserBusy, NoBrowser
 from app.pacing import Pacer
 from app.text.encoding import decode_bytes
@@ -25,6 +25,13 @@ DEFAULT_LIMIT = 10_000
 FETCH_GRACE_S = 30.0
 
 MODEL_PROBE_TIMEOUT_S = 30.0
+
+# The status the guest answers a rejection with — a refused draft on `/guest/adapter`, a request it will
+# not run on `/guest/adapter/check`. Named here because both halves of that conversation need it: the
+# guest raises it and the app decides what to do about it, and the difference between "the box said no"
+# and "the box did not answer" is the whole of what the app may conclude. This module is the contract
+# both sides already share and both images ship.
+GUEST_REFUSED_S = 422
 
 
 def key_sha256(key: object) -> str:
@@ -92,14 +99,16 @@ def model_probe(models_url: str, api_key: object, *, timeout_s: float = MODEL_PR
 
 
 def site_id_for(url: str) -> str:
-    """A deterministic site id from a URL's host: `shape-a.example` -> `shape_a_example`."""
+    """A deterministic site id from a URL's host: `shape-a.example` -> `shape_a_example`. As long as
+    the host is, and no longer than a shelf file can be named.
+    """
     host = host_of(url)
     if not host:
         raise ValueError(f"{url!r} names no host")
     slug = re.sub(r"[^a-z0-9]+", "_", host).strip("_")
     if not slug or slug[0].isdigit():
         slug = f"site_{slug}"
-    return slug[:48]
+    return slug[:SITE_ID_MAX]
 
 
 def router_sha256(host: str, addrs: object, port: int) -> str:
@@ -591,23 +600,32 @@ def accept_adapter(
     site_id: str = "",
     max_chapters: int = SAMPLE_CHAPTERS,
     rendering: bool | None = None,
+    executes: bool,
 ) -> dict:
     """Execute a drafted adapter over the pages it was written from, and report what came out.
 
-    `rendering` is this box's answer to "can it fetch a site that needs a browser": `None` says the
-    question is not this box's (the app's copy of the check replays bytes and has no browser), and
-    `False` says this box fetches and cannot render, so such a draft is refused here.
+    `rendering` is the answer to "can this box fetch a site that needs a browser": `None` says the
+    question is not this box's, and `False` says it fetches and cannot render, so such a draft is
+    refused.
+
+    `executes` is this caller's permission to run the draft, and it has no default: grading an adapter
+    *is* executing it, so every caller has to arrive at the question on purpose. A caller that passes
+    `False` gets a refusal verdict rather than a run, which is the shape every other refusal here
+    already has. `test/check_contract.py` fails the build if anything outside the guest passes a truthy
+    one.
     """
-    from adapters.registry import AdapterRejected
+    from adapters.registry import AdapterRejected, ExecDenied
 
     findings: list[dict] = []
     problems = check_source(source)
     if problems:
         return {"ok": False, "findings": [_finding("unsafe", p) for p in problems], "loaded": False}
 
-    registry = Registry()
+    registry = Registry(executes=executes)
     try:
         adapter = registry.load_text(site_id, source)
+    except ExecDenied as e:
+        return {"ok": False, "loaded": False, "findings": [_finding("check", str(e))]}
     except AdapterRejected as e:
         return {
             "ok": False,

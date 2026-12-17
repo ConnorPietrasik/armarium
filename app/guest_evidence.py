@@ -1,4 +1,9 @@
-"""Gathering a site's pages, and running a drafted adapter over them — the parts both sides share."""
+"""Gathering a site's pages, and running a drafted adapter over them — the guest's two jobs.
+
+Nothing in an app process calls this any more: a draft is graded by dispatching it here, and the
+`executes` flag exists so that a caller which arrives without permission gets a refusal instead of a
+run.
+"""
 
 from __future__ import annotations
 
@@ -106,8 +111,21 @@ def _child_env() -> dict[str, str]:
     return env
 
 
-def _run_in_child(src: str, pages: list[dict], *, seed: str, site_id: str, timeout_s: float, rendering: bool | None = None) -> dict:
-    """Run the check in a child process that was handed none of this program's secrets."""
+def _run_in_child(
+    src: str,
+    pages: list[dict],
+    *,
+    seed: str,
+    site_id: str,
+    timeout_s: float,
+    rendering: bool | None = None,
+    executes: bool,
+) -> dict:
+    """Run the check in a child process that was handed none of this program's secrets.
+
+    `executes` travels inside the request we build, which is the only thing the child's stdin ever
+    receives: the child runs a draft because this parent asked it to, never because it decided to.
+    """
     child_timeout = max(5.0, float(timeout_s) - _CHILD_MARGIN_S)
     request = json.dumps(
         {
@@ -117,6 +135,7 @@ def _run_in_child(src: str, pages: list[dict], *, seed: str, site_id: str, timeo
             "site_id": site_id,
             "timeout_s": child_timeout,
             "rendering": rendering,
+            "executes": bool(executes),
         }
     )
     with tempfile.TemporaryDirectory(prefix="armarium-check-") as tmp:
@@ -156,8 +175,13 @@ def run_check(
     timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
     isolated: bool = True,
     rendering: bool | None = None,
+    executes: bool,
 ) -> dict:
-    """Execute a drafted adapter over the pages it was written from, with a bound on the answer."""
+    """Execute a drafted adapter over the pages it was written from, with a bound on the answer.
+
+    Grading an adapter is executing it, so the caller has to say `executes` out loud: there is no
+    default, and without it this refuses without spawning a child or a thread at all.
+    """
     src = str(source or "")
     pages = list(pages or [])
     if not src.strip():
@@ -165,6 +189,8 @@ def run_check(
     if not pages:
         raise ValueError("no pages to check the adapter against")
     seed = str(url or (pages[0].get("url") if pages else "") or "")
+    if not executes:
+        return scrape_contract.accept_adapter(src, pages, seed_url=seed, site_id=str(site_id or ""), rendering=rendering, executes=False)
     if isolated:
         with _slots:
             return _run_in_child(
@@ -174,6 +200,7 @@ def run_check(
                 site_id=str(site_id or ""),
                 timeout_s=timeout_s,
                 rendering=rendering,
+                executes=executes,
             )
     with _slots:
         box: list[tuple[str, Any]] = []
@@ -189,6 +216,7 @@ def run_check(
                             seed_url=seed,
                             site_id=str(site_id or ""),
                             rendering=rendering,
+                            executes=executes,
                         ),
                     )
                 )
@@ -222,6 +250,7 @@ def main() -> int:
         timeout_s=float(req.get("timeout_s") or DEFAULT_CHECK_TIMEOUT_S),
         isolated=False,
         rendering=req.get("rendering"),
+        executes=bool(req.get("executes")),
     )
     sys.stdout.write(json.dumps(out, ensure_ascii=True, default=str))
     sys.stdout.flush()

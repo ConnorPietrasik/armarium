@@ -22,10 +22,10 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from adapters.examples import shape_a, shape_b  # noqa: E402
-from adapters.registry import REGISTRY  # noqa: E402
 from app import repo  # noqa: E402
 from app.db import DB, DEFAULT_SETTINGS  # noqa: E402
 from app.fetch import HttpFetcher  # noqa: E402
+from app.guest.agent import REGISTRY  # noqa: E402
 from app.llm import LLM, Provider  # noqa: E402
 from app.store import Store  # noqa: E402
 from app.text.normalize import word_count  # noqa: E402
@@ -44,6 +44,18 @@ def reference_adapters_installed():
         REGISTRY.load_text(module.SITE_ID, Path(module.__file__).read_text(encoding="utf-8"))
     yield
     REGISTRY.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_leftover_guest_refusals():
+    """The app remembers a digest the guest refused for the life of the process, so one test's refusal
+    is not the next test's reason to skip a push.
+    """
+    from app import adapters_runtime
+
+    adapters_runtime.clear_refusals()
+    yield
+    adapters_runtime.clear_refusals()
 
 
 @pytest.fixture(scope="session", autouse=True)

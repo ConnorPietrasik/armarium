@@ -503,8 +503,10 @@ class AdapterRow(Payload):
     """The one adapter this system runs for one site. `state`: active, quarantined.
     `source`: manual, agent. `run` is the drafting session's id, truncated to 12.
     `digest` is empty when the row points at nothing the store holds.
-    `loaded_in_app` says whether THIS process has it loaded, not whether it is
-    installed."""
+
+    Nothing here says whether this process has executed it. `in_guest` is what the scraper VM says it
+    holds for that digest, and `None` when the VM could not be asked.
+    """
 
     site_id: str
     version: str
@@ -517,14 +519,12 @@ class AdapterRow(Payload):
     digest: str
     stored: bool
     novels: int
-    loaded_in_app: bool
+    in_guest: bool | None
 
 
 class Adapters(Payload):
     #: every site the table knows, quarantined ones included
     adapters: list[AdapterRow]
-    #: the site ids this process's registry holds right now
-    loaded: list[str]
 
 
 class Quarantined(Payload):

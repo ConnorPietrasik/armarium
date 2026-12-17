@@ -80,7 +80,17 @@ def apply_draft(
     )
 
     rounds = adapter_loop.rounds_allowed(db)
-    if not checks.get("graded", True):
+    if checks.get("unavailable"):
+        # Nobody ran it, so nothing about the draft is known. A redraft would spend a model round
+        # answering an infrastructure failure the drafter cannot act on.
+        reason = (
+            "nothing graded this draft: the guest did not run it, so there is no verdict to answer. "
+            "Bring the guest back and add this URL again — the draft is in the store, but a draft nobody "
+            "ran is not one this system will activate"
+        )
+        adapter_loop.park(db, novel_id, rounds=round_, findings=blocking, site_id=site_id, reason=reason)
+        nxt = "parked"
+    elif not checks.get("graded", True):
         reason = (
             f"stopped on evidence too thin to grade: {checks.get('evidence_pages') or 0} page(s) — "
             "check the site answers, then queue the draft again"

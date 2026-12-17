@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import pathlib
+import sys
 from pathlib import Path
 
 import pytest
@@ -199,8 +201,12 @@ def test_a_good_draft_is_checked_and_then_reviewed(pipe):
     assert pipe["db"].conn.execute("select count(*) n from agent_runs where role = 'adapter_reviewer'").fetchone()["n"] == 0
 
 
-def test_the_draft_is_executed_by_the_guest_as_well_as_the_app(pipe):
-    """Two machines run the same code over the same bytes, and both answers are kept."""
+def test_the_draft_is_executed_only_by_the_guest(pipe):
+    """The guest runs the draft and the app never does, and the stored check says so.
+
+    This is the test that matters for the whole design: the app ships the draft to the box that reads
+    hostile sites and waits for the answer, instead of running model-written code beside its own keys.
+    """
     vm = pipe["vm"]
     vm.pi_script = {"adapter_drafter": _draft(pipe["host"])}
     before = len(vm.journal)
@@ -220,7 +226,7 @@ def test_the_draft_is_executed_by_the_guest_as_well_as_the_app(pipe):
         )
     )
     assert check_payload["guest_said"] is True, check_payload["findings"]
-    assert check_payload["app_said"] is True
+    assert "app_said" not in check_payload, "the app has no opinion: it ran nothing"
     assert check_payload["ok"] and not check_payload["blocking"]
 
 
@@ -313,7 +319,7 @@ def test_a_reviewers_finding_sends_the_draft_back_and_a_clean_one_activates_it(p
     )
 
 
-def test_a_second_adapter_for_one_site_replaces_the_first(pipe, tmp_path):
+def test_a_second_adapter_for_one_site_replaces_the_first(pipe, tmp_path, rehost):
     """A site has one adapter, so the version before it is gone and the doctor must be happy with one row."""
     from adapters import examples
     from app import adapters_runtime, doctor, repo
@@ -321,7 +327,7 @@ def test_a_second_adapter_for_one_site_replaces_the_first(pipe, tmp_path):
 
     db, store = pipe["db"], pipe["store"]
     source = pathlib.Path(examples.shape_a.__file__).with_suffix(".py").read_text()
-    source = source.replace('SITE_ID = "shape_a"', 'SITE_ID = "dup_site_test"', 1)
+    source = rehost(source.replace('SITE_ID = "shape_a"', 'SITE_ID = "dup_site_test"', 1), "a.example")
     site = "dup_site_test"
     first = adapters_runtime.install(db, store, site_id=site, source=source, version="1.0.0", hosts=("a.example",))
     second = adapters_runtime.install(db, store, site_id=site, source=source + "\n# 1.0.1\n", version="1.0.1", hosts=("a.example",))
@@ -339,39 +345,103 @@ def test_a_second_adapter_for_one_site_replaces_the_first(pipe, tmp_path):
     assert check.state == doctor.OK and site in check.detail, check.detail
 
 
-def test_the_doctor_reports_an_installed_adapter_without_the_processes_own_registry(tmp_path, monkeypatch):
-    """The doctor's process holds no adapters of its own: the check must read the registry its own
-    load filled, or an active row crashes the OK message it never gets to print."""
+def test_the_doctor_reports_an_installed_adapter_from_the_table_and_store(tmp_path, rehost):
+    """The doctor reads the table and the store: whether anything can *execute* an adapter is not its
+    question any more, because nothing on this side does."""
     from app import adapters_runtime, doctor
     from app.env import Config
 
-    monkeypatch.setattr(adapters_runtime, "REGISTRY", adapters_runtime.Registry())
     db = DB.open(tmp_path / "doctor.sqlite3")
     db.init()
     store = Store.open(tmp_path / "store")
-    adapters_runtime.install(db, store, site_id="shape_a", source=SHAPE_A_SOURCE, version="1.0.0", hosts=("127.0.0.1",))
+    adapters_runtime.install(
+        db, store, site_id="shape_a", source=rehost(SHAPE_A_SOURCE, "127.0.0.1"), version="1.0.0", hosts=("127.0.0.1",)
+    )
     cfg = Config(db_path=db.path, store_root=str(tmp_path / "store"), adapter_dir=str(tmp_path / "adapters"))
     check = doctor.check_adapter_registry(cfg, db, store)
     assert check.state == doctor.OK, check.detail
     assert "shape_a@1.0.0" in check.detail, check.detail
 
 
-def test_a_ui_process_loads_the_installed_adapters_at_startup(db, store, monkeypatch):
-    """The registry a process holds starts empty — the pipeline materialises in the worker, not here.
-    A novel added after a UI restart must find the installed adapter instead of queueing a second
-    model round for a site the system already reads."""
-    from adapters.registry import Registry
-    from app import adapters_runtime
-    from app.api import ui as ui_mod
-    from app.api.security import EdgeGuard
+def test_a_novel_added_after_a_ui_restart_routes_to_the_installed_adapter(db, store, ui_client, rehost):
+    """The panel comes up knowing nothing and still routes a new novel to the site's adapter:
+    the table is the routing, and there is no adapter source in this process to execute or get burned by."""
+    from app import adapters_runtime, repo
 
-    # The session's registry holds shape_a for every other test's sake; a fresh process does not.
-    fresh = Registry()
-    monkeypatch.setattr(ui_mod, "REGISTRY", fresh)
-    adapters_runtime.install(db, store, site_id="shape_a", source=SHAPE_A_SOURCE, version="1.0.0", hosts=("shape-a.example",))
-    assert fresh.for_host("shape-a.example") is None
-    ui_mod.create_ui_app(db, store, EdgeGuard(None))
-    assert fresh.for_host("shape-a.example") is not None, "the panel must see what the table says is active"
+    source = rehost(SHAPE_A_SOURCE.replace('SITE_ID = "shape_a"', 'SITE_ID = "panelsite"', 1), "panel.example")
+    adapters_runtime.install(db, store, site_id="panelsite", source=source, version="1.0.0", hosts=("panel.example",))
+    body = ui_client.post("/api/novels", json={"url": "https://panel.example/read/1"}).json()
+    assert body["note"] == "no VM configured: recorded, not probed", body
+    assert repo.get_novel(db, body["novel_id"])["adapter_id"] == "panelsite"
+    # its own site id, so the module name an exec would leave behind is one nothing else in the suite uses
+    assert "armarium_adapter_panelsite" not in sys.modules, "the panel executed nothing"
+
+
+def test_a_draft_with_no_guest_to_ask_is_a_refusal_not_a_pass(db, store):
+    """The check *is* the execution and the guest is the only place it happens: with no VM configured,
+    check() comes back blocking — an unexecuted draft is never a silent ok."""
+    from app import adapter_loop
+
+    novel_id = repo.create_novel(db, "https://shape-a.example/read/1", state="drafting")
+    pages = [
+        {"url": "https://shape-a.example/read/1", "raw_b64": base64.b64encode(b"<html>one</html>").decode()},
+        {"url": "https://shape-a.example/read/2", "raw_b64": base64.b64encode(b"<html>two</html>").decode()},
+    ]
+    out = adapter_loop.check(
+        db,
+        store,
+        None,
+        site_id="shape_a",
+        source=SHAPE_A_SOURCE,
+        evidence={"url": pages[0]["url"], "pages": pages},
+        novel_id=novel_id,
+    )
+    assert out["ok"] is False and out["loaded"] is False and out["guest_said"] is None
+    assert out["unavailable"] is True, "nothing ran it, and the pipeline has to be able to tell"
+    assert out["blocking"] and "no scraper VM" in out["blocking"][0]["detail"]
+    events = [str(r["message"]) for r in db.conn.execute("select message from events").fetchall()]
+    assert any("never ran" in m and "no scraper VM" in m for m in events), events
+
+
+def test_an_evidence_set_with_no_page_is_never_sent_to_the_guest(db, store, vm):
+    """There is nothing to grade, so the app says so rather than making the guest refuse an empty request
+    and blaming it for the app's own empty evidence.
+    """
+    from app import adapter_loop
+    from app.vm_client import VMClient
+
+    novel_id = repo.create_novel(db, "https://shape-a.example/read/1", state="drafting")
+    before = len(vm.journal)
+    out = adapter_loop.check(
+        db,
+        store,
+        VMClient("127.0.0.1", vm.port, "vm-token"),
+        site_id="shape_a",
+        source=SHAPE_A_SOURCE,
+        evidence={"url": "https://shape-a.example/read/1", "pages": [{"url": "https://shape-a.example/read/1"}]},
+        novel_id=novel_id,
+    )
+    assert len(vm.journal) == before, "an empty request was still sent"
+    assert out["evidence_pages"] == 0 and out["graded"] is False
+    assert out["unavailable"] is False, "the guest was never asked, so this is not an outage"
+    assert out["blocking"] and "no page to send" in out["blocking"][0]["detail"], out["blocking"]
+
+
+def test_a_draft_the_guest_never_ran_is_parked_and_not_sent_back_to_the_model(pipe):
+    """Nobody graded it, so nothing is known about the draft: a redraft would spend a model round
+    answering a guest that did not answer.
+    """
+    vm = pipe["vm"]
+    vm.pi_script = {"adapter_drafter": _draft(pipe["host"])}
+    vm.faults["fail_check"] = True
+    _start(pipe)
+    pipe["worker"].tick(max_jobs=1)
+
+    row = repo.get_novel(pipe["db"], pipe["novel_id"])
+    assert row["state"] == "failed", row
+    assert "nothing graded this draft" in str(row["error"]), row["error"]
+    assert [j["type"] for j in _queue(pipe["db"])] == [], _queue(pipe["db"])
+    assert pipe["db"].conn.execute("select count(*) n from agent_runs where role = 'adapter_reviewer'").fetchone()["n"] == 0
 
 
 def test_activated_adapter_reaches_the_guest_by_digest(pipe):
@@ -384,6 +454,22 @@ def test_activated_adapter_reaches_the_guest_by_digest(pipe):
     source = _source_for(pipe["host"])
     digests = vm.healthz().get("adapter_digests") or {}
     assert digests.get("shape_a") == adapter_sha256(source), digests
+
+
+def test_the_row_claims_the_hosts_the_draft_declares(pipe):
+    """The guest's verdict carries the hosts the adapter reads, and those are what the row routes on —
+    not the host of the URL a person happened to paste.
+    """
+    vm = pipe["vm"]
+    vm.pi_script = {"adapter_drafter": _draft(pipe["host"]), "adapter_reviewer": _clean_review()}
+    _start(pipe)
+    for _ in range(4):
+        pipe["worker"].tick(max_jobs=1)
+    row = repo.active_adapter(pipe["db"], "shape_a")
+    assert row is not None, "nothing was activated"
+    hosts = json.loads(str(row["hosts_json"] or "[]"))
+    assert pipe["host"] in hosts, hosts
+    assert "shape-a.example" in hosts, f"the row took the pasted host, not what the draft reads: {hosts}"
 
 
 def test_a_job_for_a_host_no_adapter_claims_starts_the_pipeline(ui_client_with_vm, db, vm):
@@ -499,38 +585,54 @@ def test_a_draft_that_writes_nothing_parks_the_novel_instead_of_leaving_it_draft
 
 
 def test_an_adapter_recorded_by_another_process_is_pushed_without_a_restart(pipe_db, pipe_store, vm, submit_token):
-    from adapters.registry import Registry
+    """A row written elsewhere travels: the pushing process holds nothing and needs to hold nothing."""
     from app import adapters_runtime
 
     adapters_runtime.install(pipe_db, pipe_store, site_id="shape_a", source=SHAPE_A_SOURCE, version="1.0.0")
     guest = VMClient("127.0.0.1", vm.port, submit_token)
-    cold = Registry()
-    assert "shape_a" not in cold, "this is the process that never ran the installer"
 
-    out = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store, registry=cold)
+    out = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store)
     assert out and out["pushed"] == ["shape_a"], out
-    assert "shape_a" in cold, "the process that pushed it now holds it too, not just the box"
     assert guest.healthz()["adapter_digests"], "and the guest answers with what it loaded, not what it was told"
 
-    again = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store, registry=cold)
+    again = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store)
     assert again["pushed"] == [], "compared by digest: a box that already holds it is not asked twice"
 
     adapters_runtime.quarantine(pipe_db, "shape_a", "the operator took it out of service")
-    after = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store, registry=Registry())
+    after = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store)
     assert after["wanted"] == [], "an active row is what travels; a quarantined one never is"
 
 
 def test_an_active_row_with_no_object_behind_it_is_named_and_not_pushed(pipe_db, pipe_store, vm, submit_token):
     """A row is a pointer, and a pointer to nothing must not become a crash or a silent skip."""
-    from adapters.registry import Registry
     from app import adapters_runtime
 
-    adapters_runtime.install(pipe_db, pipe_store, site_id="ghost_site_test", source=SHAPE_A_SOURCE, version="1.0.0")
+    source = SHAPE_A_SOURCE.replace('SITE_ID = "shape_a"', 'SITE_ID = "ghost_site_test"', 1)
+    adapters_runtime.install(pipe_db, pipe_store, site_id="ghost_site_test", source=source, version="1.0.0")
     guest = VMClient("127.0.0.1", vm.port, submit_token)
     row = pipe_db.conn.execute("update adapters set diff_path = ? where site_id = 'ghost_site_test'", ("adapters/9/missing.py",))
     assert row.rowcount == 1
 
-    out = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store, registry=Registry())
+    out = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store)
     assert out["wanted"] == [], out
     events = [str(r["message"]) for r in pipe_db.conn.execute("select message from events").fetchall()]
     assert any("ghost_site_test" in m and "no stored source" in m for m in events), events
+
+
+def test_one_adapter_the_guest_refuses_does_not_stop_the_rest_of_the_sync(pipe_db, pipe_store, vm, submit_token):
+    """The guest is the filter: a draft it refuses is one site's finding, not the whole shelf's."""
+    from app import adapters_runtime
+
+    fresh = SHAPE_A_SOURCE.replace('SITE_ID = "shape_a"', 'SITE_ID = "freshsite"', 1)
+    adapters_runtime.install(pipe_db, pipe_store, site_id="freshsite", source=fresh, version="1.0.0")
+    # install() cannot read this draft's site_id statically, so the row is recorded; the guest refuses
+    # it when it tries to load it, because SITE_ID.compute() raises there.
+    lying = SHAPE_A_SOURCE.replace("    site_id = SITE_ID", "    site_id = SITE_ID.compute()", 1)
+    assert lying != SHAPE_A_SOURCE, "shape_a changed shape; this test needs updating"
+    adapters_runtime.install(pipe_db, pipe_store, site_id="liarpush", source=lying, version="1.0.0")
+
+    guest = VMClient("127.0.0.1", vm.port, submit_token)
+    out = adapters_runtime.sync_to_vm(guest, pipe_db, pipe_store)
+    assert out and out["pushed"] == ["freshsite"], out
+    events = [str(r["message"]) for r in pipe_db.conn.execute("select message from events").fetchall()]
+    assert any("liarpush" in m and "refused by the guest" in m for m in events), events

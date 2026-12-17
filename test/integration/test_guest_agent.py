@@ -43,7 +43,7 @@ def client(agent) -> VMClient:
 
 @pytest.fixture(autouse=True)
 def no_leftover_goodsite():
-    from adapters import REGISTRY
+    from app.guest.agent import REGISTRY
 
     def clean():
         REGISTRY.drop("goodsite")
@@ -60,7 +60,7 @@ def no_leftover_goodsite():
 def test_healthz_names_the_agent_and_the_adapters(client):
     out = client.healthz()
     assert out["ok"] is True and out["agent_version"] == guest_agent.AGENT_VERSION
-    from adapters import REGISTRY
+    from app.guest.agent import REGISTRY
 
     assert out["adapters"] == {s: a.adapter_version for s, a in REGISTRY.items()}, "the guest carries the adapter code"
 

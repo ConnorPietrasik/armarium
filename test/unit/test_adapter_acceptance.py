@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 from pathlib import Path
 
@@ -23,6 +24,20 @@ SHAPE_A_SOURCE = (EXAMPLES / "shape_a.py").read_text(encoding="utf-8")
 SHAPE_B_SOURCE = (EXAMPLES / "shape_b.py").read_text(encoding="utf-8")
 ORIGIN = "https://shape-b.example"
 STEM = "19_b/bkbsP"
+
+
+def guest_check(source: str, pages: list[dict], **kw):
+    """`run_check` as the guest runs it, permission included."""
+    return guest_evidence.run_check(source, pages, executes=True, **kw)
+
+
+def grade(source: str, pages: list[dict], **kw):
+    """`accept_adapter` as the guest runs it: grading a draft means executing it.
+
+    The app-side default is a refusal (see `test_an_unexecuted_draft_is_a_refusal_not_a_pass`), so the
+    battery that proves a draft works has to ask for the guest's permission explicitly.
+    """
+    return accept_adapter(source, pages, executes=True, **kw)
 
 
 class DictFetcher:
@@ -104,7 +119,7 @@ def test_a_big_page_is_carried_whole(site):
 
 def test_the_shape_a_reference_adapter_passes(evidence_a):
     """The battery must be satisfiable by the good case, or it is not a gate, it is a wall."""
-    out = accept_adapter(SHAPE_A_SOURCE, evidence_a["pages"], seed_url=evidence_a["pages"][0]["url"], site_id="shape_a")
+    out = grade(SHAPE_A_SOURCE, evidence_a["pages"], seed_url=evidence_a["pages"][0]["url"], site_id="shape_a")
     blocking = [f for f in out["findings"] if f["blocking"]]
     assert out["ok"], blocking
     assert out["loaded"] and out["site_id"] == "shape_a"
@@ -123,7 +138,7 @@ def test_the_shape_b_reference_adapter_passes():
     seed = f"{ORIGIN}/gl/{STEM}.html"
     evidence = collect_evidence(fetch, seed, limit=6, sleep=lambda _s: None)
     assert len(evidence["pages"]) >= 3, evidence
-    out = accept_adapter(SHAPE_B_SOURCE, evidence["pages"], seed_url=seed, site_id="shape_b")
+    out = grade(SHAPE_B_SOURCE, evidence["pages"], seed_url=seed, site_id="shape_b")
     blocking = [f for f in out["findings"] if f["blocking"]]
     assert out["ok"], blocking
     assert out["bulk"] == "none offered"
@@ -159,7 +174,7 @@ def _raw_chapter(fetch, ref):
         via="http",
     )
 """
-    out = accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a")
+    out = grade(source, evidence_a["pages"], seed_url=seed, site_id="shape_a")
     assert not out["ok"]
     kinds = {f["kind"] for f in out["findings"] if f["blocking"]}
     assert "extract" in kinds, out["findings"]
@@ -178,7 +193,7 @@ def test_an_adapter_that_invents_urls_cannot_hide_behind_a_short_evidence_set():
             "raw_b64": base64.b64encode(b"<html><body>nothing here</body></html>").decode(),
         }
     ]
-    out = accept_adapter(source, pages, seed_url="https://shape-a.example/read/27965/2.html", site_id="shape_a")
+    out = grade(source, pages, seed_url="https://shape-a.example/read/27965/2.html", site_id="shape_a")
     assert not out["ok"]
     assert any(f["kind"] == "invented_urls" and f["blocking"] for f in out["findings"]), out["findings"]
 
@@ -192,13 +207,13 @@ def test_a_missing_page_alone_is_not_a_verdict(evidence_a):
         "            fetch.fetch('https://shape-a.example/read/27965/999.html')\n"
         "        page = self._get(fetch, ref.url)",
     )
-    out = accept_adapter(source, evidence_a["pages"], seed_url=evidence_a["pages"][0]["url"], site_id="shape_a")
+    out = grade(source, evidence_a["pages"], seed_url=evidence_a["pages"][0]["url"], site_id="shape_a")
     assert out["ok"], [f for f in out["findings"] if f["blocking"]]
     assert any(f["kind"] == "invented_urls" and not f["blocking"] for f in out["findings"])
 
 
 def test_an_unsafe_draft_is_refused_before_it_is_loaded(evidence_a):
-    out = accept_adapter(
+    out = grade(
         SHAPE_A_SOURCE + "\nimport socket\n",
         evidence_a["pages"],
         seed_url=evidence_a["pages"][0]["url"],
@@ -214,25 +229,25 @@ def test_a_needs_browser_adapter_is_judged_by_the_box_that_fetches(evidence_a):
     source = _broken(SHAPE_A_SOURCE, "needs_browser = False", "needs_browser = True")
 
     # nothing was rendered, so the check has no copy of the page this draft says it reads
-    ungraded = accept_adapter(source, evidence_a["pages"], seed_url=seed, site_id="shape_a")
+    ungraded = grade(source, evidence_a["pages"], seed_url=seed, site_id="shape_a")
     assert not ungraded["ok"]
     assert any(f["kind"] == "browser" and f["blocking"] and "no rendered copy" in f["detail"] for f in ungraded["findings"]), ungraded[
         "findings"
     ]
 
     # the same pages with the browser's copy beside them — a gather that went through the browser has
-    # one of every page — so the draft is graded, and the app's copy of the check does not veto it
+    # one of every page — so the draft is graded against the DOM it says it reads
     rendered = [dict(p, rendered_b64=p["raw_b64"]) for p in evidence_a["pages"]]
-    graded = accept_adapter(source, rendered, seed_url=seed, site_id="shape_a")
+    graded = grade(source, rendered, seed_url=seed, site_id="shape_a")
     assert graded["ok"], graded["findings"]
     assert graded["tier"] == "browser" and graded["rendered"] == len(rendered)
-    assert accept_adapter(source, rendered, seed_url=seed, site_id="shape_a", rendering=True)["ok"]
+    assert grade(source, rendered, seed_url=seed, site_id="shape_a", rendering=True)["ok"]
 
-    cannot = accept_adapter(source, rendered, seed_url=seed, site_id="shape_a", rendering=False)
+    cannot = grade(source, rendered, seed_url=seed, site_id="shape_a", rendering=False)
     assert not cannot["ok"]
     assert any(f["kind"] == "browser" and f["blocking"] and "no browser" in f["detail"] for f in cannot["findings"]), cannot["findings"]
 
-    isolated = guest_evidence.run_check(source, rendered, url=seed, site_id="shape_a", isolated=False, rendering=False)
+    isolated = guest_check(source, rendered, url=seed, site_id="shape_a", isolated=False, rendering=False)
     assert not isolated["ok"] and any(f["kind"] == "browser" for f in isolated["findings"]), isolated
 
 
@@ -245,10 +260,10 @@ def test_a_rendered_draft_is_graded_against_the_dom_not_the_bytes(evidence_a):
     pages = [dict(p, rendered_b64=p["raw_b64"], raw_b64=shell if p["url"] == chapter["url"] else p["raw_b64"]) for p in evidence_a["pages"]]
     needs = _broken(SHAPE_A_SOURCE, "needs_browser = False", "needs_browser = True")
 
-    plain = accept_adapter(SHAPE_A_SOURCE, pages, seed_url=seed, site_id="shape_a")
+    plain = grade(SHAPE_A_SOURCE, pages, seed_url=seed, site_id="shape_a")
     assert not plain["ok"] and any(f["kind"] == "extract" for f in plain["findings"]), plain["findings"]
 
-    browser = accept_adapter(needs, pages, seed_url=seed, site_id="shape_a")
+    browser = grade(needs, pages, seed_url=seed, site_id="shape_a")
     assert browser["ok"], browser["findings"]
     assert browser["tier"] == "browser" and browser["samples"], "the DOM is what it extracted from"
 
@@ -260,7 +275,7 @@ def test_an_adapter_that_finds_no_novel_is_refused(evidence_a):
         "        return ProbeResult(meta, tuple(chapters), bulk_links, tuple(warnings))",
         "        return ProbeResult(meta, (), bulk_links, tuple(warnings))",
     )
-    out = accept_adapter(gutted, evidence_a["pages"], seed_url=seed, site_id="shape_a")
+    out = grade(gutted, evidence_a["pages"], seed_url=seed, site_id="shape_a")
     assert not out["ok"]
     assert any(f["kind"] == "identity" for f in out["findings"]), out["findings"]
 
@@ -268,9 +283,9 @@ def test_an_adapter_that_finds_no_novel_is_refused(evidence_a):
 def test_the_isolated_check_says_exactly_what_the_in_process_one_says(evidence_a):
     """The default runs a draft in a child process; this is the proof that it is the *same* check."""
     seed = evidence_a["pages"][0]["url"]
-    good = guest_evidence.run_check(SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a")
+    good = guest_check(SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a")
     assert good["ok"], good["findings"]
-    assert good == guest_evidence.run_check(SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False), (
+    assert good == guest_check(SHAPE_A_SOURCE, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False), (
         "the two modes disagree about a passing draft"
     )
 
@@ -279,9 +294,9 @@ def test_the_isolated_check_says_exactly_what_the_in_process_one_says(evidence_a
         "        return ProbeResult(meta, tuple(chapters), bulk_links, tuple(warnings))",
         "        return ProbeResult(meta, (), bulk_links, tuple(warnings))",
     )
-    bad = guest_evidence.run_check(gutted, evidence_a["pages"], url=seed, site_id="shape_a")
+    bad = guest_check(gutted, evidence_a["pages"], url=seed, site_id="shape_a")
     assert not bad["ok"] and any(f["blocking"] for f in bad["findings"]), bad
-    assert bad == guest_evidence.run_check(gutted, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False), (
+    assert bad == guest_check(gutted, evidence_a["pages"], url=seed, site_id="shape_a", isolated=False), (
         f"the two modes disagree about a failing draft: {bad['findings']}"
     )
 
@@ -294,7 +309,7 @@ def test_a_draft_that_loops_is_answered_in_both_modes(evidence_a):
         1,
     )
     for isolated in (True, False):
-        out = guest_evidence.run_check(
+        out = guest_check(
             looping,
             evidence_a["pages"],
             url=evidence_a["pages"][0]["url"],
@@ -351,12 +366,39 @@ def test_an_extract_that_is_a_permutation_of_the_page_is_blocked(evidence_a):
         for p in pages
     ]
 
-    out = accept_adapter(SHAPE_A_SOURCE, pages, seed_url=seed, site_id="shape_a")
+    out = grade(SHAPE_A_SOURCE, pages, seed_url=seed, site_id="shape_a")
     blocked = [f for f in out["findings"] if f["kind"] == "needs_browser" and f["blocking"]]
     assert blocked, out["findings"]
     assert "order the rendered page does not have them in" in blocked[0]["detail"]
 
     # and the same page read through the browser is the book, which is the whole point of the tier
     honest = _broken(SHAPE_A_SOURCE, "needs_browser = False", "needs_browser = True")
-    good = accept_adapter(honest, pages, seed_url=seed, site_id="shape_a")
+    good = grade(honest, pages, seed_url=seed, site_id="shape_a")
     assert not [f for f in good["findings"] if f["kind"] == "needs_browser"], good["findings"]
+
+
+def test_an_unexecuted_draft_is_a_refusal_not_a_pass(evidence_a):
+    """The app grades nothing: a caller without permission gets a blocking refusal, and never a silent ok.
+
+    This is the property the whole design rests on. If this ever flips to a pass, the app has started
+    running model-written source again.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    out = accept_adapter(SHAPE_A_SOURCE, evidence_a["pages"], seed_url=seed, site_id="shape_a", executes=False)
+    assert out["ok"] is False and out["loaded"] is False
+    assert [f["kind"] for f in out["findings"]] == ["check"], out["findings"]
+    assert out["findings"][0]["blocking"] is True
+
+
+def test_grading_a_draft_cannot_happen_by_omitting_a_word():
+    """Both doors that execute a draft make the caller say `executes`, and neither has a default.
+
+    A default of False is safe but silent: the call that means "run this" and the call that means "do not"
+    look identical, and only one of them is a way back into the app. Requiring the word means a
+    re-introduced local check either says so out loud — where test/check_contract.py fails on it — or
+    raises a TypeError where nobody can miss it.
+    """
+    for fn in (accept_adapter, guest_evidence.run_check):
+        param = inspect.signature(fn).parameters["executes"]
+        assert param.default is inspect.Parameter.empty, f"{fn.__module__}.{fn.__name__} defaults executes"
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY, f"{fn.__name__} should not take executes positionally"

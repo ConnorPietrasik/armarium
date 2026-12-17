@@ -155,7 +155,45 @@ def check_no_hardcoded_wiring(rep: Report) -> None:
         rep.ok("wiring literals", "no ports, addresses or install paths outside their owners")
 
 
+def check_only_the_guest_executes(rep: Report) -> None:
+    """Model-written adapter source runs in the guest and nowhere else.
+
+    `executes` has no default on `accept_adapter` or `run_check`, so a draft cannot be executed by
+    accident — but a caller can still ask for it on purpose, and that is the one line between an app
+    process and running source a hostile site chose. This gate is what holds it: nothing in the shipped
+    code outside `app/guest/` may pass a truthy `executes`, to a registry, a check or a load.
+
+    `test/mocks/vm_stub.py` passes one on purpose — it is the stub that stands in for the guest — which
+    is why the sweep is over `app/` and `adapters/` and not over `test/`.
+    """
+    guest = "app/guest/"
+    hits: list[str] = []
+    for path in source_files():
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith(guest):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg != "executes" or not isinstance(kw.value, ast.Constant) or not kw.value.value:
+                    continue
+                hits.append(f"{rel}:{kw.value.lineno} passes executes=True")
+    if hits:
+        rep.fail(
+            "only the guest executes",
+            "; ".join(hits[:8])
+            + (f" (+{len(hits) - 8} more)" if len(hits) > 8 else "")
+            + " — an adapter is model-written from bytes an unknown site chose, so only the guest runs"
+            " one; the app stores, pushes and reads them",
+        )
+    else:
+        rep.ok("only the guest executes", "shipped code outside app/guest/ never asks for a draft to run")
+
+
 def check_no_site_knowledge(rep: Report) -> None:
+    """No adapter for a real site and no page of a real site is in this repository."""
     """No adapter for a real site and no page of a real site is in this repository."""
     tracked = committed_files()
     site_adapters = sorted(
@@ -508,6 +546,7 @@ def main() -> int:
     check_pinned_env(rep)
     check_no_hardcoded_wiring(rep)
     check_no_site_knowledge(rep)
+    check_only_the_guest_executes(rep)
     check_reference_adapters(rep)
     check_role_briefs(rep)
     check_guest_contract(rep)

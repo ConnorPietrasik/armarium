@@ -2675,9 +2675,16 @@
             "type": "integer",
             "title": "Novels"
           },
-          "loaded_in_app": {
-            "type": "boolean",
-            "title": "Loaded In App"
+          "in_guest": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "In Guest"
           }
         },
         "additionalProperties": false,
@@ -2694,10 +2701,10 @@
           "digest",
           "stored",
           "novels",
-          "loaded_in_app"
+          "in_guest"
         ],
         "title": "AdapterRow",
-        "description": "The one adapter this system runs for one site. `state`: active, quarantined.\n`source`: manual, agent. `run` is the drafting session's id, truncated to 12.\n`digest` is empty when the row points at nothing the store holds.\n`loaded_in_app` says whether THIS process has it loaded, not whether it is\ninstalled."
+        "description": "The one adapter this system runs for one site. `state`: active, quarantined.\n`source`: manual, agent. `run` is the drafting session's id, truncated to 12.\n`digest` is empty when the row points at nothing the store holds.\n\nNothing here says whether this process has executed it. `in_guest` is what the scraper VM says it\nholds for that digest, and `None` when the VM could not be asked."
       },
       "Adapters": {
         "properties": {
@@ -2707,20 +2714,12 @@
             },
             "type": "array",
             "title": "Adapters"
-          },
-          "loaded": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Loaded"
           }
         },
         "additionalProperties": false,
         "type": "object",
         "required": [
-          "adapters",
-          "loaded"
+          "adapters"
         ],
         "title": "Adapters"
       },

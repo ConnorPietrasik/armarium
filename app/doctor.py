@@ -313,19 +313,36 @@ def check_vm(vm: VMClient | None) -> Check:
     return Check("vm", OK, f"{vm.base} up, agent {info.get('agent_version', '?')}")
 
 
-def check_guest_adapters(vm: VMClient | None) -> Check:
-    """What the box refused to load at boot: the table says a site has an adapter, the guest says it cannot run one."""
+def check_guest_adapters(vm: VMClient | None, db: DB | None = None, store: Store | None = None) -> Check:
+    """What the box actually holds, against what the table says is in service.
+
+    This is the check that matters now that nothing on this side executes an adapter: the app can only
+    ever know what the guest tells it, so the table is compared with the guest's own digests. Two halves,
+    one verdict: adapters the box refused to load at boot, and active rows the box is not holding.
+    """
     if vm is None:
         return Check("vm_adapters", SKIP, "no VM")
     try:
         info = vm.healthz() or {}
     except VMError as e:
         return Check("vm_adapters", SKIP, f"the guest did not answer healthz: {e.reason}")
+    held = {str(k): str(v) for k, v in dict(info.get("adapter_digests") or {}).items()}
     refused = info.get("refused_adapters") or {}
-    if not refused:
-        return Check("vm_adapters", OK, f"{len(info.get('adapters') or {})} adapter(s) loaded")
-    worst = "; ".join(f"{site}: {', '.join(problems)}" for site, problems in sorted(refused.items()))
-    return Check("vm_adapters", FAIL, f"the box refuses {len(refused)} adapter(s) - {worst}")
+    if refused:
+        worst = "; ".join(f"{site}: {', '.join(problems)}" for site, problems in sorted(refused.items()))
+        return Check("vm_adapters", FAIL, f"the box refuses {len(refused)} adapter(s) - {worst}")
+    if db is None or store is None:
+        return Check("vm_adapters", OK, f"{len(held)} adapter(s) loaded")
+    want = adapters_runtime.digest_map(db, store)
+    missing = sorted(site for site, digest in want.items() if held.get(site) != digest)
+    if missing:
+        return Check(
+            "vm_adapters",
+            FAIL,
+            f"the box is not holding {len(missing)} active adapter(s): {', '.join(missing)} - "
+            "the worker pushes them, so this is a sync that has not landed",
+        )
+    return Check("vm_adapters", OK, f"{len(want)} active adapter(s), all loaded in the guest")
 
 
 def check_vm_firewall(vm: VMClient | None) -> tuple[Check, Check]:
@@ -512,15 +529,16 @@ def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
 
 
 def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
-    """What the table says is active, against what this process can actually load."""
+    """What the table says is active, against the source the store actually holds for it.
+
+    "Can this process run it" is not a question any more and is not checked here: adapters execute in
+    the guest alone, and `check_guest_adapters` is where what the guest holds gets compared.
+    """
     if store is None:
         return Check("adapter_registry", WARN, "no object store: no adapter can be installed")
     try:
         rows = adapters_runtime.active_rows(db)
-        # A registry of this call's own: the doctor's process holds none, and what the table can load
-        # is exactly what this load just proved.
-        registry = adapters_runtime.Registry()
-        out = adapters_runtime.materialize(db, store, cfg.adapter_dir, registry, write=False)
+        out = adapters_runtime.materialize(db, store, cfg.adapter_dir, write=False)
     except Exception as e:
         return Check("adapter_registry", FAIL, f"{type(e).__name__}: {e}")
     active = {str(r["site_id"]) for r in rows if str(r["state"]) == "active"}
@@ -532,12 +550,13 @@ def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
         )
     if out["refused"]:
         worst = "; ".join(f"{sid}: {p[0]}" for sid, p in sorted(out["refused"].items()))
-        return Check("adapter_registry", FAIL, f"refused by the registry - {worst}")
-    missing = sorted(active - set(out["loaded"]))
+        return Check("adapter_registry", FAIL, f"refused by the source checks - {worst}")
+    missing = sorted(active - set(out["written"]))
     if missing:
-        return Check("adapter_registry", FAIL, f"active but not loaded: {', '.join(missing)}")
-    loaded = ", ".join(f"{sid}@{registry[sid].adapter_version}" for sid in out["loaded"])
-    return Check("adapter_registry", OK, f"{len(out['loaded'])} installed: {loaded}")
+        return Check("adapter_registry", FAIL, f"active but with no readable source: {', '.join(missing)}")
+    versions = {str(r["site_id"]): str(r["adapter_version"]) for r in rows}
+    listed = ", ".join(f"{sid}@{versions.get(sid, '?')}" for sid in sorted(out["written"]))
+    return Check("adapter_registry", OK, f"{len(out['written'])} stored and ready to push: {listed}")
 
 
 def open_reported_db(cfg: Config) -> tuple[DB, Check | None]:
@@ -603,7 +622,7 @@ def run(
     rep.add_check(check_agent_model_key(vm, provider))
     rep.add_check(check_agent_version(vm))
     rep.add_check(check_adapter_registry(cfg, db, store))
-    rep.add_check(check_guest_adapters(vm))
+    rep.add_check(check_guest_adapters(vm, db, store))
 
     want_host = (not local) if host is None else host
     if want_host:

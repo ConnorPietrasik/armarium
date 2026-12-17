@@ -15,7 +15,7 @@ from typing import Any
 import httpx
 
 from adapters.base import Blocked
-from adapters.registry import REGISTRY, AdapterRejected, check_source
+from adapters.registry import AdapterRejected, check_source
 from adapters.registry import sha256 as adapter_sha256
 from app import guest_evidence, scrape_contract, translate_contract
 from app.fetch import HttpFetcher
@@ -61,7 +61,7 @@ class MockVM:
         self.token = token
         self.site = site
         self.model_key = model_key
-        self.adapter = adapter or REGISTRY["shape_a"]
+        self.adapter = adapter or guest_agent.REGISTRY["shape_a"]
         # The image ships chromium, so the mock box says it can render; the no-browser world is a
         # test's to ask for, not the default the suite should drift into.
         self.rendering = rendering
@@ -93,10 +93,14 @@ class MockVM:
         self.agent_submit_replies: list[dict] = []
         self.pi_script: dict[str, pi.PiRun | None] = {}
         self.agent_version = guest_agent.AGENT_VERSION
+        # The box's identity, which healthz reports and the app keys its "the guest refused these bytes"
+        # memory on. A test that replaces the box gives it a new one.
+        self.boot = f"mock@{time.time():.0f}"
         self.pi_error: str = ""
         self.faults: dict[str, Any] = {
             "reject_token": False,
             "fail_scrape": None,
+            "fail_check": False,
             "no_submit": False,
             "no_agent_submit": False,
             "wrong_job_id": False,
@@ -279,7 +283,7 @@ class MockVM:
     def probe(self, url: str, adapter: str | None = None) -> dict:
         """Probe, with the adapter a job *named* when it named one."""
         self.probes.append(url)
-        use = REGISTRY.get(adapter) if adapter else None
+        use = guest_agent.REGISTRY.get(adapter) if adapter else None
         if use is None and adapter:
             self.journal.append(
                 {
@@ -350,7 +354,13 @@ class MockVM:
         return out
 
     def check_adapter(self, payload: dict) -> dict:
-        """Run the draft over its own evidence, with the same hang guard the real box uses."""
+        """Run the draft over its own evidence, with the same hang guard the real box uses.
+
+        `executes=True` is the stub standing in for the guest, which is the only thing in the system
+        that runs a draft. The app sends its drafts here precisely so it does not have to.
+        """
+        if self.faults["fail_check"]:
+            raise RuntimeError("simulated guest that never ran the check")
         out = guest_evidence.run_check(
             str(payload.get("source") or ""),
             list(payload.get("pages") or []),
@@ -358,6 +368,7 @@ class MockVM:
             site_id=str(payload.get("site_id") or ""),
             timeout_s=float(payload.get("timeout_s") or 0) or guest_evidence.DEFAULT_CHECK_TIMEOUT_S,
             rendering=self.rendering,
+            executes=True,
         )
         self.journal.append(
             {
@@ -379,7 +390,7 @@ class MockVM:
         if problems:
             raise ValueError(f"adapter {site_id} refused: " + "; ".join(problems))
         try:
-            adapter = REGISTRY.load_text(site_id, source)
+            adapter = guest_agent.REGISTRY.load_text(site_id, source)
         except AdapterRejected as e:
             raise ValueError("; ".join(e.problems)) from e
         self.adapters[site_id] = mine
@@ -390,7 +401,7 @@ class MockVM:
         return {
             "site_id": site_id,
             "adapter_version": adapter.adapter_version,
-            "digest": REGISTRY.digests().get(site_id, ""),
+            "digest": guest_agent.REGISTRY.digests().get(site_id, ""),
             "hosts": list(adapter.hosts),
         }
 
@@ -407,7 +418,7 @@ class MockVM:
                 {"error": f'no adapter matches {url!r} (name one with "adapter"; this box holds {sorted(self.adapters) or "nothing"})'},
             )
         if named:
-            self.adapter = REGISTRY.get(named) or self.adapter
+            self.adapter = guest_agent.REGISTRY.get(named) or self.adapter
         if self.faults["fail_scrape"] == "blocked":
             raise Blocked(url, 403, "site blocked us (simulated)")
         with self._fetcher() as fetch:
@@ -586,6 +597,7 @@ class _Handler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "agent_version": vm.agent_version,
+                    "boot": vm.boot,
                     "router": vm.router_state(),
                     "agents": {
                         "router": vm.router_state(),

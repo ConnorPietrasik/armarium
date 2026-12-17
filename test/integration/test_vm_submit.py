@@ -485,7 +485,7 @@ def test_every_dispatch_names_the_adapter_the_novel_was_recorded_with(db, store,
     assert sent["adapter"] == "shape_a", sent
 
 
-def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(db, store, vm, vm_client, tmp_path):
+def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(db, store, vm, vm_client, tmp_path, rehost):
     """A rebuilt guest has no adapters at all, and a scrape must not spend the site's bound finding that out."""
     import pathlib as _pathlib
 
@@ -494,6 +494,7 @@ def test_a_box_with_no_site_knowledge_is_given_it_before_the_site_is_asked(db, s
     from app.worker import Worker
 
     source = _pathlib.Path(examples.shape_a.__file__).with_suffix(".py").read_text()
+    source = rehost(source, "127.0.0.1")
     install(db, store, site_id="shape_a", source=source, version="1.0.0", hosts=("127.0.0.1",))
     url = "http://127.0.0.1:9/read/27965/"
     novel_id = repo.create_novel(db, url, adapter_id="shape_a")
@@ -647,3 +648,24 @@ def test_the_doctor_names_an_adapter_the_guest_refused(vm, vm_client):
     assert "bulk_chapters" in refused.detail, refused.detail
 
     assert check_guest_adapters(None).state == "skip"
+
+
+def test_the_doctor_compares_the_table_with_what_the_guest_actually_holds(vm, vm_client, db, store, rehost):
+    """Nothing on this side executes an adapter any more, so the doctor cannot ask "can it run" — it has
+    to ask the only box that knows, and compare.
+    """
+    import pathlib
+
+    from adapters import examples
+    from app import adapters_runtime, doctor
+
+    assert doctor.check_guest_adapters(vm_client, db, store).detail == "0 active adapter(s), all loaded in the guest"
+
+    source = rehost(pathlib.Path(examples.shape_a.__file__).with_suffix(".py").read_text(encoding="utf-8"), "127.0.0.1")
+    adapters_runtime.install(db, store, site_id="shape_a", source=source, version="1.0.0", hosts=("127.0.0.1",))
+    missing = doctor.check_guest_adapters(vm_client, db, store)
+    assert missing.state == "fail" and "shape_a" in missing.detail, missing.detail
+
+    adapters_runtime.sync_to_vm(VMClient("127.0.0.1", vm.port, "vm-token"), db, store)
+    held = doctor.check_guest_adapters(vm_client, db, store)
+    assert held.state == "ok", held.detail

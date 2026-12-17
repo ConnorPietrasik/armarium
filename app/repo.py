@@ -618,15 +618,34 @@ def adapter_row(db: DB, site_id: str) -> sqlite3.Row | None:
 
 
 def adapter_for_host(db: DB, host: str) -> sqlite3.Row | None:
-    """The one adapter row that declares this host, in service or not."""
+    """The one adapter row whose hosts cover this host, subdomains included.
+
+    An adapter in service wins over one taken out of service, so a quarantined narrow row does not
+    close a host a broader in-service row still reads. Hosts compare case-insensitively, and within
+    each the most specific (longest) declared host wins, so a narrower row is not shadowed.
+    """
+    host = (host or "").lower()
+    if not host:
+        return None
+    best: sqlite3.Row | None = None
+    best_len = -1
+    closed: sqlite3.Row | None = None
+    closed_len = -1
     for row in adapter_rows(db):
         try:
-            hosts = [str(h) for h in json.loads(row["hosts_json"] or "[]")]
+            hosts = [str(h).lower().lstrip(".") for h in json.loads(row["hosts_json"] or "[]")]
         except ValueError:
             continue
-        if host in hosts:
-            return row
-    return None
+        covering = [h for h in hosts if host == h or host.endswith("." + h)]
+        if not covering:
+            continue
+        longest = max(map(len, covering))
+        if str(row["state"]) != "active":
+            if longest > closed_len:
+                closed, closed_len = row, longest
+        elif longest > best_len:
+            best, best_len = row, longest
+    return best if best is not None else closed
 
 
 def adapter_path_held(db: DB, path: str) -> bool:

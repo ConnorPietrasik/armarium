@@ -218,7 +218,6 @@ def test_a_site_with_no_adapter_gets_one_and_then_a_bounded_visit(live):
     draft = json.loads(store.text_of(queued["draft"]))
     checks = json.loads(store.text_of(queued["check"]))
     assert checks["graded"] and checks["evidence_pages"] >= 2, f"the draft was never graded: {checks['findings']}"
-    assert checks["app_said"] is True, checks["findings"]
     assert checks["guest_said"] is True, f"the guest did not agree the draft runs: {checks['findings']}"
     assert not checks["blocking"], checks["blocking"]
     assert host in json.loads(str(row["hosts_json"] or "[]")), f"the adapter does not claim {host}: {row['hosts_json']}"

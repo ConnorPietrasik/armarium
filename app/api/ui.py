@@ -15,7 +15,6 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from adapters import REGISTRY
 from adapters.registry import sha256
 from app import adapter_loop, adapters_runtime, jobs, purge, repo, scrape_contract
 from app import worker as worker_mod
@@ -219,17 +218,22 @@ def create_ui_app(
     cfg = Config.from_env()
     expect = loop_counts if loop_counts is not None else cfg.loop_counts()
 
-    # This process's registry starts empty, so load what the table says is active: a novel added
-    # after a UI restart must find the installed adapter, not queue a second model round.
-    def _reload_adapters() -> None:
+    # Nothing is loaded here: this process never executes an adapter, so there is no registry to keep
+    # warm. The table is the app's whole knowledge of an adapter, and the guest holds the code. What is
+    # left to do at start-up is put the shelf in step with the table and say so when a row's source will
+    # not read.
+    def _refresh_shelf(*, write: bool = False) -> None:
         try:
-            adapters_runtime.materialize(db, store, cfg.adapter_dir, REGISTRY, write=False)
+            out = adapters_runtime.materialize(db, store, cfg.adapter_dir, write=write)
         except Exception as e:
             # One unreadable adapter file is the doctor's finding to make, not a reason for the panel
             # not to come up.
-            db.event("adapter", f"the installed adapters could not be loaded here: {type(e).__name__}: {e}")
+            db.event("adapter", f"the adapter shelf could not be refreshed: {type(e).__name__}: {e}")
+            return
+        for site_id, problems in sorted(out["refused"].items()):
+            db.event("adapter", f"{site_id} is installed but its source will not read: {problems[0]}", novel_id=None)
 
-    _reload_adapters()
+    _refresh_shelf()
 
     def worker_state() -> dict:
         """How fresh the queue is, how much of it is beating, and how much was asked to beat.
@@ -321,14 +325,11 @@ def create_ui_app(
             if named is not None and str(named["state"]) != "active":
                 return _closed_adapter(named)
         if adapter_id is None:
-            known = REGISTRY.for_host(host)
-            row = repo.adapter_row(db, known.site_id) if known is not None else repo.adapter_for_host(db, host)
+            row = repo.adapter_for_host(db, host)
             if row is not None and str(row["state"]) != "active":
                 return _closed_adapter(row)
             if row is not None:
                 adapter_id = str(row["site_id"])
-            elif known is not None:
-                adapter_id = known.site_id
         if adapter_id is None:
             site_id = scrape_contract.site_id_for(url)
             held = repo.adapter_row(db, site_id)
@@ -402,11 +403,18 @@ def create_ui_app(
     @app.get("/api/adapters", **responds(Adapters, parses=False))
     def adapters():
         """Every site this system can read: the one adapter it runs for it, and what holds it."""
-        loaded = {str(k): str(v) for k, v in REGISTRY.digests().items()}
+        # The only answer to "is this running anywhere" comes from the box that runs them.
+        held: dict[str, str] | None = None
+        if vm is not None:
+            try:
+                held = {str(k): str(v) for k, v in dict(vm.healthz().get("adapter_digests") or {}).items()}
+            except Exception as e:
+                db.event("adapter", f"the guest did not answer what it holds: {type(e).__name__}: {e}", novel_id=None)
         out = []
         for row in adapters_runtime.active_rows(db):
             site_id = str(row["site_id"])
             path = str(row["diff_path"] or "")
+            digest = _adapter_digest(store, path)
             out.append(
                 {
                     "site_id": site_id,
@@ -417,13 +425,14 @@ def create_ui_app(
                     "model": row["model"],
                     "run": str(row["pi_session_id"] or "")[:12],
                     "created_at": row["created_at"],
-                    "digest": _adapter_digest(store, path),
+                    "digest": digest,
                     "stored": bool(path),
                     "novels": repo.novels_on_adapter(db, site_id),
-                    "loaded_in_app": site_id in loaded,
+                    # None is "the guest could not be asked", which is not the same as "not there".
+                    "in_guest": None if held is None else held.get(site_id) == digest,
                 }
             )
-        return {"adapters": out, "loaded": sorted(loaded)}
+        return {"adapters": out}
 
     @app.get(
         "/api/adapters/{site_id}/source", response_class=PlainTextResponse, **plain(ADAPTER_SOURCE_BODY, refuses=(404, 410), parses=False)
@@ -454,7 +463,7 @@ def create_ui_app(
         if repo.adapter_row(db, site_id) is None:
             return JSONResponse({"error": f"{site_id} has no adapter installed"}, status_code=404)
         out = adapters_runtime.quarantine(db, site_id, str((payload or {}).get("reason") or "").strip() or "no reason given")
-        _reload_adapters()
+        _refresh_shelf(write=True)
         return {
             **out,
             "note": "nothing is dispatched for this site until an adapter is installed for it again",

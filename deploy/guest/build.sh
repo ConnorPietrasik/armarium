@@ -359,7 +359,7 @@ tmpfs  /var/lib/armarium  tmpfs  defaults,mode=0750,uid=$GUEST_UID,gid=$PROXY_GI
 FSTAB
 
 if ! chroot "$WORK/disk" /usr/bin/env PYTHONPATH=/opt/armarium ARMARIUM_SUBMIT_TOKEN=buildcheck \
-     /usr/bin/python -c 'import app.guest.agent as a, adapters; print("    guest imports ok:", a.AGENT_VERSION, "adapters:", ",".join(sorted(adapters.REGISTRY)))' </dev/null; then
+     /usr/bin/python -c 'import app.guest.agent as a; print("    guest imports ok:", a.AGENT_VERSION, "adapters:", ",".join(sorted(a.REGISTRY)))' </dev/null; then
   echo "FATAL: the guest cannot import its own agent — the module list in build.sh is incomplete" >&2
   exit 1
 fi

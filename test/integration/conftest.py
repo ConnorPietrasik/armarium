@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import socket
 import threading
 import time
@@ -46,6 +47,24 @@ class Listener:
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
+
+
+@pytest.fixture
+def rehost():
+    """A reference adapter declaring these hosts and no others, so a row claiming them is not a lie."""
+
+    def _rehost(source: str, *hosts: str) -> str:
+        assert hosts, "rehost needs at least one host: an empty tuple is not valid Python"
+        patched = re.sub(
+            r"HOSTS: tuple\[str, \.\.\.\] = \([^)]*\)",
+            f"HOSTS: tuple[str, ...] = ({', '.join(map(repr, hosts))},)",
+            source,
+            count=1,
+        )
+        assert patched != source, "the reference adapter changed shape; this patch needs updating"
+        return patched
+
+    return _rehost
 
 
 @pytest.fixture

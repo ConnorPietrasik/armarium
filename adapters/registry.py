@@ -114,7 +114,18 @@ REQUIRED_ATTRS: tuple[str, ...] = (
 )
 REQUIRED_METHODS: tuple[str, ...] = ("matches", "probe", "chapter", "bulk_links", "bulk", "bulk_chapters")
 
-_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
+_MISSING = object()
+
+# A site id names a file on the shelf (`{site_id}.py`), and NAME_MAX is 255 bytes: 252 is what is left
+# for the name, and no shorter cap is a limit any URL asked for.
+SITE_ID_MAX = 252
+_NAME_RE = re.compile(rf"^[a-z][a-z0-9_]{{0,{SITE_ID_MAX - 1}}}$")
+
+
+def valid_site_id(site_id: object) -> bool:
+    """The shape of name a site may carry: the lowercase identifier a guest file is named after."""
+    return isinstance(site_id, str) and bool(_NAME_RE.match(site_id))
+
 
 # The names missing from the builtins an adapter's own module runs with: `code = compile` loads a name
 # instead of calling it, which check_source cannot see. `__import__` stays, or nothing imports.
@@ -131,12 +142,227 @@ class AdapterRejected(RuntimeError):
         super().__init__(f"adapter {site_id} refused: " + "; ".join(problems))
 
 
-def _allowed() -> str:
+class ExecDenied(RuntimeError):
+    """An adapter was asked to run somewhere that does not execute adapters.
+
+    Only the guest does that, and only its own registry (`Registry(executes=True)`) says so. The app
+    stores, pushes and reads adapters and never loads one: a draft is model-written from bytes an
+    unknown site chose, and `check_source` is a lint, not a sandbox — an AST denylist cannot see
+    `__traceback__.tb_frame.f_globals`, which is a way back to `os.environ` in the process that holds
+    the edge key. So the app's registry refuses to load, and the guest's does not.
+    """
+
+
+def _exec_denied(site_id: str) -> ExecDenied:
+    return ExecDenied(
+        f"this registry does not run adapters, so {site_id or 'that draft'} was not loaded. "
+        "Adapters are model-written from bytes an unknown site chose; only the guest executes them."
+    )
+
+
+def _allowed() -> str:  # pragma: no cover - trivial
     return ", ".join(sorted(ALLOWED_MODULES))
 
 
+def _literal(value: ast.expr, consts: dict[str, Any]) -> Any:
+    """The value of one assignment, following a bare name to its module constant."""
+    try:
+        return ast.literal_eval(value)
+    except ValueError, TypeError:
+        if isinstance(value, ast.Name) and value.id in consts:
+            return consts[value.id]
+        return _MISSING
+
+
+def _module_consts(tree: ast.Module) -> dict[str, Any]:
+    """Every module-level name assigned a literal, wherever in the file it stands."""
+    consts: dict[str, Any] = {}
+    for node in tree.body:
+        # Both `X = …` and the annotated `X: tuple[str, …] = …` the reference adapters use for HOSTS.
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if len(targets) == 1 and isinstance(targets[0], ast.Name):
+            got = _literal(value, consts)
+            if got is not _MISSING:
+                consts[targets[0].id] = got
+    return consts
+
+
+def _bound_names(stmt: ast.stmt) -> list[str]:
+    if isinstance(stmt, ast.Assign):
+        return [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+        return [stmt.target.id]
+    return []
+
+
+def _class_surface(tree: ast.Module, node: ast.ClassDef) -> tuple[set[str], bool]:
+    """Every name the class binds at its own level or one of its same-module bases binds, and whether
+    every base was one this tree defines.
+
+    Attributes and methods are one set on purpose. `hasattr` cannot tell them apart and neither can an
+    AST: `matches = lambda …` is a method the loader accepts and a name this reading must not report
+    missing, because a lint that refuses source the guest loads is worse than one that says nothing.
+
+    The second half of the tuple is False when a base, a decorator or a metaclass came from somewhere
+    this tree cannot see — an import, a factory, anything that could add names the AST never reads.
+    """
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    names: set[str] = set()
+    opaque = False
+
+    def walk(cls: ast.ClassDef, seen: set[str]) -> None:
+        nonlocal opaque
+        if cls.name in seen:
+            return
+        seen.add(cls.name)
+        if cls.decorator_list or any(kw.arg == "metaclass" for kw in cls.keywords):
+            opaque = True
+        for base in cls.bases:
+            if isinstance(base, ast.Name) and base.id in classes:
+                walk(classes[base.id], seen)
+            else:
+                opaque = True
+        for stmt in cls.body:
+            names.update(_bound_names(stmt))
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names.add(stmt.name)
+
+    walk(node, set())
+    return names, not opaque
+
+
+def _missing_contract(names: set[str]) -> list[str]:
+    """The REQUIRED names bound nowhere at all. Whether a bound name is *usable* — callable, a sequence
+    of hosts — is the guest's to judge at load; this only reports absence.
+    """
+    return [f"adapter has no {name}" for name in REQUIRED_ATTRS if name not in names] + [
+        f"adapter has no {name}()" for name in REQUIRED_METHODS if name not in names
+    ]
+
+
+def _class_bindings(tree: ast.Module) -> dict[str, ast.ClassDef | None]:
+    """Every public module-level name, to the class of this tree it is bound to, aliases followed.
+
+    The loader's fallback counts the names in the module namespace, so an alias of the one adapter
+    class is a second candidate to it; a lint that counted only ClassDefs would read a class the
+    loader refuses. `None` is a name bound to something no AST can resolve (a rebind, an import).
+    """
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    bound: dict[str, str | None] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            bound[stmt.name] = stmt.name
+            continue
+        if isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets, value = [stmt.target], stmt.value
+        else:
+            continue
+        if len(targets) == 1 and isinstance(targets[0], ast.Name):
+            bound[targets[0].id] = value.id if isinstance(value, ast.Name) else None
+    resolved: dict[str, ast.ClassDef | None] = {}
+    for name in bound:
+        cur = bound[name]
+        seen = {name}
+        while cur is not None and cur not in classes and cur in bound and cur not in seen:
+            seen.add(cur)
+            cur = bound[cur]
+        resolved[name] = classes.get(cur) if cur is not None else None
+    return {name: cls for name, cls in resolved.items() if not name.startswith("_")}
+
+
+def _preferred_class(tree: ast.Module) -> ast.ClassDef | None:
+    """The class `_adapter_class` would pick, as far as an AST can tell: the `adapter`/`ADAPTER` name
+    if the module binds one — whatever it is bound to, a rebind included — else the one public name
+    bound to a class that satisfies the contract. The loader reads the *class's* name, not the
+    variable's, so a private class behind a public name is not a candidate to it either.
+    """
+    bindings = _class_bindings(tree)
+    for name in ("adapter", "ADAPTER"):
+        if name in bindings:
+            return bindings[name]
+    complete = []
+    for cls in bindings.values():
+        if cls is None or cls.name.startswith("_"):
+            continue
+        names, resolved = _class_surface(tree, cls)
+        if resolved and not _missing_contract(names):
+            complete.append(cls)
+    return complete[0] if len(complete) == 1 else None
+
+
+def declared(source: str) -> dict[str, Any]:
+    """What the adapter *says about itself*, read out of the syntax tree without running a line.
+
+    The app needs `site_id`, `version` and `hosts` to route a job and to show the operator, and those
+    are class-level assignments — often to a module constant, which is what the reference adapters do.
+    Reading them here rather than by loading means the app can answer "which adapter owns this host"
+    while never executing a byte an unknown site chose.
+
+    Returns {} for anything it cannot read statically. An adapter that computes its own attributes is
+    the guest's problem to load; the app routes those by `site_id` alone.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    consts = _module_consts(tree)
+    node = _preferred_class(tree)
+    if node is None:
+        return {}
+    found: dict[str, Any] = {}
+    for stmt in node.body:
+        if isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets, value = [stmt.target], stmt.value
+        else:
+            continue
+        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+            continue
+        if targets[0].id not in REQUIRED_ATTRS:
+            continue
+        got = _literal(value, consts)
+        if got is not _MISSING:
+            found[targets[0].id] = got
+    return found if "site_id" in found or "hosts" in found else {}
+
+
+def contract_from_source(source: str) -> list[str]:
+    """The contract problems an AST can see, [] when it cannot tell: the class the loader would pick,
+    and the REQUIRED names bound nowhere in it or in a same-module base.
+
+    Sound in the one direction that matters, because `install` refuses on it: it never reports a name
+    the guest would accept. A method bound to a lambda is a method; an imported base's members, a
+    decorator's and a metaclass's are the guest's to resolve, not an AST's.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    node = _preferred_class(tree)
+    if node is None:
+        return []
+    names, resolved = _class_surface(tree, node)
+    if not resolved:
+        return []
+    return _missing_contract(names)
+
+
 def check_source(source: str) -> list[str]:
-    """Every reason this source must not be executed, [] when there is none."""
+    """Every reason this source must not be executed, [] when there is none.
+
+    A lint that catches a draft reaching for the wrong thing, and a courtesy to the model that wrote it.
+    It is **not** a sandbox and never was: an AST denylist cannot enumerate every route back to a
+    builtin (`e.__traceback__.tb_frame.f_globals` is one), so nothing here is what keeps an adapter off
+    the app. Only the guest executes adapters — see `ExecDenied`.
+    """
     problems: list[str] = []
     try:
         tree = ast.parse(source)
@@ -174,9 +400,14 @@ def sha256(source: str) -> str:
 
 
 class Registry:
-    """Adapters loaded from a directory of `.py` files, keyed by `site_id`."""
+    """Adapters loaded from a directory of `.py` files, keyed by `site_id`.
 
-    def __init__(self) -> None:
+    `executes` is False by default: a registry built without it refuses to load, so only the guest's
+    (`Registry(executes=True)`) ever runs a draft. See `ExecDenied`.
+    """
+
+    def __init__(self, *, executes: bool = False) -> None:
+        self.executes = bool(executes)
         self._adapters: dict[str, Adapter] = {}
         self._digests: dict[str, str] = {}
         self._lock = threading.Lock()
@@ -210,19 +441,6 @@ class Registry:
     def digests(self) -> dict[str, str]:
         return dict(sorted(self._digests.items()))
 
-    def by_url(self, url: str) -> Adapter | None:
-        for adapter in self.values():
-            if adapter.matches(url):
-                return adapter
-        return None
-
-    def for_host(self, host: str) -> Adapter | None:
-        host = (host or "").lower()
-        for adapter in self.values():
-            if any(host == h or host.endswith("." + h) for h in adapter.hosts):
-                return adapter
-        return None
-
     # --- writing -----------------------------------------------------------
 
     def drop(self, site_id: str) -> bool:
@@ -238,6 +456,8 @@ class Registry:
             self._digests.clear()
 
     def register(self, module: ModuleType, site_id: str | None = None, digest: str = "") -> Adapter:
+        if not self.executes:
+            raise _exec_denied(site_id or getattr(module, "site_id", ""))
         cls = _adapter_class(module)
         problems = _contract_problems(cls)
         if problems:
@@ -251,10 +471,12 @@ class Registry:
         return adapter
 
     def load_text(self, site_id: str, source: str) -> Adapter:
+        if not self.executes:
+            raise _exec_denied(site_id)
         problems = check_source(source)
         if problems:
             raise AdapterRejected(site_id, problems)
-        if not _NAME_RE.match(site_id or ""):
+        if not valid_site_id(site_id):
             raise AdapterRejected(site_id, [f"site_id {site_id!r} is not a lowercase identifier"])
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader(f"armarium_adapter_{site_id}", loader=None))
         module.__dict__["__name__"] = f"armarium_adapter_{site_id}"
@@ -313,6 +535,13 @@ def _adapter_class(module: ModuleType):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def is_hosts(value: object) -> bool:
+    """Whether `hosts` is what the contract names: a sequence of non-empty names, and not one string
+    read a character at a time.
+    """
+    return isinstance(value, (tuple, list)) and all(isinstance(h, str) and h.strip() for h in value)
+
+
 def _contract_problems(target) -> list[str]:
     if target is None:
         return ["module defines no adapter class (name one `adapter`)"]
@@ -323,7 +552,6 @@ def _contract_problems(target) -> list[str]:
     for name in REQUIRED_METHODS:
         if not callable(getattr(target, name, None)):
             problems.append(f"adapter has no {name}()")
+    if hasattr(target, "hosts") and not is_hosts(target.hosts):
+        problems.append("adapter has hosts that are not a sequence of non-empty strings")
     return problems
-
-
-REGISTRY = Registry()
