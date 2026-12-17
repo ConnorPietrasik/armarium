@@ -1,0 +1,6427 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "armarium",
+    "description": "The UI listener. Every route re-checks the edge credential Traefik's middleware injects (`x-armarium-edge-key`) and that `Remote-Groups` carries an allowed group; there is no session and no login here, and /healthz is the only route that answers without one. The machine submit listener is the second port \u2014 never routed, a machine token in both directions \u2014 and is not part of this document.",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": [
+          "public"
+        ],
+        "summary": "Liveness: the store's free gigabytes and how fresh the queue is, for a healthcheck that has no edge credential.",
+        "description": "Liveness: the store's free gigabytes and how fresh the queue is, for a healthcheck that has no edge credential.",
+        "operationId": "healthz_healthz_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels": {
+      "get": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "The shelf: every novel, newest first, each with its progress counts and the badge the reader reads.",
+        "description": "The shelf: every novel, newest first, each with its progress counts and the badge the reader reads.",
+        "operationId": "novels_api_novels_get",
+        "parameters": [
+          {
+            "name": "archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "`1|true|yes|only` lists the shelf that was taken off it; anything else the live one.",
+              "default": "no",
+              "title": "Archived"
+            },
+            "description": "`1|true|yes|only` lists the shelf that was taken off it; anything else the live one."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/NovelRow"
+                  },
+                  "title": "Response 200 Novels Api Novels Get"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "Record a URL and, when the guest is configured, probe it. A host no adapter claims is queued as a draft, and the novel is on the shelf whichever way the probe goes.",
+        "description": "Record a URL and, when the guest is configured, probe it. A host no adapter claims is queued as a draft, and the novel is on the shelf whichever way the probe goes.",
+        "operationId": "add_novel_api_novels_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NovelBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NovelAdded"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The state refuses this act: a site whose adapter is out of service, a novel still on the shelf, an edit that would rename a decided name, a name another entry already owns.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The guest answered and refused: it could not fetch, or the site blocked it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeFailed"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The guest does not have the adapter loaded yet; the worker will push it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProbeFailed"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}": {
+      "get": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "One novel whole: its chapters in reading order and its own recent events.",
+        "description": "One novel whole: its chapters in reading order and its own recent events.",
+        "operationId": "novel_api_novels__novel_id__get",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Novel"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "The one route that destroys stored bytes, and the reason `app/purge.py` exists.",
+        "description": "The one route that destroys stored bytes, and the reason `app/purge.py` exists.",
+        "operationId": "purge_route_api_novels__novel_id__delete",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Purged"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The state refuses this act: a site whose adapter is out of service, a novel still on the shelf, an edit that would rename a decided name, a name another entry already owns.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/adapters": {
+      "get": {
+        "tags": [
+          "adapters"
+        ],
+        "summary": "Every site this system can read: the one adapter it runs for it, and what holds it.",
+        "description": "Every site this system can read: the one adapter it runs for it, and what holds it.",
+        "operationId": "adapters_api_adapters_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Adapters"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/adapters/{site_id}/source": {
+      "get": {
+        "tags": [
+          "adapters"
+        ],
+        "summary": "The adapter's stored source. text/plain, like every other byte this system shows.",
+        "description": "The adapter's stored source. text/plain, like every other byte this system shows.",
+        "operationId": "adapter_source_api_adapters__site_id__source_get",
+        "parameters": [
+          {
+            "name": "site_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Site Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The adapter's stored source, verbatim \u2014 Python, read as text. Capped at 400000 characters, with what was cut named at the end."
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The bytes are gone: purged with the novel, or never written.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/adapters/{site_id}/quarantine": {
+      "post": {
+        "tags": [
+          "adapters"
+        ],
+        "summary": "Take it out of service. The guest keeps its copy; nothing is dispatched for the site again.",
+        "description": "Take it out of service. The guest keeps its copy; nothing is dispatched for the site again.",
+        "operationId": "adapter_quarantine_api_adapters__site_id__quarantine_post",
+        "parameters": [
+          {
+            "name": "site_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Site Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuarantineBody"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Quarantined"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chapters/{chapter_id}": {
+      "get": {
+        "tags": [
+          "reading"
+        ],
+        "summary": "One chapter with its current source revision and, once there is one, its current translation, the names pinned in it, the findings and every candidate before it.",
+        "description": "One chapter with its current source revision and, once there is one, its current translation, the names pinned in it, the findings and every candidate before it.",
+        "operationId": "chapter_api_chapters__chapter_id__get",
+        "parameters": [
+          {
+            "name": "chapter_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Chapter Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Chapter"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chapters/{chapter_id}/runs": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Every agent run for this chapter, each with the files it left in the store.",
+        "description": "Every agent run for this chapter, each with the files it left in the store.",
+        "operationId": "chapter_runs_api_chapters__chapter_id__runs_get",
+        "parameters": [
+          {
+            "name": "chapter_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Chapter Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChapterRuns"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agent-runs/{job_id}/artifact": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "One file a run left, as text. A run with no such file is a 404; one the store no longer holds is a 410.",
+        "description": "One file a run left, as text. A run with no such file is a 404; one the store no longer holds is a 410.",
+        "operationId": "agent_run_artifact_api_agent_runs__job_id__artifact_get",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "job.json, events.jsonl, or a file the run returned",
+              "title": "Name"
+            },
+            "description": "job.json, events.jsonl, or a file the run returned"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "One file a run left in the store, as text: `job.json` (what was dispatched), `events.jsonl` (the agent's own tool calls, retries and usage), or a file the run returned. Capped at the same 400000 characters."
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The bytes are gone: purged with the novel, or never written.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/translations/{translation_id}/names": {
+      "get": {
+        "tags": [
+          "reading"
+        ],
+        "summary": "The pinned names in this candidate, so the reading view can mark them up.",
+        "description": "The pinned names in this candidate, so the reading view can mark them up.",
+        "operationId": "translation_names_api_translations__translation_id__names_get",
+        "parameters": [
+          {
+            "name": "translation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Translation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Names"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/translations/{translation_id}": {
+      "get": {
+        "tags": [
+          "reading"
+        ],
+        "summary": "The candidate's English text, exactly as stored \u2014 the file the reviewer looked at.",
+        "description": "The candidate's English text, exactly as stored \u2014 the file the reviewer looked at.",
+        "operationId": "translation_text_api_translations__translation_id__get",
+        "parameters": [
+          {
+            "name": "translation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Translation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The candidate's English text, exactly as stored: the file the reviewer looked at."
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/translations/{translation_id}/current": {
+      "post": {
+        "tags": [
+          "reading"
+        ],
+        "summary": "Promote one candidate to the chapter's current translation; `previous` is the id it displaced.",
+        "description": "Promote one candidate to the chapter's current translation; `previous` is the id it displaced.",
+        "operationId": "make_current_api_translations__translation_id__current_post",
+        "parameters": [
+          {
+            "name": "translation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Translation Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Current"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chapters/{chapter_id}/raw": {
+      "get": {
+        "tags": [
+          "reading"
+        ],
+        "summary": "The one screen that shows scraped bytes: text/plain, never rendered.",
+        "description": "The one screen that shows scraped bytes: text/plain, never rendered.",
+        "operationId": "chapter_raw_api_chapters__chapter_id__raw_get",
+        "parameters": [
+          {
+            "name": "chapter_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Chapter Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The chapter's own scraped bytes, decoded lossily and served as text: the one screen that shows what the site sent, never rendered as HTML. A chapter that came out of a bulk download kept no page of its own, and is a 404."
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/notes": {
+      "get": {
+        "tags": [
+          "reading"
+        ],
+        "summary": "Every annotation in the novel, in reading order \u2014 the cultural-notes screen.",
+        "description": "Every annotation in the novel, in reading order \u2014 the cultural-notes screen.",
+        "operationId": "cultural_notes_api_novels__novel_id__notes_get",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Note"
+                  },
+                  "title": "Response 200 Cultural Notes Api Novels  Novel Id  Notes Get"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/queue": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "The queue and the site ledger: what is waiting, what was last asked of each site, and how fresh the loops are.",
+        "description": "The queue and the site ledger: what is waiting, what was last asked of each site, and how fresh the loops are.",
+        "operationId": "queue_api_queue_get",
+        "parameters": [
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`ready|claimed|done|failed|parked`; nothing narrows it.",
+              "title": "State"
+            },
+            "description": "`ready|claimed|done|failed|parked`; nothing narrows it."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/chapters/{chapter_id}/retry": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Put the chapter back to `extracted` and queue a translate job for it.",
+        "description": "Put the chapter back to `extracted` and queue a translate job for it.",
+        "operationId": "retry_api_chapters__chapter_id__retry_post",
+        "parameters": [
+          {
+            "name": "chapter_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Chapter Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Retried"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/resume": {
+      "post": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "Re-queue this novel's failed jobs and set it scraping again.",
+        "description": "Re-queue this novel's failed jobs and set it scraping again.",
+        "operationId": "resume_api_novels__novel_id__resume_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resumed"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/archive": {
+      "post": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "Take it off the shelf. A flag, three consequences, and nothing deleted.",
+        "description": "Take it off the shelf. A flag, three consequences, and nothing deleted.",
+        "operationId": "archive_api_novels__novel_id__archive_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArchiveBody"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Archived"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/space": {
+      "get": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "What purging this novel would reclaim, for a confirmation dialog that means something.",
+        "description": "What purging this novel would reclaim, for a confirmation dialog that means something.",
+        "operationId": "space_api_novels__novel_id__space_get",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Space"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/read/{number}": {
+      "post": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "Where the reader is, which is what queue priority is read from.",
+        "description": "Where the reader is, which is what queue priority is read from.",
+        "operationId": "reading_position_api_novels__novel_id__read__number__post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Number"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/seen": {
+      "post": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "Opening a novel is looking at its shelf: the badge counts what arrived after this.",
+        "description": "Opening a novel is looking at its shelf: the badge counts what arrived after this.",
+        "operationId": "seen_api_novels__novel_id__seen_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Seen"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/library": {
+      "get": {
+        "tags": [
+          "cast"
+        ],
+        "summary": "The novel's markdown library: every entry, the two files that are not one entry each, and the vocabularies the screens pick from.",
+        "description": "The novel's markdown library: every entry, the two files that are not one entry each, and the vocabularies the screens pick from.",
+        "operationId": "library_view_api_novels__novel_id__library_get",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CastLibrary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "cast"
+        ],
+        "summary": "Add one cast entry. A name another entry already owns is a 409, not a second file.",
+        "description": "Add one cast entry. A name another entry already owns is a 409, not a second file.",
+        "operationId": "library_create_api_novels__novel_id__library_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CastCreateBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CastCreated"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The state refuses this act: a site whose adapter is out of service, a novel still on the shelf, an edit that would rename a decided name, a name another entry already owns.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/library/rebuild": {
+      "post": {
+        "tags": [
+          "cast"
+        ],
+        "summary": "Rebuild the index from the cast files: what is on disk is what the chapter looks up.",
+        "description": "Rebuild the index from the cast files: what is on disk is what the chapter looks up.",
+        "operationId": "library_rebuild_index_api_novels__novel_id__library_rebuild_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CastRebuilt"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/library/rename": {
+      "post": {
+        "tags": [
+          "cast"
+        ],
+        "summary": "Change the spelling and carry it through the book.",
+        "description": "Change the spelling and carry it through the book.",
+        "operationId": "library_name_rename_api_novels__novel_id__library_rename_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CastRenameBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CastRenamed"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The state refuses this act: a site whose adapter is out of service, a novel still on the shelf, an edit that would rename a decided name, a name another entry already owns.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/library/text": {
+      "put": {
+        "tags": [
+          "cast"
+        ],
+        "summary": "style.md and open-questions.md, the two library files that are not one entry each.",
+        "description": "style.md and open-questions.md, the two library files that are not one entry each.",
+        "operationId": "library_text_edit_api_novels__novel_id__library_text_put",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CastTextBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CastText"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body asks for something this route does not do: a library file that is not editable here, a quiet window with a key or a value it would not use, or a body that is not a JSON object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/library/{slug}": {
+      "get": {
+        "tags": [
+          "cast"
+        ],
+        "summary": "One entry whole: its body split by section, the front matter this file does not know, and the vocabulary to edit it.",
+        "description": "One entry whole: its body split by section, the front matter this file does not know, and the vocabulary to edit it.",
+        "operationId": "library_entry_view_api_novels__novel_id__library__slug__get",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          },
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slug"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CastEntry"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "cast"
+        ],
+        "summary": "Edit one entry, `expect` naming the digest it was written against. A field a human has decided is not overwritten: that is the unlock's business.",
+        "description": "Edit one entry, `expect` naming the digest it was written against. A field a human has decided is not overwritten: that is the unlock's business.",
+        "operationId": "library_entry_edit_api_novels__novel_id__library__slug__put",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          },
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Slug"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CastEditBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CastEdited"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The state refuses this act: a site whose adapter is out of service, a novel still on the shelf, an edit that would rename a decided name, a name another entry already owns.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "The settings the screen shows, and the last preflight's result.",
+        "description": "The settings the screen shows, and the last preflight's result.",
+        "operationId": "settings_api_settings_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Settings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Write back the settings the screen shows. A key this app does not have is ignored; a `quiet_window` it would not use is a 400.",
+        "description": "Write back the settings the screen shows. A key this app does not have is ignored; a `quiet_window` it would not use is a 400.",
+        "operationId": "put_settings_api_settings_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body asks for something this route does not do: a library file that is not editable here, a quiet window with a key or a value it would not use, or a body that is not a JSON object.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings/preflight": {
+      "post": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "Ask the configured model for a token: the answer when it is not loaded is the same body, refused with a 409.",
+        "description": "Ask the configured model for a token: the answer when it is not loaded is the same body, refused with a 409.",
+        "operationId": "preflight_api_settings_preflight_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preflight"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The configured model is not loaded here: the same body, `ok` false, and `reason` naming what is missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Preflight"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/doctor": {
+      "get": {
+        "tags": [
+          "operations"
+        ],
+        "summary": "The doctor, run here: the findings it prints on the command line, for the panel.",
+        "description": "The doctor, run here: the findings it prints on the command line, for the panel.",
+        "operationId": "doctor_api_doctor_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoctorReport"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/events": {
+      "get": {
+        "tags": [
+          "activity"
+        ],
+        "summary": "The event log, newest first \u2014 the panel's activity feed and the stream's history in one shape.",
+        "description": "The event log, newest first \u2014 the panel's activity feed and the stream's history in one shape.",
+        "operationId": "events_api_events_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "how many events, newest first",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "how many events, newest first"
+          },
+          {
+            "name": "novel_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "one novel's events only",
+              "title": "Novel Id"
+            },
+            "description": "one novel's events only"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Event"
+                  },
+                  "title": "Response 200 Events Api Events Get"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/stream": {
+      "get": {
+        "tags": [
+          "activity"
+        ],
+        "summary": "The event log as it happens: the newest events, then every newer one as it is written.",
+        "description": "The event log as it happens: the newest events, then every newer one as it is written.",
+        "operationId": "stream_api_stream_get",
+        "parameters": [
+          {
+            "name": "until_s",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "default": 300.0,
+              "title": "Until S"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Server-sent events: `retry: 3000`, then the 20 newest events, then every newer one as it is written, until `until_s` seconds have passed (clamped to an hour). Each frame is `data: ` and one event row as JSON \u2014 the same shape `/api/events` returns."
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AdapterRow": {
+        "properties": {
+          "site_id": {
+            "type": "string",
+            "title": "Site Id"
+          },
+          "version": {
+            "type": "string",
+            "title": "Version"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "hosts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Hosts"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "run": {
+            "type": "string",
+            "title": "Run"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          },
+          "digest": {
+            "type": "string",
+            "title": "Digest"
+          },
+          "stored": {
+            "type": "boolean",
+            "title": "Stored"
+          },
+          "novels": {
+            "type": "integer",
+            "title": "Novels"
+          },
+          "loaded_in_app": {
+            "type": "boolean",
+            "title": "Loaded In App"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "site_id",
+          "version",
+          "state",
+          "hosts",
+          "source",
+          "model",
+          "run",
+          "created_at",
+          "digest",
+          "stored",
+          "novels",
+          "loaded_in_app"
+        ],
+        "title": "AdapterRow",
+        "description": "The one adapter this system runs for one site. `state`: active, quarantined.\n`source`: manual, agent. `run` is the drafting session's id, truncated to 12.\n`digest` is empty when the row points at nothing the store holds.\n`loaded_in_app` says whether THIS process has it loaded, not whether it is\ninstalled."
+      },
+      "Adapters": {
+        "properties": {
+          "adapters": {
+            "items": {
+              "$ref": "#/components/schemas/AdapterRow"
+            },
+            "type": "array",
+            "title": "Adapters"
+          },
+          "loaded": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Loaded"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "adapters",
+          "loaded"
+        ],
+        "title": "Adapters"
+      },
+      "AgentRun": {
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "title": "Job Id"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role"
+          },
+          "novel_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Novel Id"
+          },
+          "chapter_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter Id"
+          },
+          "revision_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision Id"
+          },
+          "library_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Library Digest"
+          },
+          "job_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Path"
+          },
+          "events_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Events Path"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "queue_job_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Job Id"
+          },
+          "translation_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Translation Id"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "tokens_in": {
+            "type": "integer",
+            "title": "Tokens In"
+          },
+          "tokens_out": {
+            "type": "integer",
+            "title": "Tokens Out"
+          },
+          "reasoning_tokens": {
+            "type": "integer",
+            "title": "Reasoning Tokens"
+          },
+          "dispatched_at": {
+            "type": "number",
+            "title": "Dispatched At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "files": {
+            "items": {},
+            "type": "array",
+            "title": "Files",
+            "default": []
+          },
+          "problems": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Problems",
+            "default": []
+          },
+          "directives": {
+            "items": {},
+            "type": "array",
+            "title": "Directives",
+            "default": []
+          },
+          "artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/RunArtifact"
+            },
+            "type": "array",
+            "title": "Artifacts",
+            "default": []
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "job_id",
+          "role",
+          "novel_id",
+          "chapter_id",
+          "revision_id",
+          "library_digest",
+          "job_path",
+          "events_path",
+          "state",
+          "queue_job_id",
+          "translation_id",
+          "reason",
+          "tokens_in",
+          "tokens_out",
+          "reasoning_tokens",
+          "dispatched_at",
+          "finished_at"
+        ],
+        "title": "AgentRun",
+        "description": "One agent run: what was dispatched, what came back, what was refused.\n`state`: dispatched, done, refused. `problems` is open \u2014 the guest writes those\nrecords, so this file cannot close their keys. `files`/`problems`/`directives`\nare the run's JSON columns parsed; `artifacts` is what the route added."
+      },
+      "Annotation": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "translation_id": {
+            "type": "integer",
+            "title": "Translation Id"
+          },
+          "span_start": {
+            "type": "integer",
+            "title": "Span Start"
+          },
+          "span_end": {
+            "type": "integer",
+            "title": "Span End"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "translation_id",
+          "span_start",
+          "span_end",
+          "kind",
+          "note"
+        ],
+        "title": "Annotation",
+        "description": "A span of the English text, marked up. `kind`: idiom, measure_word, cultural,\nwordplay, register, name."
+      },
+      "Archived": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "archived": {
+            "type": "integer",
+            "title": "Archived"
+          },
+          "jobs": {
+            "type": "integer",
+            "title": "Jobs"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "archived",
+          "jobs"
+        ],
+        "title": "Archived",
+        "description": "Archiving is a flag, three consequences, and nothing deleted: the count is\nthe jobs parked (or, un-archiving, re-queued)."
+      },
+      "CastCreated": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "sha256": {
+            "type": "string",
+            "title": "Sha256"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "slug",
+          "sha256"
+        ],
+        "title": "CastCreated"
+      },
+      "CastEdited": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "sha256": {
+            "type": "string",
+            "title": "Sha256"
+          },
+          "locked": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Locked"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "slug",
+          "sha256",
+          "locked"
+        ],
+        "title": "CastEdited"
+      },
+      "CastEntry": {
+        "properties": {
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "term": {
+            "type": "string",
+            "title": "Term"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Aliases"
+          },
+          "gender": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gender"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "literal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Literal"
+          },
+          "locked": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Locked"
+          },
+          "words": {
+            "type": "integer",
+            "title": "Words"
+          },
+          "mentions": {
+            "type": "integer",
+            "title": "Mentions"
+          },
+          "first_seen": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Seen"
+          },
+          "last_seen": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Seen"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "kinds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Kinds"
+          },
+          "lockable": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Lockable"
+          },
+          "sections": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Sections"
+          },
+          "over_budget": {
+            "type": "boolean",
+            "title": "Over Budget"
+          },
+          "entry_words": {
+            "type": "integer",
+            "title": "Entry Words"
+          },
+          "body": {
+            "type": "string",
+            "title": "Body"
+          },
+          "extra": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Extra"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "slug",
+          "term",
+          "target",
+          "aliases",
+          "gender",
+          "role",
+          "kind",
+          "literal",
+          "locked",
+          "words",
+          "mentions",
+          "first_seen",
+          "last_seen",
+          "sha256",
+          "path",
+          "kinds",
+          "lockable",
+          "sections",
+          "over_budget",
+          "entry_words",
+          "body",
+          "extra"
+        ],
+        "title": "CastEntry",
+        "description": "One entry, whole \u2014 with the vocabulary to edit it and the body to send back.\n`sections` is the agent-written body split by slot, `extra` the front-matter\nkeys this file does not know."
+      },
+      "CastLibrary": {
+        "properties": {
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "kinds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Kinds"
+          },
+          "lockable": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Lockable"
+          },
+          "agent_slots": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Agent Slots"
+          },
+          "slot_words": {
+            "type": "integer",
+            "title": "Slot Words"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/CastRow"
+            },
+            "type": "array",
+            "title": "Entries"
+          },
+          "broken": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Broken"
+          },
+          "style": {
+            "type": "string",
+            "title": "Style"
+          },
+          "open_questions": {
+            "type": "string",
+            "title": "Open Questions"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "path",
+          "kinds",
+          "lockable",
+          "agent_slots",
+          "slot_words",
+          "entries",
+          "broken",
+          "style",
+          "open_questions"
+        ],
+        "title": "CastLibrary",
+        "description": "A novel's library: every entry, the two files that are not one entry each,\nand the vocabularies the screens pick from. `broken` is a file that could not\nbe read \u2014 the index is rebuilt around it, never over it."
+      },
+      "CastRebuilt": {
+        "properties": {
+          "novel_id": {
+            "type": "integer",
+            "title": "Novel Id"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "entries": {
+            "type": "integer",
+            "title": "Entries"
+          },
+          "broken": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Broken"
+          },
+          "stale_removed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Stale Removed"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "novel_id",
+          "path",
+          "entries",
+          "broken",
+          "stale_removed"
+        ],
+        "title": "CastRebuilt"
+      },
+      "CastRenamed": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true,
+            "title": "Ok"
+          },
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "term": {
+            "type": "string",
+            "title": "Term"
+          },
+          "previous_target": {
+            "type": "string",
+            "title": "Previous Target"
+          },
+          "target": {
+            "type": "string",
+            "title": "Target"
+          },
+          "sha256": {
+            "type": "string",
+            "title": "Sha256"
+          },
+          "re_rendered": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Re Rendered"
+          },
+          "requeued": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Requeued"
+          },
+          "unchanged": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Unchanged"
+          },
+          "spellings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Spellings"
+          },
+          "annotations_dropped": {
+            "type": "integer",
+            "title": "Annotations Dropped"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "slug",
+          "term",
+          "previous_target",
+          "target",
+          "sha256",
+          "re_rendered",
+          "requeued",
+          "unchanged",
+          "spellings",
+          "annotations_dropped"
+        ],
+        "title": "CastRenamed",
+        "description": "The spelling changed, and the book followed it: `re_rendered` re-rendered\non the spot, `requeued` needing the agent, `unchanged` with no occurrence,\n`annotations_dropped` the marks that could not be carried across."
+      },
+      "CastRow": {
+        "properties": {
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "term": {
+            "type": "string",
+            "title": "Term"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "aliases": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Aliases"
+          },
+          "gender": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gender"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "literal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Literal"
+          },
+          "locked": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Locked"
+          },
+          "words": {
+            "type": "integer",
+            "title": "Words"
+          },
+          "mentions": {
+            "type": "integer",
+            "title": "Mentions"
+          },
+          "first_seen": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Seen"
+          },
+          "last_seen": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Seen"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "slug",
+          "term",
+          "target",
+          "aliases",
+          "gender",
+          "role",
+          "kind",
+          "literal",
+          "locked",
+          "words",
+          "mentions",
+          "first_seen",
+          "last_seen",
+          "sha256"
+        ],
+        "title": "CastRow",
+        "description": "One cast entry as the listing carries it. `locked` names the fields a human\nhas decided. `mentions` is a counter and lives in the index, never in the file."
+      },
+      "CastText": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "path"
+        ],
+        "title": "CastText",
+        "description": "style.md and open-questions.md \u2014 the two library files that are not entries."
+      },
+      "Chapter": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "novel_id": {
+            "type": "integer",
+            "title": "Novel Id"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason"
+          },
+          "current_translation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Translation"
+          },
+          "current_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Revision"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "adapter_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adapter Id"
+          },
+          "content_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content Hash"
+          },
+          "word_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Word Count"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChapterRevision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "translation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Translation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "annotations": {
+            "items": {
+              "$ref": "#/components/schemas/Annotation"
+            },
+            "type": "array",
+            "title": "Annotations",
+            "default": []
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "type": "array",
+            "title": "Findings",
+            "default": []
+          },
+          "history": {
+            "items": {
+              "$ref": "#/components/schemas/TranslationHistory"
+            },
+            "type": "array",
+            "title": "History",
+            "default": []
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "novel_id",
+          "number",
+          "kind",
+          "title",
+          "state",
+          "failure_reason",
+          "current_translation",
+          "current_revision",
+          "url",
+          "adapter_id",
+          "content_hash",
+          "word_count",
+          "revision"
+        ],
+        "title": "Chapter",
+        "description": "One chapter, whole: the row, its current source revision, and everything\nhanging off its current translation. The four translation fields arrive\ntogether, and not at all until there is a current translation."
+      },
+      "ChapterRevision": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "chapter_id": {
+            "type": "integer",
+            "title": "Chapter Id"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          },
+          "raw_html_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Raw Html Path"
+          },
+          "extracted_text_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extracted Text Path"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "fetch_metadata_json": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fetch Metadata Json"
+          },
+          "adapter_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adapter Version"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "chapter_id",
+          "created_at",
+          "raw_html_path",
+          "extracted_text_path",
+          "content_hash",
+          "fetch_metadata_json",
+          "adapter_version"
+        ],
+        "title": "ChapterRevision",
+        "description": "One stored copy of a chapter's source bytes. `fetch_metadata_json` is the\nJSON *column as stored*, not re-encoded; `raw_html_path` is null when a bulk\ndownload kept no page of its own."
+      },
+      "ChapterRow": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "novel_id": {
+            "type": "integer",
+            "title": "Novel Id"
+          },
+          "number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Number"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason"
+          },
+          "current_translation": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Translation"
+          },
+          "current_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Revision"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          },
+          "adapter_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adapter Id"
+          },
+          "content_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content Hash"
+          },
+          "word_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Word Count"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "novel_id",
+          "number",
+          "kind",
+          "title",
+          "state",
+          "failure_reason",
+          "current_translation",
+          "current_revision",
+          "url",
+          "adapter_id",
+          "content_hash",
+          "word_count"
+        ],
+        "title": "ChapterRow",
+        "description": "One chapter, as the novel's own listing carries it. `number` is null for an\nextra (\u756a\u5916). `state`: discovered, fetched, extracted, queued, translating,\ncandidate, reviewing, fixer, final, rejected, stalled, failed."
+      },
+      "ChapterRuns": {
+        "properties": {
+          "chapter_id": {
+            "type": "integer",
+            "title": "Chapter Id"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/AgentRun"
+            },
+            "type": "array",
+            "title": "Runs"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "chapter_id",
+          "runs"
+        ],
+        "title": "ChapterRuns"
+      },
+      "Current": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "previous"
+        ],
+        "title": "Current",
+        "description": "Promoting one candidate to the chapter's current translation. `previous`\nis the id it displaced, or null when there was none."
+      },
+      "DoctorCheck": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "warn",
+              "fail",
+              "skip"
+            ],
+            "title": "State"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "state",
+          "detail"
+        ],
+        "title": "DoctorCheck",
+        "description": "One finding. `state`: ok|warn|fail|skip \u2014 a skipped check is not a pass."
+      },
+      "DoctorReport": {
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "warn",
+              "fail"
+            ],
+            "title": "State"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/DoctorCheck"
+            },
+            "type": "array",
+            "title": "Checks"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "state",
+          "checks"
+        ],
+        "title": "DoctorReport"
+      },
+      "DraftSite": {
+        "properties": {
+          "site_id": {
+            "type": "string",
+            "title": "Site Id"
+          },
+          "state": {
+            "type": "string",
+            "const": "drafting",
+            "title": "State"
+          },
+          "host": {
+            "type": "string",
+            "title": "Host"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "site_id",
+          "state",
+          "host"
+        ],
+        "title": "DraftSite",
+        "description": "A URL whose host no adapter claims: recorded as a draft awaiting a model."
+      },
+      "Error": {
+        "properties": {
+          "error": {
+            "type": "string",
+            "title": "Error"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "title": "Error",
+        "description": "What every refusal answers: `{\"error\": \u2026}`, never FastAPI's `detail`."
+      },
+      "Event": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "novel_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Novel Id"
+          },
+          "chapter_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter Id"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "novel_id",
+          "chapter_id",
+          "type",
+          "message",
+          "created_at"
+        ],
+        "title": "Event",
+        "description": "One line of the app's own history \u2014 what the stream pushes, too."
+      },
+      "Finding": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "translation_id": {
+            "type": "integer",
+            "title": "Translation Id"
+          },
+          "iteration": {
+            "type": "integer",
+            "title": "Iteration"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "span_start": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Span Start"
+          },
+          "span_end": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Span End"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "resolved": {
+            "type": "integer",
+            "title": "Resolved"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "translation_id",
+          "iteration",
+          "severity",
+          "kind",
+          "span_start",
+          "span_end",
+          "detail",
+          "resolved"
+        ],
+        "title": "Finding",
+        "description": "What a reviewer found wrong with a candidate. `severity`: blocking, cosmetic.\n`kind`: omission, addition, hallucination, wrong_referent, wrong_name,\nwrong_gender, wrong_count, domestication, register, dropped_cultural,\nunannotated_wordplay. `resolved` is the fixer's, not the reviewer's."
+      },
+      "Health": {
+        "properties": {
+          "worker_age_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worker Age S"
+          },
+          "worker_stale_s": {
+            "type": "number",
+            "title": "Worker Stale S"
+          },
+          "worker_loops": {
+            "type": "integer",
+            "title": "Worker Loops"
+          },
+          "worker_expected": {
+            "type": "integer",
+            "title": "Worker Expected"
+          },
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "store_free_gb": {
+            "type": "number",
+            "title": "Store Free Gb"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "worker_age_s",
+          "worker_stale_s",
+          "worker_loops",
+          "worker_expected",
+          "ok",
+          "store_free_gb"
+        ],
+        "title": "Health",
+        "description": "Liveness: the store's free gigabytes, the queue's freshness, and the one route\nthe edge gate lets through."
+      },
+      "Job": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "type": {
+            "type": "string",
+            "title": "Type"
+          },
+          "novel_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Novel Id"
+          },
+          "chapter_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter Id"
+          },
+          "priority": {
+            "type": "integer",
+            "title": "Priority"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "claimed_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed By"
+          },
+          "claimed_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed At"
+          },
+          "attempts": {
+            "type": "integer",
+            "title": "Attempts"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "not_before": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Not Before"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "chapter_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter Number"
+          },
+          "chapter_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter State"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Payload"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "novel_id",
+          "chapter_id",
+          "priority",
+          "state",
+          "claimed_by",
+          "claimed_at",
+          "attempts",
+          "last_error",
+          "not_before",
+          "created_at",
+          "finished_at",
+          "chapter_number",
+          "chapter_state",
+          "payload"
+        ],
+        "title": "Job",
+        "description": "One queued job. `type`: scrape, translate, review, fix, library, poll,\nadapter_draft, adapter_review. `state`: ready, claimed, done, failed, parked.\n`priority` is lower-first and 0 is the novel being read right now; `payload`\nis the JSON column parsed; `chapter_number`/`chapter_state` are the joined\nchapter."
+      },
+      "Names": {
+        "properties": {
+          "names": {
+            "items": {
+              "$ref": "#/components/schemas/PinnedName"
+            },
+            "type": "array",
+            "title": "Names"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "names"
+        ],
+        "title": "Names"
+      },
+      "Note": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "span_start": {
+            "type": "integer",
+            "title": "Span Start"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "chapter": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chapter"
+          },
+          "translation_id": {
+            "type": "integer",
+            "title": "Translation Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "kind",
+          "span_start",
+          "note",
+          "chapter",
+          "translation_id"
+        ],
+        "title": "Note",
+        "description": "One annotation across a whole novel, keyed by chapter number \u2014 the\ncultural-notes screen. `span_end` is not here: the screen lists the marks,\nit does not re-render the text."
+      },
+      "Novel": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "author": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "synopsis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Synopsis"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "complete": {
+            "type": "integer",
+            "title": "Complete"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/Progress"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          },
+          "last_poll": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Poll"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "source_lang": {
+            "type": "string",
+            "title": "Source Lang"
+          },
+          "target_lang": {
+            "type": "string",
+            "title": "Target Lang"
+          },
+          "fix_rounds": {
+            "type": "integer",
+            "title": "Fix Rounds"
+          },
+          "tokens_in": {
+            "type": "integer",
+            "title": "Tokens In"
+          },
+          "tokens_out": {
+            "type": "integer",
+            "title": "Tokens Out"
+          },
+          "adapter_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adapter Id"
+          },
+          "bulk_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bulk Path"
+          },
+          "bulk_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bulk Sha256"
+          },
+          "bulk_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bulk Bytes"
+          },
+          "last_read_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Read Number"
+          },
+          "seen_chapter_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seen Chapter Id"
+          },
+          "library_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Library Path"
+          },
+          "archived": {
+            "type": "integer",
+            "title": "Archived"
+          },
+          "new_chapters": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Chapters"
+          },
+          "alert": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "park",
+                  "flag",
+                  "failure"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alert"
+          },
+          "chapters": {
+            "items": {
+              "$ref": "#/components/schemas/ChapterRow"
+            },
+            "type": "array",
+            "title": "Chapters"
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            },
+            "type": "array",
+            "title": "Events"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "url",
+          "title",
+          "author",
+          "synopsis",
+          "status",
+          "complete",
+          "state",
+          "progress",
+          "created_at",
+          "last_poll",
+          "error",
+          "source_lang",
+          "target_lang",
+          "fix_rounds",
+          "tokens_in",
+          "tokens_out",
+          "adapter_id",
+          "bulk_path",
+          "bulk_sha256",
+          "bulk_bytes",
+          "last_read_number",
+          "seen_chapter_id",
+          "library_path",
+          "archived",
+          "alert",
+          "chapters",
+          "events"
+        ],
+        "title": "Novel",
+        "description": "One novel, whole: its chapters in reading order and its own recent events."
+      },
+      "NovelAdded": {
+        "properties": {
+          "novel_id": {
+            "type": "integer",
+            "title": "Novel Id"
+          },
+          "probe": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProbedSite"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "adapter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DraftSite"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "novel_id",
+          "probe"
+        ],
+        "title": "NovelAdded",
+        "description": "One route, three answers \u2014 flattened, because a codegen'd client merges a\nunion into one class whose required fields no member satisfies: a probed host\ngets `probe`, an unclaimed host `adapter`, a box with no guest `note`.\n`novel_id` is the one key every branch emits."
+      },
+      "NovelRow": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "author": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "synopsis": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Synopsis"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "complete": {
+            "type": "integer",
+            "title": "Complete"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/Progress"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          },
+          "last_poll": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Poll"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "source_lang": {
+            "type": "string",
+            "title": "Source Lang"
+          },
+          "target_lang": {
+            "type": "string",
+            "title": "Target Lang"
+          },
+          "fix_rounds": {
+            "type": "integer",
+            "title": "Fix Rounds"
+          },
+          "tokens_in": {
+            "type": "integer",
+            "title": "Tokens In"
+          },
+          "tokens_out": {
+            "type": "integer",
+            "title": "Tokens Out"
+          },
+          "adapter_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adapter Id"
+          },
+          "bulk_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bulk Path"
+          },
+          "bulk_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bulk Sha256"
+          },
+          "bulk_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bulk Bytes"
+          },
+          "last_read_number": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Read Number"
+          },
+          "seen_chapter_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seen Chapter Id"
+          },
+          "library_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Library Path"
+          },
+          "archived": {
+            "type": "integer",
+            "title": "Archived"
+          },
+          "new_chapters": {
+            "type": "integer",
+            "title": "New Chapters"
+          },
+          "alert": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "park",
+                  "flag",
+                  "failure"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alert"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "url",
+          "title",
+          "author",
+          "synopsis",
+          "status",
+          "complete",
+          "state",
+          "progress",
+          "created_at",
+          "last_poll",
+          "error",
+          "source_lang",
+          "target_lang",
+          "fix_rounds",
+          "tokens_in",
+          "tokens_out",
+          "adapter_id",
+          "bulk_path",
+          "bulk_sha256",
+          "bulk_bytes",
+          "last_read_number",
+          "seen_chapter_id",
+          "library_path",
+          "archived",
+          "new_chapters",
+          "alert"
+        ],
+        "title": "NovelRow",
+        "description": "A novel on the shelf, with the two numbers the shelf is read by."
+      },
+      "Ok": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "title": "Ok"
+      },
+      "PinnedName": {
+        "properties": {
+          "term": {
+            "type": "string",
+            "title": "Term"
+          },
+          "target": {
+            "type": "string",
+            "title": "Target"
+          },
+          "literal": {
+            "type": "string",
+            "title": "Literal"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "role": {
+            "type": "string",
+            "title": "Role"
+          },
+          "slug": {
+            "type": "string",
+            "title": "Slug"
+          },
+          "length": {
+            "type": "integer",
+            "title": "Length"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "term",
+          "target",
+          "literal",
+          "kind",
+          "role",
+          "slug",
+          "length"
+        ],
+        "title": "PinnedName",
+        "description": "A cast entry whose English spelling appears in this text. They come longest\nfirst (`length` is the spelling's own length), so a client can nest them\nwithout re-sorting."
+      },
+      "Preflight": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Models"
+          },
+          "roles": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Roles"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "checked_at": {
+            "type": "number",
+            "title": "Checked At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "reason",
+          "models",
+          "roles",
+          "latency_ms",
+          "checked_at"
+        ],
+        "title": "Preflight",
+        "description": "Whether the configured model is actually loaded, and how fast it answered.\n`roles` is every model this provider will call, by role."
+      },
+      "ProbeFailed": {
+        "properties": {
+          "novel_id": {
+            "type": "integer",
+            "title": "Novel Id"
+          },
+          "probe_error": {
+            "type": "string",
+            "title": "Probe Error"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "novel_id",
+          "probe_error"
+        ],
+        "title": "ProbeFailed",
+        "description": "The novel is recorded and queued, and the probe did not come back: 502 when\nthe guest refused, 503 when it does not have the adapter loaded yet."
+      },
+      "ProbedSite": {
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "author": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author"
+          },
+          "chapters": {
+            "type": "integer",
+            "title": "Chapters"
+          },
+          "bulk_links": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Bulk Links"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "title",
+          "author",
+          "chapters",
+          "bulk_links",
+          "warnings"
+        ],
+        "title": "ProbedSite",
+        "description": "What the guest's probe found, as much of it as the caller is told."
+      },
+      "Progress": {
+        "properties": {
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "total"
+        ],
+        "title": "Progress",
+        "description": "Chapters per state, plus the total. Open on purpose: a state this file has\nnot heard of is still a count. `total` is the one key the producer always emits."
+      },
+      "Purged": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true,
+            "title": "Ok"
+          },
+          "novel_id": {
+            "type": "integer",
+            "title": "Novel Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "bytes": {
+            "type": "integer",
+            "title": "Bytes"
+          },
+          "mb": {
+            "type": "number",
+            "title": "Mb"
+          },
+          "files": {
+            "type": "integer",
+            "title": "Files"
+          },
+          "by_kind": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "By Kind"
+          },
+          "chapters": {
+            "type": "integer",
+            "title": "Chapters"
+          },
+          "agent_runs": {
+            "type": "integer",
+            "title": "Agent Runs"
+          },
+          "library_files": {
+            "type": "integer",
+            "title": "Library Files"
+          },
+          "library_path": {
+            "type": "string",
+            "title": "Library Path"
+          },
+          "events": {
+            "type": "integer",
+            "title": "Events"
+          },
+          "kept": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Kept"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "novel_id",
+          "title",
+          "bytes",
+          "mb",
+          "files",
+          "by_kind",
+          "chapters",
+          "agent_runs",
+          "library_files",
+          "library_path",
+          "events",
+          "kept"
+        ],
+        "title": "Purged",
+        "description": "The one act that destroys stored bytes, and what it was worth."
+      },
+      "Quarantined": {
+        "properties": {
+          "site_id": {
+            "type": "string",
+            "title": "Site Id"
+          },
+          "state": {
+            "type": "string",
+            "const": "quarantined",
+            "title": "State"
+          },
+          "changed": {
+            "type": "integer",
+            "title": "Changed"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          },
+          "note": {
+            "type": "string",
+            "title": "Note"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "site_id",
+          "state",
+          "changed",
+          "version",
+          "note"
+        ],
+        "title": "Quarantined",
+        "description": "Out of service. `changed` is 0 when it was already out of service."
+      },
+      "Queue": {
+        "properties": {
+          "worker_age_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Worker Age S"
+          },
+          "worker_stale_s": {
+            "type": "number",
+            "title": "Worker Stale S"
+          },
+          "worker_loops": {
+            "type": "integer",
+            "title": "Worker Loops"
+          },
+          "worker_expected": {
+            "type": "integer",
+            "title": "Worker Expected"
+          },
+          "counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Counts"
+          },
+          "jobs": {
+            "items": {
+              "$ref": "#/components/schemas/Job"
+            },
+            "type": "array",
+            "title": "Jobs"
+          },
+          "sites": {
+            "items": {
+              "$ref": "#/components/schemas/SitePace"
+            },
+            "type": "array",
+            "title": "Sites"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "worker_age_s",
+          "worker_stale_s",
+          "worker_loops",
+          "worker_expected",
+          "counts",
+          "jobs",
+          "sites"
+        ],
+        "title": "Queue"
+      },
+      "QuietWindow": {
+        "properties": {
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enabled"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start"
+          },
+          "tz": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tz"
+          },
+          "mean_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mean S"
+          },
+          "spread_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Spread S"
+          },
+          "open_jitter_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Open Jitter S"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "QuietWindow",
+        "description": "When a site is dark: an opening hour in `tz`, and a night long enough to be\na night \u2014 `mean_s`/`spread_s`/`open_jitter_s` are half-widths. Every field is\noptional because a stored row carries what an operator wrote and nothing more;\n`PUT /api/settings` refuses a key outside this set."
+      },
+      "Resumed": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "requeued": {
+            "type": "integer",
+            "title": "Requeued"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "requeued"
+        ],
+        "title": "Resumed"
+      },
+      "Retried": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "title": "Retried",
+        "description": "The chapter is back to `extracted` and a translate job is queued."
+      },
+      "RunArtifact": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "path": {
+            "type": "string",
+            "title": "Path"
+          },
+          "present": {
+            "type": "boolean",
+            "title": "Present"
+          },
+          "bytes": {
+            "type": "integer",
+            "title": "Bytes"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "name",
+          "path",
+          "present",
+          "bytes"
+        ],
+        "title": "RunArtifact",
+        "description": "One file a run left in the store. `present` false is a 410 on the artifact\nroute, not an empty body."
+      },
+      "Seen": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "seen_chapter_id": {
+            "type": "integer",
+            "title": "Seen Chapter Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "seen_chapter_id"
+        ],
+        "title": "Seen",
+        "description": "Opening a novel is looking at its shelf; this is where the badge resets."
+      },
+      "Settings": {
+        "properties": {
+          "provider": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Provider"
+          },
+          "fix_rounds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fix Rounds"
+          },
+          "site_request_gap_s": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Site Request Gap S"
+          },
+          "scrape_batch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scrape Batch"
+          },
+          "scrape_visit_budget_s": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scrape Visit Budget S"
+          },
+          "quiet_window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuietWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preflight": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Preflight"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "provider",
+          "fix_rounds",
+          "site_request_gap_s",
+          "scrape_batch",
+          "scrape_visit_budget_s",
+          "quiet_window"
+        ],
+        "title": "Settings",
+        "description": "The operator's settings. `provider` is open (a key travels as an env-var\nname); `preflight` is the last probe's result, or null when it has not run."
+      },
+      "SitePace": {
+        "properties": {
+          "host": {
+            "type": "string",
+            "title": "Host"
+          },
+          "last_at": {
+            "type": "number",
+            "title": "Last At"
+          },
+          "next_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next At"
+          },
+          "fetches": {
+            "type": "integer",
+            "title": "Fetches"
+          },
+          "due_in_s": {
+            "type": "integer",
+            "title": "Due In S"
+          },
+          "due": {
+            "type": "boolean",
+            "title": "Due"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "host",
+          "last_at",
+          "next_at",
+          "fetches",
+          "due_in_s",
+          "due"
+        ],
+        "title": "SitePace",
+        "description": "What the app last asked of one site \u2014 the ledger the pacer runs on. `due`\nis whether it may be asked again now; `due_in_s` is how long until."
+      },
+      "Space": {
+        "properties": {
+          "novel_id": {
+            "type": "integer",
+            "title": "Novel Id"
+          },
+          "archived": {
+            "type": "integer",
+            "title": "Archived"
+          },
+          "bytes": {
+            "type": "integer",
+            "title": "Bytes"
+          },
+          "mb": {
+            "type": "number",
+            "title": "Mb"
+          },
+          "store_files": {
+            "type": "integer",
+            "title": "Store Files"
+          },
+          "store_bytes": {
+            "type": "integer",
+            "title": "Store Bytes"
+          },
+          "by_kind": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "By Kind"
+          },
+          "library_files": {
+            "type": "integer",
+            "title": "Library Files"
+          },
+          "library_bytes": {
+            "type": "integer",
+            "title": "Library Bytes"
+          },
+          "chapters": {
+            "type": "integer",
+            "title": "Chapters"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "novel_id",
+          "archived",
+          "bytes",
+          "mb",
+          "store_files",
+          "store_bytes",
+          "by_kind",
+          "library_files",
+          "library_bytes",
+          "chapters"
+        ],
+        "title": "Space",
+        "description": "What purging would reclaim, for a confirmation dialog that means something."
+      },
+      "Translation": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "chapter_id": {
+            "type": "integer",
+            "title": "Chapter Id"
+          },
+          "revision_id": {
+            "type": "integer",
+            "title": "Revision Id"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "prompt_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prompt Version"
+          },
+          "target_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Path"
+          },
+          "completeness_ratio": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completeness Ratio"
+          },
+          "reviewer_verdict_json": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewer Verdict Json"
+          },
+          "fix_rounds_used": {
+            "type": "integer",
+            "title": "Fix Rounds Used"
+          },
+          "tokens_in": {
+            "type": "integer",
+            "title": "Tokens In"
+          },
+          "tokens_out": {
+            "type": "integer",
+            "title": "Tokens Out"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "chapter_id",
+          "revision_id",
+          "created_at",
+          "model",
+          "prompt_version",
+          "target_path",
+          "completeness_ratio",
+          "reviewer_verdict_json",
+          "fix_rounds_used",
+          "tokens_in",
+          "tokens_out",
+          "status"
+        ],
+        "title": "Translation",
+        "description": "One candidate \u2014 or the final \u2014 English text of a chapter. `status`:\ncandidate, final, stalled."
+      },
+      "TranslationHistory": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "created_at": {
+            "type": "number",
+            "title": "Created At"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "fix_rounds_used": {
+            "type": "integer",
+            "title": "Fix Rounds Used"
+          },
+          "reviewer_verdict_json": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewer Verdict Json"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "created_at",
+          "model",
+          "status",
+          "fix_rounds_used",
+          "reviewer_verdict_json"
+        ],
+        "title": "TranslationHistory",
+        "description": "Every candidate this chapter has had, oldest first \u2014 the reading view's\n\"what changed\". The verdict column is the raw JSON text, as stored."
+      },
+      "NovelBody": {
+        "properties": {
+          "url": {
+            "title": "Url",
+            "type": "string"
+          },
+          "adapter_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "run this URL through a named site adapter rather than the one the host implies",
+            "title": "Adapter Id"
+          },
+          "dispatch": {
+            "default": true,
+            "description": "probe through the guest now; false records the novel and probes nothing",
+            "title": "Dispatch",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "NovelBody",
+        "type": "object"
+      },
+      "QuarantineBody": {
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "why this site is out of service, for the event log",
+            "title": "Reason"
+          }
+        },
+        "title": "QuarantineBody",
+        "type": "object"
+      },
+      "ArchiveBody": {
+        "properties": {
+          "archived": {
+            "default": true,
+            "description": "false puts the novel back on the shelf",
+            "title": "Archived",
+            "type": "boolean"
+          }
+        },
+        "title": "ArchiveBody",
+        "type": "object"
+      },
+      "SettingsBody": {
+        "properties": {
+          "provider": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provider"
+          },
+          "fix_rounds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Fix Rounds"
+          },
+          "site_request_gap_s": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Site Request Gap S"
+          },
+          "scrape_batch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Scrape Batch"
+          },
+          "scrape_visit_budget_s": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Scrape Visit Budget S"
+          },
+          "quiet_window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QuietWindow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "title": "SettingsBody",
+        "type": "object"
+      },
+      "CastCreateBody": {
+        "properties": {
+          "term": {
+            "description": "the source-language name, which is also the file's slug",
+            "title": "Term",
+            "type": "string"
+          },
+          "target": {
+            "default": "",
+            "title": "Target",
+            "type": "string"
+          },
+          "kind": {
+            "default": "term",
+            "description": "one of the library's `kinds`; an unknown one is kept as written",
+            "title": "Kind",
+            "type": "string"
+          },
+          "aliases": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Aliases",
+            "type": "array"
+          },
+          "gender": {
+            "default": "unknown",
+            "description": "male|female|neutral|unknown",
+            "title": "Gender",
+            "type": "string"
+          },
+          "role": {
+            "default": "",
+            "title": "Role",
+            "type": "string"
+          },
+          "literal": {
+            "default": "",
+            "title": "Literal",
+            "type": "string"
+          },
+          "body": {
+            "default": "",
+            "title": "Body",
+            "type": "string"
+          },
+          "locked": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Locked",
+            "type": "array"
+          }
+        },
+        "required": [
+          "term"
+        ],
+        "title": "CastCreateBody",
+        "type": "object"
+      },
+      "CastEditBody": {
+        "properties": {
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target"
+          },
+          "literal": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Literal"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Kind"
+          },
+          "gender": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Gender"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Role"
+          },
+          "body": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Body"
+          },
+          "aliases": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Aliases"
+          },
+          "slots": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "one text per agent section",
+            "title": "Slots"
+          },
+          "locked": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Locked"
+          },
+          "expect": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "the `sha256` the edit was written against",
+            "title": "Expect"
+          }
+        },
+        "title": "CastEditBody",
+        "type": "object"
+      },
+      "CastRenameBody": {
+        "properties": {
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "target": {
+            "title": "Target",
+            "type": "string"
+          },
+          "requeue": {
+            "default": true,
+            "description": "the chapters that need the agent rather than a re-render",
+            "title": "Requeue",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "slug",
+          "target"
+        ],
+        "title": "CastRenameBody",
+        "type": "object"
+      },
+      "CastTextBody": {
+        "properties": {
+          "name": {
+            "description": "style.md or open-questions.md; a cast entry has its own route",
+            "title": "Name",
+            "type": "string"
+          },
+          "text": {
+            "default": "",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "CastTextBody",
+        "type": "object"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "shelf",
+      "description": "The shelf: what is being translated, what arrived, what to do about it \u2014 list, add, inspect, archive, resume, delete, and where the reader is"
+    },
+    {
+      "name": "cast",
+      "description": "A novel's markdown library: the decided names, style.md, open-questions.md, and the rename that carries one through the book"
+    },
+    {
+      "name": "reading",
+      "description": "What a reader is shown: a chapter with its source revision and current translation, the English text itself, the names pinned in it, the notes"
+    },
+    {
+      "name": "agents",
+      "description": "The run behind a chapter: what was dispatched, what came back, the evidence it left, and the act that dispatches another"
+    },
+    {
+      "name": "adapters",
+      "description": "Which site this system can read: the one adapter it runs for it, its stored source, and taking it out of service"
+    },
+    {
+      "name": "operations",
+      "description": "The operator's view: the queue and the site ledger, the doctor, the settings and the model preflight"
+    },
+    {
+      "name": "activity",
+      "description": "What has been happening: the event log, and the same thing as a stream"
+    },
+    {
+      "name": "public",
+      "description": "Liveness: no session, no state, no edge credential"
+    }
+  ]
+}

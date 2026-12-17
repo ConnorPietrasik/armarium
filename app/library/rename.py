@@ -129,15 +129,15 @@ def rename_target(db: DB, store: Store, lib: Library, slug: str, new_target: str
     """Set a new English spelling on one cast entry and carry it through the book."""
     new_target = str(new_target or "").strip()
     if not new_target:
-        return {"ok": False, "reason": "a new target is required"}
+        return {"ok": False, "status": 422, "reason": "a new target is required"}
     try:
         path, entry, digest = lib.read(slug)
     except FileNotFoundError as e:
-        return {"ok": False, "reason": str(e)}
+        return {"ok": False, "status": 404, "reason": str(e)}
     except (OSError, ValueError) as e:
-        return {"ok": False, "reason": f"{slug}: {e}"}
+        return {"ok": False, "status": 500, "reason": f"{slug}: {e}"}
     if entry.target == new_target:
-        return {"ok": False, "reason": f"{slug} is already spelled {new_target!r}"}
+        return {"ok": False, "status": 409, "reason": f"{slug} is already spelled {new_target!r}"}
 
     forms = spellings(entry)
     merged, new_digest = patch(path, expect=digest, force=True, target=new_target)

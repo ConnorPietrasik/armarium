@@ -6,7 +6,7 @@ PY_BOOT := python3
 ENV_FILE := $(if $(ARMARIUM_ENV_FILE),$(ARMARIUM_ENV_FILE),.env)
 ENV_LOAD := if [ -f $(ENV_FILE) ]; then while IFS= read -r line; do case "$$line" in [A-Za-z_]*) n=$${line%%=*}; v=$$(printf '%s' "$$line" | cut -s -d= -f2-); export "$$n=$$v" ;; esac; done < $(ENV_FILE); fi
 
-.PHONY: venv check test test-live lint format guest sync update doctor doctor-local deploy compose image up down ps logs blocklist
+.PHONY: venv check test test-live lint format openapi guest sync update doctor doctor-local deploy compose image up down ps logs blocklist
 
 $(VENV_STAMP): pyproject.toml
 	$(PY_BOOT) -m venv .venv
@@ -30,11 +30,19 @@ lock: venv
 
 check: venv
 	$(PY) test/check_contract.py
+	$(PY) test/export_openapi.py --check
+
+## the HTTP contract for client codegen: the app built over an in-memory DB, so the
+## schema comes from the route annotations with no guest, no state and no .env.
+## Committed — the diff of this file is the review surface for an API change, and
+## `make check` fails while it is stale.
+openapi: venv
+	$(PY) test/export_openapi.py
 
 test: venv check
 	$(PY) -m pytest test/unit test/mocks_test -v
 
-integration: venv
+integration: venv check
 	$(PY) -m pytest test/integration -v
 
 test-live: venv

@@ -9,6 +9,7 @@ import time
 import pytest
 import uvicorn
 
+from app import jobs, repo
 from app.api.security import EdgeGuard
 from app.api.submit import create_submit_app
 from app.api.ui import create_ui_app
@@ -89,3 +90,48 @@ def vm(site, tmp_path):
 
     with MockVM(site=site, token="vm-token", state_dir=tmp_path / "vm") as machine:
         yield machine
+
+
+@pytest.fixture
+def seeded(db, store, novel, chapter, router, monkeypatch):
+    """A novel with one final chapter, its translation, one decided name, a queued job, events."""
+    from app.env import Config
+    from app.library import index as lib_index
+    from app.library.entries import Entry, write
+    from app.library.layout import for_novel
+
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
+    db.set_setting("provider", {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"})
+    novel_id, chapter_id = chapter
+    revision_id = int(repo.get_chapter(db, chapter_id)["current_revision"])
+    _digest, target = store.put_text("translations", novel_id, "Xizhi looked up.\n")
+    translation_id = repo.add_translation(
+        db,
+        chapter_id,
+        revision_id,
+        model="radiance",
+        prompt_version="agent:000000000000",
+        target_path=target,
+        completeness_ratio=1.0,
+    )
+    repo.set_translation_tokens(db, translation_id, 120, 60)
+    repo.set_translation_status(db, translation_id, "final", {"verdict": "clean", "findings": []})
+    repo.set_current_translation(db, chapter_id, translation_id)
+    repo.set_chapter_state(db, chapter_id, "final")
+    repo.set_novel_state(db, novel_id, "translating")
+    db.event("translate", "chapter 1 final via radiance", novel_id, chapter_id)
+
+    lib = for_novel(Config(db_path=str(db.path), store_root=str(store.root)), novel_id, title="例书")
+    lib.ensure()
+    entry = Entry(term="西稚", target="Xizhi", gender="female", locked=("target",))
+    digest = write(lib.entry_path(entry.slug), entry)
+    lib_index.sync(db, novel_id, entry, digest=digest, path=str(lib.entry_path(entry.slug)))
+
+    jobs.enqueue(db, "translate", novel_id=novel_id, chapter_id=chapter_id)
+    return {
+        "novel_id": novel_id,
+        "chapter_id": chapter_id,
+        "translation_id": int(translation_id),
+        "store": store,
+        "db": db,
+    }

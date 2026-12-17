@@ -19,7 +19,7 @@ create table if not exists novels (
   title text, author text, synopsis text,
   status text,                                  -- the site's own words: 已完结 / 连载中
   complete integer not null default 0,          -- derived: completed novels are never re-polled
-  state text not null default 'queued',        -- queued|probing|scraping|translating|up-to-date|paused|blocked
+  state text not null default 'queued',        -- queued|probing|scraping|translating|up-to-date|paused|blocked|drafting
   progress text,                                -- human-readable stage summary
   created_at real not null,
   last_poll real,

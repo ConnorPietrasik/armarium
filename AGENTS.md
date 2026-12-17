@@ -4,6 +4,7 @@ Before you claim that a change is "done", make sure it works. `make check` `make
 # Commands
 `make venv` - create .venv virtual env and install Armarium + dev dependencies
 `make check` - run contract gates
+`make openapi` - write `openapi.json`, the HTTP contract of the UI listener for client codegen; `make check` fails while it is stale
 `make test` - run unit and mock tests - no network, VM, model or server needed
 `make integration` - run integration tests - no network, VM, model or server needed
 `make lint` - lint the code
@@ -24,6 +25,9 @@ Before you claim that a change is "done", make sure it works. `make check` `make
 5. All tests in this repo are offline by default: none of them except for the ones in test/live should access network (and even those will be skipped if not ARMARIUM_LIVE=1 is set). The mocks (test/mocks) are used to test both the mocks themselves and to run the app with mock data. If a mock is lying fix it (there is a test for the mocks themselves in test/mocks_test).
 6. No capability caps in the translation path.
 7. This is not deployed yet; no backwards compatibility as that's pure dead code.
+
+# The API contract
+The models in `app/api/models.py` (what a route answers) and `app/api/bodies.py` (what it takes) describe and never enforce: a route documents its body through `responds()` and its request through `json_body()`, and never through `response_model` or a model-typed parameter. A model on either path would drop a key nobody enumerated and turn an odd reading into a 500 on a novel that did nothing wrong.
 
 # Comments / Docs 
 - Comments / docs must be brief and only where necessary. 

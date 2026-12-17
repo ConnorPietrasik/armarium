@@ -467,7 +467,7 @@ def check_ui_api_wiring(rep: Report) -> None:
     SEGMENT = "__segment__"
     routes: set[str] = set()
     for path in sorted((ROOT / "app" / "api").glob("*.py")):
-        for _, template in re.findall(r'@(?:app|router)\.(get|post|put|delete)\("([^"]+)"', path.read_text(encoding="utf-8")):
+        for _, template in re.findall(r'@(?:app|router)\.(get|post|put|delete)\(\s*"([^"]+)"', path.read_text(encoding="utf-8")):
             if ":path" in template:
                 continue
             routes.add(template)

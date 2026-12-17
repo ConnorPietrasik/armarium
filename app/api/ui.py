@@ -8,15 +8,61 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from adapters import REGISTRY
 from adapters.registry import sha256
 from app import adapter_loop, adapters_runtime, jobs, purge, repo, scrape_contract
 from app import worker as worker_mod
+from app.api.bodies import (
+    ArchiveBody,
+    CastCreateBody,
+    CastEditBody,
+    CastRenameBody,
+    CastTextBody,
+    NovelBody,
+    QuarantineBody,
+    SettingsBody,
+)
+from app.api.contract import REFUSALS, Contract, json_body, plain, responds, sse, surface_tags
+from app.api.models import (
+    Adapters,
+    Archived,
+    CastCreated,
+    CastEdited,
+    CastEntry,
+    CastLibrary,
+    CastRebuilt,
+    CastRenamed,
+    CastText,
+    Chapter,
+    ChapterRuns,
+    Current,
+    DoctorReport,
+    Event,
+    Health,
+    Names,
+    Note,
+    Novel,
+    NovelAdded,
+    NovelRow,
+    Ok,
+    Preflight,
+    ProbeFailed,
+    Purged,
+    Quarantined,
+    Queue,
+    Resumed,
+    Retried,
+    Seen,
+    Settings,
+    Space,
+)
 from app.api.security import EdgeGuard, GuardError
 from app.db import DB
 from app.env import Config
@@ -24,7 +70,7 @@ from app.library import entries as cast_entries
 from app.library import index as lib_index
 from app.library import reconcile as library_reconcile
 from app.library import rename as library_rename
-from app.library.layout import Library, LibraryPath, root_beside
+from app.library.layout import Library, root_beside
 from app.library.layout import at as library_at
 from app.llm import LLM, Provider
 from app.pipeline import anomaly
@@ -35,6 +81,40 @@ from app.vm_client import VMClient, VMError
 
 LIBRARY_TEXT_FILES = ("style.md", "open-questions.md")
 ARTIFACT_MAX_CHARS = 400_000
+
+#: What the text/plain bodies carry. Every readable byte here leaves as text and no
+#: schema says more than that, so the description is where a client learns what it is
+#: holding and how much of it there can be.
+TRANSLATION_BODY = "The candidate's English text, exactly as stored: the file the reviewer looked at."
+CHAPTER_RAW_BODY = (
+    "The chapter's own scraped bytes, decoded lossily and served as text: the one screen "
+    "that shows what the site sent, never rendered as HTML. A chapter that came out of a "
+    "bulk download kept no page of its own, and is a 404."
+)
+ADAPTER_SOURCE_BODY = (
+    "The adapter's stored source, verbatim — Python, read as text. Capped at "
+    f"{ARTIFACT_MAX_CHARS} characters, with what was cut named at the end."
+)
+RUN_ARTIFACT_BODY = (
+    "One file a run left in the store, as text: `job.json` (what was dispatched), "
+    "`events.jsonl` (the agent's own tool calls, retries and usage), or a file the run "
+    f"returned. Capped at the same {ARTIFACT_MAX_CHARS} characters."
+)
+STREAM_BODY = (
+    "Server-sent events: `retry: 3000`, then the 20 newest events, then every newer one "
+    "as it is written, until `until_s` seconds have passed (clamped to an hour). Each "
+    "frame is `data: ` and one event row as JSON — the same shape `/api/events` returns."
+)
+
+#: The two refusals that do not answer `{"error": …}`. The preflight answers the same
+#: body it answers on success with its 409, because the reason the model is missing IS
+#: the answer; and adding a novel answers the probe's own failure with the id it
+#: recorded, because the URL is on the shelf either way.
+PREFLIGHT_REFUSAL = "The configured model is not loaded here: the same body, `ok` false, and `reason` naming what is missing."
+PROBE_FAILED = {
+    502: {"model": ProbeFailed, "description": REFUSALS[502]},
+    503: {"model": ProbeFailed, "description": REFUSALS[503]},
+}
 
 
 def _inside_store(root: Path, path: str) -> bool:
@@ -121,7 +201,20 @@ def create_ui_app(
     library_root: str = "",
     loop_counts: dict[str, int] | None = None,
 ) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, title="armarium")
+    app = Contract(
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        title="armarium",
+        description=(
+            "The UI listener. Every route re-checks the edge credential Traefik's middleware injects "
+            "(`x-armarium-edge-key`) and that `Remote-Groups` carries an allowed group; there is no "
+            "session and no login here, and /healthz is the only route that answers without one. The "
+            "machine submit listener is the second port — never routed, a machine token in both "
+            "directions — and is not part of this document."
+        ),
+        openapi_tags=surface_tags(),
+    )
     library_base = Path(library_root) if library_root.strip() else root_beside(store.root)
     cfg = Config.from_env()
     expect = loop_counts if loop_counts is not None else cfg.loop_counts()
@@ -175,14 +268,18 @@ def create_ui_app(
             return JSONResponse({"error": e.reason}, status_code=e.status)
         return await call_next(request)
 
-    @app.get("/healthz")
+    @app.get("/healthz", **responds(Health, gated=False, parses=False))
     async def healthz():
+        """Liveness: the store's free gigabytes and how fresh the queue is, for a healthcheck that has no edge credential."""
         return {"ok": True, "store_free_gb": store.free_space_gb(), **worker_state()}
 
     # --- library ----------------------------------------------------------
 
-    @app.get("/api/novels")
-    async def novels(archived: str = "no"):
+    @app.get("/api/novels", **responds(list[NovelRow], parses=False))
+    async def novels(
+        archived: str = Query("no", description="`1|true|yes|only` lists the shelf that was taken off it; anything else the live one."),
+    ):
+        """The shelf: every novel, newest first, each with its progress counts and the badge the reader reads."""
         want = str(archived or "").strip().lower() in ("1", "true", "yes", "only")
         rows = db.conn.execute("select * from novels where archived = ? order by id desc", (1 if want else 0,)).fetchall()
         return [
@@ -195,8 +292,9 @@ def create_ui_app(
             for r in rows
         ]
 
-    @app.get("/api/novels/{novel_id}")
+    @app.get("/api/novels/{novel_id}", **responds(Novel, refuses=(404,)))
     async def novel(novel_id: int):
+        """One novel whole: its chapters in reading order and its own recent events."""
         row = repo.get_novel(db, novel_id)
         if row is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
@@ -209,14 +307,14 @@ def create_ui_app(
             "events": [dict(e) for e in db.recent_events(50, novel_id)],
         }
 
-    @app.post("/api/novels")
+    @app.post("/api/novels", openapi_extra=json_body(NovelBody), **responds(NovelAdded, refuses=(409,), also=PROBE_FAILED))
     def add_novel(payload: dict):
+        """Record a URL and, when the guest is configured, probe it. A host no adapter claims is queued as a draft, and the novel is on the shelf whichever way the probe goes."""
 
-        body = payload if isinstance(payload, dict) else {}
-        url = str(body.get("url") or "").strip()
+        url = str(payload.get("url") or "").strip()
         if not url:
             return JSONResponse({"error": "url required"}, status_code=422)
-        adapter_id = str(body.get("adapter_id") or "").strip() or None
+        adapter_id = str(payload.get("adapter_id") or "").strip() or None
         host = (urlparse(url).hostname or "").strip().lower()
         if adapter_id is not None:
             named = repo.adapter_row(db, adapter_id)
@@ -252,7 +350,7 @@ def create_ui_app(
         # Before the probe upserts anything: a re-added URL is the same novel, and re-scraping it
         # would re-translate a book that is already done.
         had_chapters = repo.novel_progress(db, novel_id)["total"] > 0
-        if vm is not None and body.get("dispatch", True):
+        if vm is not None and payload.get("dispatch", True):
             try:
                 probe = vm.probe(url, adapter_id)
             except VMError as e:
@@ -301,7 +399,7 @@ def create_ui_app(
             }
         return {"novel_id": novel_id, "probe": None, "note": "no VM configured: recorded, not probed"}
 
-    @app.get("/api/adapters")
+    @app.get("/api/adapters", **responds(Adapters, parses=False))
     def adapters():
         """Every site this system can read: the one adapter it runs for it, and what holds it."""
         loaded = {str(k): str(v) for k, v in REGISTRY.digests().items()}
@@ -327,7 +425,9 @@ def create_ui_app(
             )
         return {"adapters": out, "loaded": sorted(loaded)}
 
-    @app.get("/api/adapters/{site_id}/source", response_class=PlainTextResponse)
+    @app.get(
+        "/api/adapters/{site_id}/source", response_class=PlainTextResponse, **plain(ADAPTER_SOURCE_BODY, refuses=(404, 410), parses=False)
+    )
     def adapter_source(site_id: str):
         """The adapter's stored source. text/plain, like every other byte this system shows."""
         row = repo.adapter_row(db, site_id)
@@ -339,18 +439,21 @@ def create_ui_app(
         try:
             text = store.read_text(path)
         except (OSError, ValueError) as e:
-            return PlainTextResponse(f"{path}: {e}", status_code=500)
+            return JSONResponse({"error": f"{path}: {e}"}, status_code=500)
         if len(text) > ARTIFACT_MAX_CHARS:
             text = text[:ARTIFACT_MAX_CHARS] + f"\n\n[... {len(text) - ARTIFACT_MAX_CHARS} characters not shown]"
         return PlainTextResponse(text)
 
-    @app.post("/api/adapters/{site_id}/quarantine")
+    @app.post(
+        "/api/adapters/{site_id}/quarantine",
+        openapi_extra=json_body(QuarantineBody, required=False),
+        **responds(Quarantined, refuses=(404,)),
+    )
     def adapter_quarantine(site_id: str, payload: dict | None = None):
         """Take it out of service. The guest keeps its copy; nothing is dispatched for the site again."""
-        body = payload if isinstance(payload, dict) else {}
         if repo.adapter_row(db, site_id) is None:
             return JSONResponse({"error": f"{site_id} has no adapter installed"}, status_code=404)
-        out = adapters_runtime.quarantine(db, site_id, str(body.get("reason") or "").strip() or "no reason given")
+        out = adapters_runtime.quarantine(db, site_id, str((payload or {}).get("reason") or "").strip() or "no reason given")
         _reload_adapters()
         return {
             **out,
@@ -359,8 +462,9 @@ def create_ui_app(
 
     # --- chapters / reading ----------------------------------------------
 
-    @app.get("/api/chapters/{chapter_id}")
+    @app.get("/api/chapters/{chapter_id}", **responds(Chapter, refuses=(404,)))
     async def chapter(chapter_id: int):
+        """One chapter with its current source revision and, once there is one, its current translation, the names pinned in it, the findings and every candidate before it."""
         row = repo.get_chapter(db, chapter_id)
         if row is None:
             return JSONResponse({"error": "no such chapter"}, status_code=404)
@@ -382,8 +486,9 @@ def create_ui_app(
             ]
         return out
 
-    @app.get("/api/chapters/{chapter_id}/runs")
+    @app.get("/api/chapters/{chapter_id}/runs", **responds(ChapterRuns, refuses=(404,)))
     def chapter_runs(chapter_id: int):
+        """Every agent run for this chapter, each with the files it left in the store."""
         if repo.get_chapter(db, chapter_id) is None:
             return JSONResponse({"error": "no such chapter"}, status_code=404)
         runs = repo.chapter_agent_runs(db, chapter_id)
@@ -391,8 +496,9 @@ def create_ui_app(
             r["artifacts"] = _run_artifacts(r, store.root)
         return {"chapter_id": chapter_id, "runs": runs}
 
-    @app.get("/api/agent-runs/{job_id}/artifact", response_class=PlainTextResponse)
-    def agent_run_artifact(job_id: str, name: str):
+    @app.get("/api/agent-runs/{job_id}/artifact", response_class=PlainTextResponse, **plain(RUN_ARTIFACT_BODY, refuses=(404, 410)))
+    def agent_run_artifact(job_id: str, name: str = Query(description="job.json, events.jsonl, or a file the run returned")):
+        """One file a run left, as text. A run with no such file is a 404; one the store no longer holds is a 410."""
         run = repo.get_agent_run(db, job_id)
         if run is None:
             return PlainTextResponse("no such run", status_code=404)
@@ -408,12 +514,12 @@ def create_ui_app(
         try:
             text = store.read_text(wanted["path"])
         except OSError as e:
-            return PlainTextResponse(f"{wanted['path']}: {e}", status_code=500)
+            return JSONResponse({"error": f"{wanted['path']}: {e}"}, status_code=500)
         if len(text) > ARTIFACT_MAX_CHARS:
             text = text[:ARTIFACT_MAX_CHARS] + f"\n\n[... {len(text) - ARTIFACT_MAX_CHARS} characters not shown]"
         return PlainTextResponse(text)
 
-    @app.get("/api/translations/{translation_id}/names")
+    @app.get("/api/translations/{translation_id}/names", **responds(Names, refuses=(404,)))
     def translation_names(translation_id: int):
         """The pinned names in this candidate, so the reading view can mark them up."""
         t = repo.get_translation(db, translation_id)
@@ -426,15 +532,17 @@ def create_ui_app(
         text = store.read_text(str(t["target_path"]))
         return {"names": lib_index.annotations(db, novel_id, text)}
 
-    @app.get("/api/translations/{translation_id}", response_class=PlainTextResponse)
+    @app.get("/api/translations/{translation_id}", response_class=PlainTextResponse, **plain(TRANSLATION_BODY, refuses=(404,)))
     async def translation_text(translation_id: int):
+        """The candidate's English text, exactly as stored — the file the reviewer looked at."""
         t = repo.get_translation(db, translation_id)
         if t is None:
             return PlainTextResponse("no such translation", status_code=404)
         return PlainTextResponse(store.text_of(t["target_path"]))
 
-    @app.post("/api/translations/{translation_id}/current")
+    @app.post("/api/translations/{translation_id}/current", **responds(Current, refuses=(404,)))
     async def make_current(translation_id: int):
+        """Promote one candidate to the chapter's current translation; `previous` is the id it displaced."""
         t = repo.get_translation(db, translation_id)
         if t is None:
             return JSONResponse({"error": "no such translation"}, status_code=404)
@@ -449,7 +557,7 @@ def create_ui_app(
         )
         return {"ok": True, "previous": previous}
 
-    @app.get("/api/chapters/{chapter_id}/raw", response_class=PlainTextResponse)
+    @app.get("/api/chapters/{chapter_id}/raw", response_class=PlainTextResponse, **plain(CHAPTER_RAW_BODY, refuses=(404,)))
     async def chapter_raw(chapter_id: int):
         """The one screen that shows scraped bytes: text/plain, never rendered."""
         row = repo.get_chapter(db, chapter_id)
@@ -461,11 +569,12 @@ def create_ui_app(
         try:
             data = store.read_bytes(rev["raw_html_path"], gzipped=rev["raw_html_path"].endswith(".gz"))
         except OSError as e:
-            return PlainTextResponse(f"unreadable: {e}", status_code=500)
+            return JSONResponse({"error": f"unreadable: {e}"}, status_code=500)
         return PlainTextResponse(data.decode("utf-8", "replace"))
 
-    @app.get("/api/novels/{novel_id}/notes")
+    @app.get("/api/novels/{novel_id}/notes", **responds(list[Note]))
     async def cultural_notes(novel_id: int):
+        """Every annotation in the novel, in reading order — the cultural-notes screen."""
         rows = db.conn.execute(
             "select a.kind, a.span_start, a.note, c.number chapter, t.id translation_id from annotations a "
             "join translations t on t.id = a.translation_id join chapters c on c.id = t.chapter_id "
@@ -476,8 +585,9 @@ def create_ui_app(
 
     # --- operations -------------------------------------------------------
 
-    @app.get("/api/queue")
-    async def queue(state: str | None = None):
+    @app.get("/api/queue", **responds(Queue, parses=False))
+    async def queue(state: str | None = Query(None, description="`ready|claimed|done|failed|parked`; nothing narrows it.")):
+        """The queue and the site ledger: what is waiting, what was last asked of each site, and how fresh the loops are."""
         return {
             "counts": jobs.counts(db),
             "jobs": [dict(r) for r in jobs.queue(db, 200, state)],
@@ -489,8 +599,9 @@ def create_ui_app(
             **worker_state(),
         }
 
-    @app.post("/api/chapters/{chapter_id}/retry")
+    @app.post("/api/chapters/{chapter_id}/retry", **responds(Retried, refuses=(404,)))
     async def retry(chapter_id: int):
+        """Put the chapter back to `extracted` and queue a translate job for it."""
         row = repo.get_chapter(db, chapter_id)
         if row is None:
             return JSONResponse({"error": "no such chapter"}, status_code=404)
@@ -498,18 +609,24 @@ def create_ui_app(
         jobs.enqueue(db, "translate", novel_id=row["novel_id"], chapter_id=chapter_id)
         return {"ok": True}
 
-    @app.post("/api/novels/{novel_id}/resume")
+    @app.post("/api/novels/{novel_id}/resume", **responds(Resumed, refuses=(404,)))
     async def resume(novel_id: int):
+        """Re-queue this novel's failed jobs and set it scraping again."""
+        if repo.get_novel(db, novel_id) is None:
+            return JSONResponse({"error": "no such novel"}, status_code=404)
         repo.set_novel_state(db, novel_id, "scraping")
         n = jobs.requeue_failed(db, novel_id=novel_id)
         db.event("resume", f"re-queued {n} job(s)", novel_id=novel_id)
         return {"ok": True, "requeued": n}
 
-    @app.post("/api/novels/{novel_id}/archive")
+    @app.post(
+        "/api/novels/{novel_id}/archive",
+        openapi_extra=json_body(ArchiveBody, required=False),
+        **responds(Archived, refuses=(404,)),
+    )
     async def archive(novel_id: int, payload: dict | None = None):
         """Take it off the shelf. A flag, three consequences, and nothing deleted."""
-        body = payload if isinstance(payload, dict) else {}
-        want = bool(body.get("archived", True))
+        want = bool((payload or {}).get("archived", True))
         if not repo.set_novel_archived(db, novel_id, want):
             return JSONResponse({"error": "no such novel"}, status_code=404)
         if want:
@@ -525,14 +642,15 @@ def create_ui_app(
         row = repo.get_novel(db, novel_id)
         return {"ok": True, "archived": int(row["archived"] or 0), "jobs": parked}
 
-    @app.get("/api/novels/{novel_id}/space")
+    @app.get("/api/novels/{novel_id}/space", **responds(Space, refuses=(404,)))
     def space(novel_id: int):
+        """What purging this novel would reclaim, for a confirmation dialog that means something."""
         try:
             return purge.space(db, store, novel_id, library_base=library_base)
         except purge.PurgeError as e:
             return JSONResponse({"error": e.message}, status_code=e.status)
 
-    @app.delete("/api/novels/{novel_id}")
+    @app.delete("/api/novels/{novel_id}", **responds(Purged, refuses=(404, 409)))
     def purge_route(novel_id: int):
         """The one route that destroys stored bytes, and the reason `app/purge.py` exists."""
         try:
@@ -541,12 +659,15 @@ def create_ui_app(
             return JSONResponse({"error": e.message}, status_code=e.status)
         return out.as_dict()
 
-    @app.post("/api/novels/{novel_id}/read/{number}")
+    @app.post("/api/novels/{novel_id}/read/{number}", **responds(Ok, refuses=(404,)))
     async def reading_position(novel_id: int, number: int):
+        """Where the reader is, which is what queue priority is read from."""
+        if repo.get_novel(db, novel_id) is None:
+            return JSONResponse({"error": "no such novel"}, status_code=404)
         db.write("update novels set last_read_number = ? where id = ?", (number, novel_id))
         return {"ok": True}
 
-    @app.post("/api/novels/{novel_id}/seen")
+    @app.post("/api/novels/{novel_id}/seen", **responds(Seen, refuses=(404,)))
     async def seen(novel_id: int):
         """Opening a novel is looking at its shelf: the badge counts what arrived after this."""
         if repo.get_novel(db, novel_id) is None:
@@ -555,8 +676,9 @@ def create_ui_app(
 
     # --- the markdown library ---------------------------------------------
 
-    @app.get("/api/novels/{novel_id}/library")
+    @app.get("/api/novels/{novel_id}/library", **responds(CastLibrary, refuses=(404,)))
     def library_view(novel_id: int):
+        """The novel's markdown library: every entry, the two files that are not one entry each, and the vocabularies the screens pick from."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
@@ -594,8 +716,9 @@ def create_ui_app(
             "open_questions": (lib.questions_path.read_text(encoding="utf-8") if lib.questions_path.exists() else ""),
         }
 
-    @app.post("/api/novels/{novel_id}/library/rebuild")
+    @app.post("/api/novels/{novel_id}/library/rebuild", **responds(CastRebuilt, refuses=(404,)))
     def library_rebuild_index(novel_id: int):
+        """Rebuild the index from the cast files: what is on disk is what the chapter looks up."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
@@ -603,9 +726,9 @@ def create_ui_app(
         db.event("library", f"index rebuilt: {out['entries']} entries from {out['path']}", novel_id)
         return out
 
-    @app.post("/api/novels/{novel_id}/library/rename")
+    @app.post("/api/novels/{novel_id}/library/rename", openapi_extra=json_body(CastRenameBody), **responds(CastRenamed, refuses=(404, 409)))
     def library_name_rename(novel_id: int, body: dict):
-        """ "I hate this name": change the spelling and carry it through the book."""
+        """Change the spelling and carry it through the book."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
@@ -614,16 +737,19 @@ def create_ui_app(
             return JSONResponse({"error": "slug and target required"}, status_code=422)
         out = library_rename.rename_target(db, store, lib, slug, target, requeue=bool(body.get("requeue", True)))
         if not out.get("ok"):
-            return JSONResponse({"error": out.get("reason") or "rename failed"}, status_code=409)
+            return JSONResponse({"error": out.get("reason") or "rename failed"}, status_code=int(out.get("status") or 409))
         return out
 
-    @app.put("/api/novels/{novel_id}/library/text")
+    @app.put("/api/novels/{novel_id}/library/text", openapi_extra=json_body(CastTextBody), **responds(CastText, refuses=(400, 404)))
     def library_text_edit(novel_id: int, body: dict):
         """style.md and open-questions.md, the two library files that are not one entry each."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
-        name = str(body.get("name") or "")
+        name = body.get("name")
+        if name is None:
+            return JSONResponse({"error": "a name is required"}, status_code=422)
+        name = str(name)
         if name not in LIBRARY_TEXT_FILES:
             return JSONResponse(
                 {
@@ -634,15 +760,14 @@ def create_ui_app(
             )
         try:
             lib.write_text(name, str(body.get("text") or ""))
-        except LibraryPath as e:
-            return JSONResponse({"error": str(e)}, status_code=400)
         except OSError as e:
             return JSONResponse({"error": str(e)}, status_code=500)
         db.event("library", f"{name} edited", novel_id)
         return {"ok": True, "path": name}
 
-    @app.post("/api/novels/{novel_id}/library")
+    @app.post("/api/novels/{novel_id}/library", openapi_extra=json_body(CastCreateBody), **responds(CastCreated, refuses=(404, 409)))
     def library_create(novel_id: int, body: dict):
+        """Add one cast entry. A name another entry already owns is a 409, not a second file."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
@@ -679,8 +804,9 @@ def create_ui_app(
         db.event("library", f"entry added: {entry.term} → {entry.target or '?'}", novel_id)
         return {"ok": True, "slug": entry.slug, "sha256": digest}
 
-    @app.get("/api/novels/{novel_id}/library/{slug}")
+    @app.get("/api/novels/{novel_id}/library/{slug}", **responds(CastEntry, refuses=(404,)))
     def library_entry_view(novel_id: int, slug: str):
+        """One entry whole: its body split by section, the front matter this file does not know, and the vocabulary to edit it."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
@@ -689,7 +815,7 @@ def create_ui_app(
         except FileNotFoundError as e:
             return JSONResponse({"error": str(e)}, status_code=404)
         except (OSError, ValueError) as e:
-            return JSONResponse({"error": f"{slug}: {e}"}, status_code=422)
+            return JSONResponse({"error": f"{slug}: {e}"}, status_code=500)
         row = lib_index.get(db, novel_id, entry.slug)
         return {
             "slug": entry.slug,
@@ -716,8 +842,9 @@ def create_ui_app(
             "sha256": digest,
         }
 
-    @app.put("/api/novels/{novel_id}/library/{slug}")
+    @app.put("/api/novels/{novel_id}/library/{slug}", openapi_extra=json_body(CastEditBody), **responds(CastEdited, refuses=(404, 409)))
     def library_entry_edit(novel_id: int, slug: str, body: dict):
+        """Edit one entry, `expect` naming the digest it was written against. A field a human has decided is not overwritten: that is the unlock's business."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
@@ -726,7 +853,7 @@ def create_ui_app(
         except FileNotFoundError as e:
             return JSONResponse({"error": str(e)}, status_code=404)
         except (OSError, ValueError) as e:
-            return JSONResponse({"error": f"{slug}: {e}"}, status_code=422)
+            return JSONResponse({"error": f"{slug}: {e}"}, status_code=500)
         changes: dict = {}
         for key in ("target", "literal", "kind", "gender", "role", "body"):
             if key in body:
@@ -761,6 +888,8 @@ def create_ui_app(
             )
         if "slots" in body and not isinstance(body["slots"], dict):
             return JSONResponse({"error": "slots must be an object of section: text"}, status_code=422)
+        if "locked" in body and not isinstance(body["locked"], list | None):
+            return JSONResponse({"error": "locked must be a list of fields, or null"}, status_code=422)
         if "locked" in body:
             changes["locked"] = body["locked"]
         else:
@@ -800,8 +929,9 @@ def create_ui_app(
         "quiet_window",
     )
 
-    @app.get("/api/settings")
+    @app.get("/api/settings", **responds(Settings, parses=False))
     async def settings():
+        """The settings the screen shows, and the last preflight's result."""
         provider = dict(db.setting("provider") or {})
         return {
             "provider": provider,
@@ -813,24 +943,31 @@ def create_ui_app(
             "preflight": db.setting("preflight"),
         }
 
-    @app.put("/api/settings")
+    @app.put("/api/settings", openapi_extra=json_body(SettingsBody), **responds(Ok, refuses=(400,), parses=False))
     async def put_settings(request: Request):
-        body = await request.json()
-        if "quiet_window" in body:
+        """Write back the settings the screen shows. A key this app does not have is ignored; a `quiet_window` it would not use is a 400."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "the body must be a JSON object"}, status_code=400)
+        if body.get("quiet_window") is not None:
             bad = quiet_rejected(body["quiet_window"])
             if bad:
                 return JSONResponse({"error": "; ".join(bad)}, status_code=400)
-        for key in _SETTINGS_KEYS:
-            if key in body:
-                db.set_setting(key, body[key])
-        db.event(
-            "settings",
-            f"updated: {', '.join(sorted(k for k in body if k in _SETTINGS_KEYS))}",
-        )
+        changed = sorted(k for k in body if k in _SETTINGS_KEYS)
+        for key in changed:
+            db.set_setting(key, body[key])
+        if changed:
+            db.event("settings", f"updated: {', '.join(changed)}")
         return {"ok": True}
 
-    @app.post("/api/settings/preflight")
+    @app.post(
+        "/api/settings/preflight", **responds(Preflight, parses=False, also={409: {"model": Preflight, "description": PREFLIGHT_REFUSAL}})
+    )
     def preflight():
+        """Ask the configured model for a token: the answer when it is not loaded is the same body, refused with a 409."""
         provider = Provider.from_settings(db.setting("provider") or {})
         llm = LLM(provider)
         res = llm.preflight()
@@ -838,18 +975,24 @@ def create_ui_app(
         db.event("preflight", res.reason)
         return JSONResponse(res.as_dict(), status_code=200 if res.ok else 409)
 
-    @app.get("/api/doctor")
+    @app.get("/api/doctor", **responds(DoctorReport, parses=False))
     def doctor():
+        """The doctor, run here: the findings it prints on the command line, for the panel."""
         from app.doctor import run as run_doctor
 
         return run_doctor(Config.from_env(), local=True, vm=vm, db=db, store=store).as_dict()
 
-    @app.get("/api/events")
-    async def events(limit: int = 50, novel_id: int | None = None):
+    @app.get("/api/events", **responds(list[Event]))
+    async def events(
+        limit: int = Query(50, description="how many events, newest first"),
+        novel_id: int | None = Query(None, description="one novel's events only"),
+    ):
+        """The event log, newest first — the panel's activity feed and the stream's history in one shape."""
         return [dict(r) for r in db.recent_events(limit, novel_id)]
 
-    @app.get("/api/stream")
+    @app.get("/api/stream", response_class=StreamingResponse, **sse("text/event-stream", STREAM_BODY))
     async def stream(request: Request, until_s: float = 300.0):
+        """The event log as it happens: the newest events, then every newer one as it is written."""
         until_s = max(0.2, min(until_s, 3600.0))
 
         async def gen():
@@ -872,6 +1015,17 @@ def create_ui_app(
             media_type="text/event-stream",
             headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
         )
+
+    @app.exception_handler(RequestValidationError)
+    async def unusable_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI's own 422 answers `detail`; this app answers one error shape everywhere.
+        why = "; ".join(str(e.get("msg") or "unusable") for e in exc.errors()[:3])
+        return JSONResponse({"error": f"the request is unusable: {why}"}, status_code=422)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def refused(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        # A 405 is answered by the router, before any route or its contract: same body as every other refusal.
+        return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code, headers=getattr(exc, "headers", None))
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception):
