@@ -281,7 +281,6 @@ class _NeedsBrowser:
     site_id = "shape_a"
     adapter_version = "1.0.0"
     needs_browser = True
-    user_agent = "UA/1"
     hosts = ("shape-a.example",)
 
     def probe(self, fetch, url):
@@ -488,3 +487,29 @@ def test_a_probe_is_charged_to_the_pacer_so_the_next_ask_is_scheduled_past_it(db
     asked = [d for d, st in paced.items() if st["requests"] > (before.get(d) or {}).get("requests", 0)]
     assert asked, f"the probe left no trace on the schedule: {paced}"
     assert all(paced[d]["next_allowed_at"] > paced[d]["last_request_at"] for d in asked), paced
+
+
+# --- the top-up: pages a draft named and the walk never found -------------------------
+
+SID = "7714"
+
+
+@pytest.fixture
+def split_site():
+    from test.mocks.site_server import SplitSite
+
+    with SplitSite() as s:
+        yield s
+
+
+def test_a_top_up_asks_the_real_guest_for_exactly_the_pages_named(split_site, agent, client):
+    """The wire half of the top-up. A guest that never saw the `extra` key would walk the directory
+    again, which is the walk that could not find the second piece in the first place."""
+    book = split_site.site.book_id
+    seed = split_site.url(f"/{book}/dir")
+    piece = split_site.url(f"/{book}/{SID}_1_2.html")
+    walked = client.fetch_pages(seed, limit=3)
+    assert [p["url"] for p in walked["pages"]] and all(p["url"] != piece for p in walked["pages"]), walked["pages"]
+    topped = client.fetch_pages(seed, extra=[piece], limit=3)
+    assert [p["url"] for p in topped["pages"]] == [piece], topped["pages"]
+    assert topped["pages"][0]["asked_for"] is True, topped["pages"][0]

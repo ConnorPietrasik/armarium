@@ -8,7 +8,7 @@ import threading
 import pytest
 
 from adapters.base import Blocked, Fetched, FetchError
-from app.fetch import HttpFetcher
+from app.fetch import DEFAULT_USER_AGENT, HttpFetcher
 from app.guest import browser as B
 from app.scrape_contract import collect_evidence
 from test.mocks.site_server import MockSite
@@ -42,13 +42,19 @@ class _FakeProc:
 class FakeBrowser:
     """Records what it was asked to render, and hands back a DOM."""
 
+    #: what this "browser" reports as its own user agent, for the http tier to wear
+    NATURAL_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
     def __init__(self, body: bytes = HTML) -> None:
         self.body = body
         self.asked: list[dict] = []
 
-    def render(self, url: str, *, site: str = "", user_agent: str = "") -> bytes:
-        self.asked.append({"url": url, "site": site, "user_agent": user_agent})
+    def render(self, url: str, *, site: str = "") -> bytes:
+        self.asked.append({"url": url, "site": site})
         return self.body
+
+    def user_agent(self) -> str:
+        return self.NATURAL_UA
 
 
 # --- what the fetcher asks for ----------------------------------------------
@@ -56,10 +62,10 @@ class FakeBrowser:
 
 def test_a_site_that_needs_a_browser_is_rendered_without_the_adapter_asking():
     box = FakeBrowser()
-    with HttpFetcher(browser=box, needs_browser=True, site="js_site", user_agent="UA/1") as f:
+    with HttpFetcher(browser=box, needs_browser=True, site="js_site") as f:
         out = f.fetch("https://js.example/read/1.html")
     assert out.via == "browser" and out.body == HTML
-    assert box.asked == [{"url": "https://js.example/read/1.html", "site": "js_site", "user_agent": "UA/1"}]
+    assert box.asked == [{"url": "https://js.example/read/1.html", "site": "js_site"}]
 
 
 def test_a_bulk_file_is_bytes_even_on_a_site_that_needs_a_browser(site: MockSite):
@@ -87,7 +93,7 @@ def test_a_render_that_brought_no_dom_says_what_the_browser_said():
     """A load failure exits 0 with an empty DOM; the reason lives on stderr, so it has to travel."""
 
     class Loud:
-        def render(self, url, *, site="", user_agent=""):
+        def render(self, url, *, site=""):
             raise FetchError(url, None, "chromium returned no DOM for the page: net::ERR_NAME_NOT_RESOLVED")
 
     with HttpFetcher(browser=Loud(), needs_browser=True) as f, pytest.raises(FetchError) as exc:
@@ -95,21 +101,37 @@ def test_a_render_that_brought_no_dom_says_what_the_browser_said():
     assert "ERR_NAME_NOT_RESOLVED" in str(exc.value)
 
 
-def test_the_browser_tier_carries_a_user_agent_and_drops_the_rest(site: MockSite):
-    """Every adapter in this repo fetches with headers, so a rendered page takes the one header it
-    can mean and lets chrome set the rest for itself."""
-    box = FakeBrowser()
-    with HttpFetcher(browser=box, needs_browser=True, user_agent="UA/2") as f:
-        out = f.fetch(site.url("/read/27965/2.html"), headers={"user-agent": "UA/1", "referer": "https://a.example/"})
-    assert out.via == "browser"
-    assert box.asked[0]["user_agent"] == "UA/1"
+def test_a_fetch_with_nothing_to_say_does_not_announce_a_client_library(site: MockSite):
+    """httpx's own default is the fingerprint of a script, and the wall in front of a novel site is
+    very often keyed on it: the evidence pass runs with no adapter, so it has no adapter's UA either.
+    """
+    with HttpFetcher() as f:
+        f.fetch(site.url("/read/27965/"))
+    ua = site.requests[-1]["ua"]
+    assert ua and "httpx" not in ua.lower(), f"the request said {ua!r}"
+    assert ua.startswith("Mozilla/"), ua
 
 
-def test_the_adapter_s_user_agent_reaches_the_renderer_without_an_adapter_asking():
-    box = FakeBrowser()
-    with HttpFetcher(browser=box, needs_browser=True, user_agent="UA/2") as f:
-        f.fetch("https://a.example/x", headers={"accept": "text/html"})
-    assert box.asked[0]["user_agent"] == "UA/2"
+def test_the_http_path_wears_the_browser_s_own_user_agent(site: MockSite):
+    """The http tier cannot send a browser's UA on its own, so it asks the browser on this box: the
+    same real, current UA the browser tier sends, instead of a pinned constant that ages.
+    """
+    with HttpFetcher(browser=FakeBrowser()) as f:
+        f.fetch(site.url("/read/27965/"))
+    assert site.requests[-1]["ua"] == FakeBrowser.NATURAL_UA
+    assert site.requests[-1]["uas"] == [FakeBrowser.NATURAL_UA], site.requests[-1]["uas"]
+
+
+def test_no_user_agent_this_ships_names_this_system():
+    """The point of a UA is to be an ordinary reader, and a product token in one is the loudest thing a
+    wall in front of a novel site can be keyed on. The one string this system sends on its own behalf —
+    the floor for a box with no browser to ask — is checked here; the browser tier wears the browser's
+    own version, which is current by construction.
+    """
+    for token in ("AppleWebKit/", "KHTML, like Gecko)", "Chrome/", "Safari/"):
+        assert token in DEFAULT_USER_AGENT, f"the floor UA is missing {token!r}: {DEFAULT_USER_AGENT!r}"
+    assert "Armarium" not in DEFAULT_USER_AGENT, "the floor UA names this system"
+    assert "httpx" not in DEFAULT_USER_AGENT.lower(), "the floor UA names a client library"
 
 
 # --- the evidence pass can bootstrap a site no adapter can read yet ----------
@@ -150,7 +172,7 @@ def test_a_box_whose_chromium_is_missing_is_not_asked_to_render():
     class NotInstalled:
         installed = False
 
-        def render(self, url, *, site="", user_agent=""):
+        def render(self, url, *, site=""):
             raise AssertionError("must not render")
 
     asked: list[bool] = []
@@ -174,7 +196,7 @@ def test_a_render_that_dies_during_evidence_travels_as_its_own_error():
     class Dies:
         installed = True
 
-        def render(self, url, *, site="", user_agent=""):
+        def render(self, url, *, site=""):
             raise B.NoBrowser("chromium exited 139")
 
     shell = b"<html><body><div id='c'></div></body></html>"
@@ -196,11 +218,11 @@ def test_a_render_that_dies_during_evidence_travels_as_its_own_error():
 
 def test_the_argv_is_a_real_browser_and_goes_through_the_proxy(tmp_path):
     box = B.Chromium(bin="chromium", proxy="http://127.0.0.1:8888", profiles=tmp_path / "profiles")
-    argv = box.argv(9333, site="a_example", user_agent="UA/1")
+    argv = box.argv(9333, site="a_example")
     assert argv[0] == "chromium" and argv[-1] == "about:blank", "the tier navigates itself, over CDP"
     assert "--proxy-server=http://127.0.0.1:8888" in argv, "egress is the proxy's gate, not chrome's"
     assert f"--user-data-dir={tmp_path / 'profiles' / 'a_example'}" in argv
-    assert "--user-agent=UA/1" in argv
+    assert not any(a.startswith("--user-agent") for a in argv), "the browser announces its own version; nothing overrides it"
     assert "--remote-debugging-port=9333" in argv and "--remote-debugging-address=127.0.0.1" in argv
     assert "--disable-blink-features=AutomationControlled" in argv, "attaching must not set navigator.webdriver"
 
@@ -366,6 +388,51 @@ def test_a_browser_that_never_opens_its_door_says_what_it_said(tmp_path, monkeyp
     assert "browser door" in str(exc.value)
 
 
+def test_the_browser_reports_the_user_agent_its_version_implies(tmp_path, monkeypatch):
+    """The http tier wears the box's real browser UA, read from the version the binary reports —
+    current by construction, and with no browser start spent just being asked.
+    """
+    monkeypatch.setattr(B.shutil, "which", lambda _n: "/usr/bin/chromium")
+    monkeypatch.setattr(B.subprocess, "run", lambda *a, **_k: subprocess.CompletedProcess(a[0], 0, b"Chromium 120.0.6099.109", b""))
+    box = B.Chromium(profiles=tmp_path / "p")
+    assert box.user_agent() == "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+
+def test_the_worn_user_agent_is_the_shape_a_real_browser_sends(tmp_path, monkeypatch):
+    """`--version` prints the build number and the UA has not carried one since Chrome 101: the major
+    and `.0.0.0`, the rest being a client hint. Copying the banner whole puts a four-part version in
+    a UA header, which is the thing a wall reads as a script — the opposite of wearing the browser's
+    own — and it stops the two tiers telling a site the same story.
+    """
+    monkeypatch.setattr(B.shutil, "which", lambda _n: "/usr/bin/chromium")
+    monkeypatch.setattr(B.subprocess, "run", lambda *a, **_k: subprocess.CompletedProcess(a[0], 0, b"Chromium 142.0.7123.52", b""))
+    worn = B.Chromium(profiles=tmp_path / "p").user_agent()
+    assert "Chrome/142.0.0.0" in worn, worn
+    assert "7123" not in worn, f"the build number reached the UA: {worn}"
+    # the same template the floor uses, so the two tiers differ only in the version
+    assert worn.replace("Chrome/142.0.0.0", "") == DEFAULT_USER_AGENT.replace("Chrome/142.0.0.0", ""), (worn, DEFAULT_USER_AGENT)
+
+
+def test_a_box_with_no_browser_has_no_browser_user_agent(tmp_path, monkeypatch):
+    """No browser to read: the http tier falls back to its own floor rather than guessing one."""
+    monkeypatch.setattr(B.shutil, "which", lambda _n: "")
+    box = B.Chromium(profiles=tmp_path / "p")
+    assert box.user_agent() == ""
+
+
+def test_a_browser_installed_after_the_first_ask_is_still_worn(tmp_path, monkeypatch):
+    """An empty answer is the moment, not the box: it is asked again, so a browser that arrives
+    after the first ask stops the http tier wearing the floor.
+    """
+    present = {"bin": ""}
+    monkeypatch.setattr(B.shutil, "which", lambda _n: present["bin"])
+    box = B.Chromium(profiles=tmp_path / "p")
+    assert box.user_agent() == ""
+    present["bin"] = "/usr/bin/chromium"
+    monkeypatch.setattr(B.subprocess, "run", lambda *a, **_k: subprocess.CompletedProcess(a[0], 0, b"Chromium 120.0.6099.109", b""))
+    assert box.user_agent() == "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+
 def test_one_render_at_a_time_because_the_box_has_one_memory_ceiling(tmp_path, monkeypatch):
     started = threading.Event()
     release = threading.Event()
@@ -418,12 +485,11 @@ def test_the_guest_hands_the_adapter_s_identity_to_the_renderer(tmp_path):
 
     class Adapter:
         site_id = "js_site"
-        user_agent = "UA/9"
         needs_browser = True
 
     guest = Guest(token="t", state_dir=tmp_path / "g", browser=FakeBrowser())
     with guest.fetcher(Adapter()) as f:
-        assert (f.needs_browser, f.site, f.user_agent) == (True, "js_site", "UA/9")
+        assert (f.needs_browser, f.site) == (True, "js_site")
         assert f.fetch("https://a.example/x").via == "browser"
     with guest.fetcher(None) as f:
         assert f.needs_browser is False and f.site == ""
@@ -552,3 +618,46 @@ def test_the_browsers_own_words_are_what_get_reported(tmp_path):
     bare = tmp_path / "bare.log"
     bare.write_bytes(b"[1:1:ERROR:bus.cc:405] nothing else was said\n")
     assert "bus.cc" in _tail(bare), "with nothing else, the noise is still the only answer there is"
+
+
+def test_a_lowercase_user_agent_does_not_put_two_on_the_wire(site: MockSite):
+    """httpx keeps every spelling of a header as its own line, so a request that carries a `user-agent`
+    beside the resolved one would send the header twice. Any UA the caller named is dropped here — the
+    box's own goes out, exactly once, and a duplicated `User-Agent` is its own fingerprint.
+    """
+    with HttpFetcher() as f:
+        f.fetch(site.url("/read/27965/"), headers={"user-agent": "UA/1", "Referer": "https://a.example/"})
+    assert site.requests[-1]["ua"] == DEFAULT_USER_AGENT, "the caller's UA is dropped for the box's own"
+    assert site.requests[-1]["uas"] == [DEFAULT_USER_AGENT], site.requests[-1]["uas"]
+
+
+# --- a top-up asks the book's own site, not wherever a URL pointed ------------
+
+
+def test_a_top_up_stays_on_the_book_s_own_host():
+    """The pages a top-up fetches are named by a draft, and a draft guesses. A typo that points at
+    another host is not an answer to be fetched: the guest is the one box that can reach the internet.
+    """
+    asked: list[str] = []
+
+    class Fetcher:
+        browser = None
+
+        def fetch(self, url, *, headers=None, browser=None):
+            asked.append(url)
+            if "a.example" not in url:
+                raise AssertionError(f"asked {url}")
+            body = "<html><body><p>第二章 青云宗后山</p></body></html>".encode()
+            return Fetched(url=url, status=200, body=body, headers={"content-type": "text/html"})
+
+    out = collect_evidence(
+        Fetcher(),
+        "https://a.example/read/27965/2.html",
+        sleep=lambda _s: None,
+        extra=["https://a.example/read/27965/2_2.html", "https://elsewhere.example/2_2.html"],
+    )
+    assert asked == ["https://a.example/read/27965/2_2.html"], asked
+    assert [p["url"] for p in out["pages"]] == ["https://a.example/read/27965/2_2.html"]
+    refused = [f for f in out["failures"] if "elsewhere.example" in str(f["url"])]
+    assert refused and "own host" in refused[0]["error"], out["failures"]
+    assert refused[0]["outside"] is True, "and it is labelled, not swallowed"

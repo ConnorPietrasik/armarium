@@ -8,11 +8,12 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.fetch import Blocked, HttpFetcher
+from app.fetch import DEFAULT_USER_AGENT, Blocked, HttpFetcher
 from app.llm import Provider
+from app.scrape_contract import collect_evidence
 from test.mocks.llm_server import DEFAULT_ANSWER, MOCK_KEY, MockRouter
-from test.mocks.site_server import BOOK_ID, DOWNLOAD_HOSTS, MockSite
-from test.mocks.synthetic_site import chapter_titles, pilot_like
+from test.mocks.site_server import BOOK_ID, DOWNLOAD_HOSTS, MockSite, SplitSite
+from test.mocks.synthetic_site import chapter_titles, pilot_like, split_like
 from test.mocks.vm_stub import MockVM
 
 CHAPTER_URL = f"/read/{BOOK_ID}/2.html"
@@ -38,6 +39,29 @@ def fetch_url(site: MockSite, url: str, *, referer: str | None = None):
 
 
 # --- mock site ---------------------------------------------------------------
+
+
+def test_the_split_site_serves_only_what_the_generator_wrote():
+    """Shape C over a socket: a page that is not in the generator is a 404, not a guess."""
+    site = split_like()
+    book, sid = site.book_id, "7714"
+    with SplitSite(site) as split:
+        paths = {f"/{book}/dir", f"/{book}/{sid}_1.html", f"/{book}/{sid}_1_2.html"}
+        with HttpFetcher() as fetch:
+            for path in sorted(paths):
+                assert fetch.fetch(split.url(path)).body == site.paths[path], path
+            marks = {p: b"(1/2)" in fetch.fetch(split.url(p)).body for p in sorted(paths)}
+            assert marks[f"/{book}/{sid}_1.html"] is True, "the first piece does not say which piece it is"
+            assert marks[f"/{book}/{sid}_1_2.html"] is False, "the last piece is not marked 1/2"
+            # and a url the site never wrote is a failure, not a page somebody might stitch in
+            asked = split.url(f"/{book}/{sid}_1_9.html")
+            walked = collect_evidence(fetch, split.url(f"/{book}/dir"), extra=[asked], sleep=lambda _s: None)
+            assert walked["pages"] == [], walked["pages"]
+            assert [(f["status"], f["url"]) for f in walked["failures"]] == [(404, asked)]
+        assert f"/{book}/{sid}_1_2.html" in split.paths_seen()
+        # The wire is shape A's wire: one user agent, spelled once, and it is the box's own. A shape-C
+        # adapter that declared a UA of its own would be visible here and nowhere else.
+        assert [r["uas"] for r in split.requests] == [[DEFAULT_USER_AGENT]] * len(split.requests), split.requests
 
 
 def test_serves_the_committed_fixture_verbatim(site):

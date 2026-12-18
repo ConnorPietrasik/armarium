@@ -38,8 +38,6 @@ HOSTS: tuple[str, ...] = (
     "cover.shape-a.example",
 )
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) ArmariumExampleAgent/1.0 (shape A reference)"
-
 READ_RE = re.compile(r"/read/(\d+)(?:/(\d+)\.html)?")
 CHAPTER_LIST_RE = re.compile(r'<ul class="chapter-list"[^>]*>(.*?)</ul>', re.S)
 A_RE = re.compile(r'<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.S)
@@ -61,7 +59,6 @@ class ShapeAAdapter:
     site_id = SITE_ID
     adapter_version = ADAPTER_VERSION
     hosts = HOSTS
-    user_agent = USER_AGENT
     needs_browser = False
     transforms = TRANSFORMS
     body_tag = "span"
@@ -75,7 +72,6 @@ class ShapeAAdapter:
 
     def _headers(self, referer: str | None = None) -> dict[str, str]:
         h = {
-            "User-Agent": self.user_agent,
             "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9",
         }

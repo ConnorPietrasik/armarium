@@ -1,1 +1,1 @@
-"""Reference adapters for the two page shapes this system is built against."""
+"""Reference adapters for the page shapes this system is built against."""

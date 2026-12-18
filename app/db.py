@@ -232,9 +232,15 @@ DEFAULT_SETTINGS: dict[str, object] = {
         "agent_timeout_s": 3600,
         "agent_redispatch": 2,
         "agent_concurrency": 2,
+        # How many more drafts a chapter whose shape was refused gets. A bound on the operator's book
+        # and not on the model, and `SHAPE_RETRIES` is the fallback when a row predates it.
+        "shape_retries": 2,
         # --- the adapter pipeline ---------------------------------------------------------------
         "adapter_rounds": 3,
         "adapter_evidence_pages": 5,
+        # How many pages one draft's top-up may ask the site for. The same shape of bound, and
+        # `TOPUP_PAGES` is the fallback when a row predates it.
+        "adapter_topup_pages": 24,
         # A walk renders every page, and one render can take the browser's whole timeout: the budget
         # has to cover the pages it bounds, or a slow site reads as a cut-off one.
         "adapter_evidence_budget_s": 7200,

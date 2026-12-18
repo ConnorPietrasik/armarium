@@ -58,6 +58,21 @@ plausible prose that every later stage will translate with great care for six hu
    That is `needs_browser`, it is blocking, and it is the one finding here that sends the draft back
    for a round with rendered pages instead of for a better selector. Say which page disagrees and
    what the browser's copy does instead.
+8. **Is the chapter whole?** A site that cuts a chapter over consecutive pages is common, and the
+   failure is quiet: the extract is real prose, it is just half of it. `checks.json` records, beside
+   each sample, the `pieces` the adapter fetched — for each, how many paragraphs the page added and
+   how many of them (`used`) are in the sample. Read the piece's page against the sample: the sample
+   has to end where the *last* piece ends, and the piece's own last paragraphs have to be in it.
+
+   `used` short of `paragraphs` is a question to read the page against and not a verdict, and the
+   machine does not block on it on purpose. A page carries furniture that differs from piece to piece
+   — a rotating ad, a watermark, a breadcrumb with the page number on it — and every adapter is told
+   to strip it, so the count comes out short with nothing lost. Name the paragraphs that are absent
+   and check they are prose before you call it. What you are looking for is the piece's *prose* not
+   being there: the sample stopping where the next piece begins, or the last few paragraphs of the
+   page missing from the sample. That is blocking, and so is a piece's heading, its `(2/2)` or its
+   ads surviving inside the joined text — everything after a cut is missing forever and nothing
+   downstream can tell.
 
 ## How to write a finding
 
@@ -73,7 +88,8 @@ Name the page file inside the detail — a drafter on round two has to find the 
 guessing what you were looking at.
 
 Kinds: `mis_parse`, `chrome_in_body`, `needs_browser`, `browser`, `missing_chapters`,
-`wrong_number`, `wrong_identity`, `overfetch`, `note_lost`, `fragile`, `unsafe`, `other`.
+`wrong_number`, `wrong_identity`, `overfetch`, `note_lost`, `truncated_chapter`, `fragile`, `unsafe`,
+`other`.
 
 `blocking` means one of two things: the pipeline would store text that is not the chapter, or it
 would ask a site for more than it should. Nothing else earns that word — a draft you would have

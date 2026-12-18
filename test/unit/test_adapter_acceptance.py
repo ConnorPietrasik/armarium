@@ -14,7 +14,16 @@ from adapters.examples.shape_a import ShapeAAdapter
 from app import guest_evidence
 from app.fetch import HttpFetcher
 from app.pacing import Pacer
-from app.scrape_contract import accept_adapter, collect_evidence
+from app.scrape_contract import (
+    ReplayFetcher,
+    _flat,
+    _headings_of,
+    _is_repeated_heading,
+    _next_hrefs,
+    _pieces_of,
+    accept_adapter,
+    collect_evidence,
+)
 from test.mocks.synthetic_site import paginated_like
 
 BOOK = "27965"
@@ -402,3 +411,164 @@ def test_grading_a_draft_cannot_happen_by_omitting_a_word():
         param = inspect.signature(fn).parameters["executes"]
         assert param.default is inspect.Parameter.empty, f"{fn.__module__}.{fn.__name__} defaults executes"
         assert param.kind is inspect.Parameter.KEYWORD_ONLY, f"{fn.__name__} should not take executes positionally"
+
+
+def test_a_year_in_a_title_is_not_a_piece_of_the_chapter(evidence_a):
+    """ "(2024/2025)" in a title is a year range, and the only thing that tells it from "(1/2)" is that
+    a chapter is not cut into two thousand pages. Read as a piece, it is a blocking finding against a
+    draft that parsed the chapter perfectly, and a redraft cannot argue with a blocking finding.
+    """
+    out = grade(SHAPE_A_SOURCE, _marked(evidence_a, "第2章 (2024/2025)"), seed_url=evidence_a["pages"][0]["url"], site_id="shape_a")
+    assert not [f for f in out["findings"] if f["kind"] == "split"], out["findings"]
+
+
+def test_a_page_that_says_it_is_one_piece_of_two_still_has_to_be_joined(evidence_a):
+    """The same sentence, read as what it is, and only when the page backs it up: a chapter that names
+    a page after it is a chapter with a second piece, and the check goes and gets that page.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    pointed = grade(SHAPE_A_SOURCE, _marked(evidence_a, "第2章 (1/2)", "3_2.html"), seed_url=seed, site_id="shape_a")
+    said = [f for f in pointed["findings"] if f["kind"] == "split" and f["blocking"]]
+    assert said and "part 1 of 2" in said[0]["detail"], pointed["findings"]
+    assert pointed["needed"] == [f"{seed.rsplit('/', 1)[0]}/3_2.html"], pointed["needed"]
+
+
+def test_a_piece_claim_without_a_page_after_it_is_an_observation(evidence_a):
+    """A page calling itself part 1 of 2 and naming nothing after it is a heading, not a second piece:
+    a blocking refusal the drafter cannot answer parks a novel that was never split.
+    """
+    out = grade(SHAPE_A_SOURCE, _marked(evidence_a, "第2章 (1/2)"), seed_url=evidence_a["pages"][0]["url"], site_id="shape_a")
+    said = [f for f in out["findings"] if f["kind"] == "split"]
+    assert said and not said[0]["blocking"] and "part 1 of 2" in said[0]["detail"], out["findings"]
+    assert out["needed"] == [], out["needed"]
+
+
+def test_a_piece_marker_behind_a_year_range_in_the_same_heading_is_read(evidence_a):
+    """(2024/2025) and (1/2) in one heading: reading only a heading's first bracket match throws
+    the piece away with the year, and the chapter looks whole when it is half.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    pointed = grade(SHAPE_A_SOURCE, _marked(evidence_a, "第2章 (2024/2025) (1/2)", "3_2.html"), seed_url=seed, site_id="shape_a")
+    said = [f for f in pointed["findings"] if f["kind"] == "split" and f["blocking"]]
+    assert said and "part 1 of 2" in said[0]["detail"], pointed["findings"]
+    assert pointed["needed"] == [f"{seed.rsplit('/', 1)[0]}/3_2.html"], pointed["needed"]
+
+
+def test_a_pager_link_rather_than_a_script_still_names_the_page_to_fetch(evidence_a):
+    """The blocking decision and the fetch have to read the same pointers: a site that pages with
+    a `rel="next"` link got a blocking finding and no top-up — a page nobody was sent to get.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    pages = []
+    for page in evidence_a["pages"]:
+        copy = dict(page)
+        raw = base64.b64decode(str(page.get("raw_b64") or "")).decode("utf-8", "replace")
+        if "<title>" in raw:
+            raw = raw.replace("<title>", "<title>第2章 (1/2) ", 1)
+            raw = raw.replace("</body>", '<a rel="next" href="3_2.html">下一頁</a></body>')
+            copy["raw_b64"] = base64.b64encode(raw.encode()).decode()
+        pages.append(copy)
+    out = grade(SHAPE_A_SOURCE, pages, seed_url=seed, site_id="shape_a")
+    said = [f for f in out["findings"] if f["kind"] == "split" and f["blocking"]]
+    assert said and "part 1 of 2" in said[0]["detail"], out["findings"]
+    assert out["needed"] == [f"{seed.rsplit('/', 1)[0]}/3_2.html"], out["needed"]
+
+
+def test_a_pointer_is_read_off_the_attribute_and_not_off_a_name_that_ends_in_it():
+    """`data-rel="next"` is not `rel="next"`, and reading one as the other sends the top-up after a
+    page the site never offered as this chapter's next. And the pager is the link's whole label: a
+    prose mention of 下一页, or a `rel=next` inside an href of its own, is not a pointer.
+    """
+    assert _next_hrefs('<a href="/a.html" rel="next">next</a>') == ["/a.html"]
+    assert _next_hrefs('<a href="/b.html" data-rel="next">next</a>') == []
+    assert _next_hrefs('<a href="/c.html" rel="nofollow">next</a>') == []
+    assert _next_hrefs('<a href="/d?rel=next">x</a>') == []
+    assert _next_hrefs('<a href="/e.html">翻到下一頁</a>') == []
+    assert _next_hrefs('<a href="/f.html"> 下一頁 </a>') == ["/f.html"]
+
+
+def _marked(evidence: dict, mark: str, pointer: str = "") -> list[dict]:
+    pages = []
+    for page in evidence["pages"]:
+        copy = dict(page)
+        raw = base64.b64decode(str(page.get("raw_b64") or "")).decode("utf-8", "replace")
+        if "<title>" in raw:
+            raw = raw.replace("<title>", f"<title>{mark} ", 1)
+            if pointer:
+                raw = raw.replace("</body>", f"<script>var nextUrl = '{pointer}';</script></body>")
+            copy["raw_b64"] = base64.b64encode(raw.encode()).decode()
+        pages.append(copy)
+    return pages
+
+
+def test_a_piece_read_from_the_dom_is_counted_as_joined():
+    """On a site whose bytes are a shell the words are the DOM's, for the seed and for every piece.
+    Reading a piece as bytes alone reports a page that added nothing, which is the one shape neither
+    of the split findings can see: it is neither a piece with unused prose nor a chapter with none.
+    """
+    shell = b"<html><head><title>t</title></head><body><div id=app></div></body></html>"
+    first = "<h1>第1章 (1/2)</h1><p>\u3000\u3000第一段正文内容足够长可以匹配。</p>"
+    second = "<h1>第1章 (2/2)</h1><p>\u3000\u3000第二段正文内容也足够长可以匹配。</p>"
+    pages = [
+        {
+            "url": "https://a.example/1.html",
+            "raw_b64": base64.b64encode(shell).decode(),
+            "rendered_b64": base64.b64encode(f"<html><body>{first}</body></html>".encode()).decode(),
+        },
+        {
+            "url": "https://a.example/1_2.html",
+            "raw_b64": base64.b64encode(shell).decode(),
+            "rendered_b64": base64.b64encode(f"<html><body>{second}</body></html>".encode()).decode(),
+        },
+    ]
+    fetch = ReplayFetcher(pages, browser=True)
+    asked = ["https://a.example/1.html", "https://a.example/1_2.html"]
+    joined = "第1章 (1/2)\n\n\u3000\u3000第一段正文内容足够长可以匹配。\n\n\u3000\u3000第二段正文内容也足够长可以匹配。"
+    cut = "第1章 (1/2)\n\n\u3000\u3000第一段正文内容足够长可以匹配。"
+    assert _pieces_of(joined, fetch, asked[0], asked) == [{"url": asked[1], "paragraphs": 1, "used": 1, "starts_chapter": False}]
+    assert _pieces_of(cut, fetch, asked[0], asked)[0]["used"] == 0, "the piece was fetched and thrown away"
+
+
+def test_a_ratio_in_prose_is_still_prose_the_chapter_owed():
+    """A "(3/5)" in a chapter's own prose is not the heading every piece repeats, and a regex cannot
+    tell the two apart on the paragraph alone. The page is what says which of its lines is a heading,
+    so a paragraph is excused only when the page carries it as one — or when it is nothing but a
+    marker, which is a pager. A paragraph excused by pattern is a paragraph the piece's account of
+    itself quietly loses, and that is the one thing this block exists to notice.
+    """
+    page = (
+        "<html><body><h1>第2章 青云宗 (2/3)</h1>"
+        "<p>这一版是 (2024/2025) 年的整理本</p>"
+        "<p>这一版是 (3/5) 年的整理本</p>"
+        "<p>(1/2)</p>"
+        "</body></html>"
+    )
+    headings = _headings_of(page)
+    assert headings == [_flat("第2章 青云宗 (2/3)")], "only the marker-bearing heading is a heading"
+    assert _is_repeated_heading(headings[0], headings), "the heading is excused"
+    assert _is_repeated_heading("(1/2)", headings), "and so is a pager on a line of its own"
+    assert not _is_repeated_heading("这一版是 (3/5) 年的整理本", headings), "a ratio in prose is prose"
+    assert not _is_repeated_heading("这一版是 (2024/2025) 年的整理本", headings), "and a year range is"
+    assert not _is_repeated_heading("正文里的一行", headings)
+
+
+def test_a_piece_owes_the_paragraphs_its_page_added_and_not_its_heading():
+    """The two halves of the same rule, through the block that decides it: a joined chapter is not
+    told it lost the heading every piece repeats, and a chapter that dropped a real paragraph is not
+    excused for a ratio in it.
+    """
+
+    def page(url: str, mark: str, body: str) -> dict:
+        raw = f"<html><body><h1>第2章 {mark}</h1><p>{body}</p></body></html>".encode()
+        return {"url": url, "raw_b64": base64.b64encode(raw).decode()}
+
+    first = page("https://a.example/1.html", "(1/2)", "第一段正文内容足够长可以匹配。")
+    second = page("https://a.example/1_2.html", "(2/2)", "第二段正文内容也足够长可以匹配。")
+    fetch = ReplayFetcher([first, second])
+    asked = [first["url"], second["url"]]
+    joined = "第2章(1/2)第一段正文内容足够长可以匹配。第二段正文内容也足够长可以匹配。"
+    assert _pieces_of(joined, fetch, asked[0], asked) == [{"url": asked[1], "paragraphs": 1, "used": 1, "starts_chapter": False}], (
+        "the heading is not prose the chapter owed"
+    )
+    dropped = "第2章(1/2)第一段正文内容足够长可以匹配。"
+    assert _pieces_of(dropped, fetch, asked[0], asked)[0]["used"] == 0, "and the paragraph is still owed"

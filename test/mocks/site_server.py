@@ -4,56 +4,52 @@ from __future__ import annotations
 
 import re
 import threading
+from email.message import Message
 from http.server import BaseHTTPRequestHandler
 
 from test.mocks.http import QuietServer
-from test.mocks.synthetic_site import SYNTH_TITLE, SyntheticSite, pilot_like
+from test.mocks.synthetic_site import SYNTH_TITLE, SyntheticSite, pilot_like, split_like
 
 BOOK_ID = "27965"
 DOWNLOAD_HOSTS = ("dl-one.example", "dl-two.example")
 WATERMARK = "<p>示例水印 www.example-watermark.test 请收藏本站</p>"
 
 
-class MockSite:
-    """A generated shape-A site over real HTTP."""
+class _Handler(BaseHTTPRequestHandler):
+    """Answers a request from whichever fixture site is behind it: `handle(path, headers)` answers
+    with the status, the body and the response headers, and the request's own message is what `handle`
+    gets — so every fixture site sees the same wire and can be asked what it was sent.
+    """
 
-    def __init__(self, site: SyntheticSite | None = None, *, bind: str = "127.0.0.1", port: int = 0) -> None:
-        self.site = site or pilot_like(book_id=BOOK_ID)
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args) -> None:
+        del args
+
+    def do_GET(self) -> None:
+        served: _Served = self.server.mock  # type: ignore[attr-defined]
+        status, body, headers = served.handle(self.path, self.headers)
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _Served:
+    """The half both fixture sites share: bind, listen, answer, stop.
+
+    A subclass supplies `site` and `serve(path, headers) -> (status, body, headers)`.
+    """
+
+    handler: type[BaseHTTPRequestHandler]
+
+    def __init__(self, *, bind: str = "127.0.0.1", port: int = 0) -> None:
         self.bind, self.requested_port = bind, port
-        self.index_html = self.site.text(f"/read/{BOOK_ID}/")
-        self.chapter_html = self.site.text(self.site.sample)
-        self.download_html = self.site.text(f"/txt/dl-{BOOK_ID}.html")
-        self._bulk_raw = self.site.paths[f"/download/{BOOK_ID}.txt"]
-        self.requests: list[dict] = []
         self._lock = threading.Lock()
-        self.faults: dict = {
-            "block_chapters": False,
-            "rate_limit": 0,
-            "truncated_bulk": False,
-            "watermark": False,
-            "drop_chapter": None,
-            "shuffle_index": False,
-            "swap_novel": False,
-            "first_mirror_down": False,
-            "require_referer": True,
-            "require_pass": True,
-            "no_bulk_link": False,
-        }
-        self._bulk_cache: str | None = None
         self._server: QuietServer | None = None
         self._thread: threading.Thread | None = None
-
-    # --- content ----------------------------------------------------------
-
-    def bulk_bytes(self) -> bytes:
-        raw = self._bulk_raw
-        if self.faults["truncated_bulk"]:
-            text = raw.decode("gb18030")
-            stop = int(len(text) * 0.6)
-            boundary = text.rfind("\r\n第", 0, stop)
-            cut = text[: boundary if boundary > 0 else stop].rstrip()
-            return (cut + "\r\n\r\n章节错误，请点击报错\r\n").encode("gb18030")
-        return raw
 
     @property
     def port(self) -> int:
@@ -68,8 +64,8 @@ class MockSite:
     def url(self, path: str) -> str:
         return f"{self.base_url}{path}"
 
-    def start(self) -> MockSite:
-        self._server = QuietServer((self.bind, self.requested_port), _Handler)
+    def start(self):
+        self._server = QuietServer((self.bind, self.requested_port), self.handler)
         self._server.mock = self  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -81,15 +77,59 @@ class MockSite:
             self._server.server_close()
             self._server = None
 
-    def __enter__(self) -> MockSite:
+    def __enter__(self):
         return self.start()
 
     def __exit__(self, *exc) -> None:
         self.stop()
 
+
+class MockSite(_Served):
+    """A generated shape-A site over real HTTP."""
+
+    handler = _Handler
+
+    def __init__(self, site: SyntheticSite | None = None, *, bind: str = "127.0.0.1", port: int = 0) -> None:
+        super().__init__(bind=bind, port=port)
+        self.site = site or pilot_like(book_id=BOOK_ID)
+        self.index_html = self.site.text(f"/read/{BOOK_ID}/")
+        self.chapter_html = self.site.text(self.site.sample)
+        self.download_html = self.site.text(f"/txt/dl-{BOOK_ID}.html")
+        self._bulk_raw = self.site.paths[f"/download/{BOOK_ID}.txt"]
+        self.requests: list[dict] = []
+        self.faults: dict = {
+            "block_chapters": False,
+            "rate_limit": 0,
+            "truncated_bulk": False,
+            "watermark": False,
+            "drop_chapter": None,
+            "shuffle_index": False,
+            "swap_novel": False,
+            "first_mirror_down": False,
+            "require_referer": True,
+            "require_pass": True,
+            "no_bulk_link": False,
+        }
+        self._bulk_cache: str | None = None
+
+    # --- content ----------------------------------------------------------
+
+    def bulk_bytes(self) -> bytes:
+        raw = self._bulk_raw
+        if self.faults["truncated_bulk"]:
+            text = raw.decode("gb18030")
+            stop = int(len(text) * 0.6)
+            boundary = text.rfind("\r\n第", 0, stop)
+            cut = text[: boundary if boundary > 0 else stop].rstrip()
+            return (cut + "\r\n\r\n章节错误，请点击报错\r\n").encode("gb18030")
+        return raw
+
     # --- route table (called by _Handler) ---------------------------------
 
-    def handle(self, path: str, headers: dict) -> tuple[int, bytes, dict[str, str]]:
+    def handle(self, path: str, headers: Message) -> tuple[int, bytes, dict[str, str]]:
+        """`headers` is the request's own message: it answers case-insensitively, and `get_all` is how
+        a client that sent the same header twice is caught instead of having the duplicate collapsed.
+        """
         clean = path.split("?", 1)[0]
         query = path.split("?", 1)[1] if "?" in path else ""
         with self._lock:
@@ -98,6 +138,7 @@ class MockSite:
                     "path": path,
                     "host": headers.get("host", ""),
                     "ua": headers.get("user-agent", ""),
+                    "uas": list(headers.get_all("user-agent") or []),
                     "referer": headers.get("referer", ""),
                 }
             )
@@ -219,23 +260,6 @@ class MockSite:
         return [r["path"] for r in self.requests]
 
 
-class _Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, *args) -> None:
-        del args
-
-    def do_GET(self) -> None:
-        mock: MockSite = self.server.mock  # type: ignore[attr-defined]
-        status, body, headers = mock.handle(self.path, {k.lower(): v for k, v in self.headers.items()})
-        self.send_response(status)
-        for k, v in headers.items():
-            self.send_header(k, v)
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-
 _PNG = bytes.fromhex(
     "ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707"
     "07090908080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c23"
@@ -248,6 +272,37 @@ _PNG = bytes.fromhex(
     "b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4"
     "f5f6f7f8f9faffda0008010100003f00fbfa28a2803fffd9"
 )
+
+
+class SplitSite(_Served):
+    """A generated shape-C site over real HTTP: every byte is a page the generator wrote."""
+
+    handler = _Handler
+
+    def __init__(self, site: SyntheticSite | None = None, *, bind: str = "127.0.0.1", port: int = 0) -> None:
+        super().__init__(bind=bind, port=port)
+        self.site = site or split_like()
+        self.requests: list[dict] = []
+
+    def handle(self, path: str, headers: Message) -> tuple[int, bytes, dict[str, str]]:
+        clean = path.split("?", 1)[0]
+        with self._lock:
+            self.requests.append(
+                {
+                    "path": path,
+                    "host": headers.get("host", ""),
+                    "ua": headers.get("user-agent", ""),
+                    "uas": list(headers.get_all("user-agent") or []),
+                    "referer": headers.get("referer", ""),
+                }
+            )
+        raw = self.site.paths.get(clean)
+        if raw is None:
+            return 404, b"<html>not found</html>", {"content-type": "text/html; charset=utf-8"}
+        return 200, raw, {"content-type": "text/html; charset=utf-8"}
+
+    def paths_seen(self) -> list[str]:
+        return [str(r["path"]) for r in self.requests]
 
 
 def main(argv: list[str] | None = None) -> int:

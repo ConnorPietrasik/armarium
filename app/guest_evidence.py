@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from adapters.base import Blocked, Fetcher, FetchError
@@ -47,14 +47,22 @@ def gather(
     budget_s: float | None = None,
     render: bool = False,
     sleep: Callable[[float], None] = time.sleep,
+    extra: Sequence[str] = (),
 ) -> dict:
-    """The pages an adapter is to be written from, fetched politely and bounded."""
+    """The pages an adapter is to be written from, fetched politely and bounded.
+
+    `extra` fetches those urls and nothing else: a draft that needed a page the first walk could not
+    find — the second piece of a chapter a site splits in two, say — is answered by asking for exactly
+    that, not by walking the directory again.
+    """
     target = str(url or "").strip()
     if not target:
         raise ValueError("evidence request names no url")
     pages = int(limit or scrape_contract.EVIDENCE_PAGES)
     try:
-        return scrape_contract.collect_evidence(fetch, target, limit=pages, pacer=pacer, budget_s=budget_s, render=render, sleep=sleep)
+        return scrape_contract.collect_evidence(
+            fetch, target, limit=pages, pacer=pacer, budget_s=budget_s, render=render, sleep=sleep, extra=extra
+        )
     except Blocked as e:
         raise Refused(str(e), status=e.status) from e
     except FetchError as e:

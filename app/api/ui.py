@@ -615,7 +615,9 @@ def create_ui_app(
         if row is None:
             return JSONResponse({"error": "no such chapter"}, status_code=404)
         repo.set_chapter_state(db, chapter_id, "extracted")
-        jobs.enqueue(db, "translate", novel_id=row["novel_id"], chapter_id=chapter_id)
+        jobs.enqueue(
+            db, "translate", novel_id=row["novel_id"], chapter_id=chapter_id, payload={"revision": int(row["current_revision"] or 0)}
+        )
         return {"ok": True}
 
     @app.post("/api/novels/{novel_id}/resume", **responds(Resumed, refuses=(404,)))

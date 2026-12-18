@@ -73,6 +73,7 @@ class MockVM:
         self.evidence_calls = 0
         self.evidence_limits: list[int] = []
         self.evidence_renders: list[bool] = []
+        self.evidence_extra: list[list[str]] = []
         self.adapters: dict[str, str] = {}
         self.adapter_versions: dict[str, str] = {}
         self.refused_adapters: dict[str, list[str]] = {}
@@ -326,11 +327,13 @@ class MockVM:
     def evidence(self, payload: dict) -> dict:
         """The shared gatherer, over this box's own fetcher and pacer."""
         url = str(payload.get("url") or (payload.get("urls") or [""])[0] or "").strip()
+        extra = [str(u).strip() for u in (payload.get("extra") or ()) if str(u).strip()]
         if not url:
             raise ValueError("evidence request names no url")
         self.evidence_calls += 1
         self.evidence_limits.append(int(payload.get("limit") or 0))
         self.evidence_renders.append(bool(payload.get("render")))
+        self.evidence_extra.append(list(extra))
         try:
             with self._fetcher() as fetch:
                 out = guest_evidence.gather(
@@ -341,6 +344,7 @@ class MockVM:
                     render=bool(payload.get("render")),
                     pacer=self.pacer,
                     sleep=self.clock.advance,
+                    extra=extra,
                 )
         except guest_evidence.Refused as e:
             raise Blocked(str(e), status=e.status) from e

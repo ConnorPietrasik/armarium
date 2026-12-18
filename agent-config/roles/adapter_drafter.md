@@ -9,7 +9,7 @@ and nothing else.
     contract/adapters_base.py  the adapter contract, verbatim. Read this first.
     contract/text/           the `app.text.*` modules, verbatim — the signatures and behaviour
                              behind the helpers the contract and the examples import
-    examples/                two working adapters for two known page shapes
+    examples/                three working adapters, one per known page shape
     pages/                   the pages you are writing against, plus manifest.json
     previous/adapter.py      your last attempt, if this is round two
     previous/report.md       what you said you had decided, last time
@@ -38,10 +38,47 @@ Then look at the pages and answer in one sentence, in the report:
 * Or is **each page itself a chapter**, with the list being only page links? Then it is like
   `examples/shape_b.py`: there is no bulk tier, one page is one chapter, and the author's own
   `第NNN章` markers are *content inside* those pages.
+* Or is the list a list of **chapters**, while each chapter itself runs over several consecutive
+  pages? Then it is like `examples/shape_c.py`: `chapter()` fetches every piece and joins them. See
+  the next section — this is the shape that breaks the other two.
 
-Pick the closer example and say which. The two exist because those are the two shapes this
-system has to survive; a third shape is possible, and if you have found one, write the adapter
-for the shape you found and say so plainly in the report.
+Pick the closer example and say which. The three exist because those are the three shapes this
+system has to survive; a fourth is possible, and if you have found one, write the adapter for the
+shape you found and say so plainly in the report.
+
+## When one chapter is several pages
+
+Some sites cut a chapter in half and serve the halves as consecutive pages. The heading says
+`(1/2)`, or the page carries its own next-page link to the same chapter with another piece number.
+The chapter is the **joined** text. A piece is not a chapter, and a chapter stored as one piece is
+half a book that reads like a book.
+
+* `probe()` returns one reference per chapter, pointing at the **first** piece. Three pages of one
+  chapter is chapter 1, not chapters 1, 2 and 3.
+* `chapter()` fetches the first piece and then every piece after it, joining the bodies in order.
+  The rule for the next piece's URL is quoted from a page — the page's own next link, or the pattern
+  the pieces follow — and how many there are comes from the page (the `(1/2)` it declares, the total
+  it states).
+* Stop where the page says the chapter ends. Do not follow the link past it: the same "next" link
+  that ends a chapter starts the next one, and following it one page too far pastes two chapters
+  together and hands the reader the end of one and the start of another. A page that numbers itself
+  1, or re-numbers a piece you already hold, is the next chapter's.
+* Every piece repeats the chapter heading and brings its own furniture and ads. Strip the heading,
+  the steppers and the ad blocks from *every* piece, not just the first, or the joined chapter is
+  one heading, two menus and an ad in the middle of a sentence.
+* The chapter's title is the title without the piece marker: `(1/2)` is the site's pagination, not
+  the book's.
+* Record what you joined in `metadata["pieces"]` — each piece's URL and how much of it you kept. The
+  check reads the pages you fetched and works out for itself how much of each survived into the
+  chapter; a chapter whose later pages were fetched and then thrown away is the failure it is looking
+  for.
+
+If `pages/` holds only the first piece, write the rule anyway, and say in `report.md` which page
+proved the continuation and that the other pieces were not among your pages. The check executes your
+`chapter()` against pages the pipeline went and fetched *because your code asked for them*, so a rule
+you could not see is still graded against the real page. What you must not do is fall back to "one
+page is the chapter" because the second piece was not in your evidence: that answer is silently
+wrong, and it is wrong in the library months later where nobody can tell.
 
 ## What you may import
 

@@ -30,7 +30,7 @@ from app.fetch import HttpFetcher
 from app.guest.browser import BrowserBusy, Chromium, NoBrowser
 from app.pacing import Pacer
 
-AGENT_VERSION = "1.11.0"
+AGENT_VERSION = "1.13.0"
 # This module is the guest's, and the guest is the only place adapters run: the one registry that
 # executes belongs here.
 REGISTRY = Registry(executes=True)
@@ -291,6 +291,7 @@ class Guest:
     def evidence(self, payload: dict) -> dict:
         """Fetch the pages an adapter has to be written from, with no adapter in sight."""
         url = str(payload.get("url") or (payload.get("urls") or [""])[0] or "").strip()
+        extra = [str(u).strip() for u in (payload.get("extra") or ()) if str(u).strip()]
         if not url:
             raise GuestError("evidence request names no url", status=422)
         try:
@@ -306,12 +307,16 @@ class Guest:
                     render=bool(payload.get("render")),
                     pacer=self.pacer,
                     sleep=self.sleep,
+                    extra=extra,
                 )
         except guest_evidence.Refused as e:
             raise GuestError(str(e), status=409) from e
         except ValueError as e:
             raise GuestError(str(e), status=422) from e
-        self._log("evidence", f"{url}: {len(out.get('pages') or [])} page(s) for a draft")
+        self._log(
+            "evidence",
+            f"{url}: {len(out.get('pages') or [])} page(s) for a draft" + (f" ({len(extra)} asked for by a draft)" if extra else ""),
+        )
         return out
 
     def check_adapter(self, payload: dict, *, timeout_s: float | None = None) -> dict:
@@ -347,7 +352,6 @@ class Guest:
             browser=self.browser,
             needs_browser=bool(getattr(adapter, "needs_browser", False)),
             site=site or str(getattr(adapter, "site_id", "") or ""),
-            user_agent=str(getattr(adapter, "user_agent", "") or ""),
         )
 
     # --- the four endpoints ------------------------------------------------

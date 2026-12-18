@@ -114,6 +114,21 @@ def _task_note(role: str, novel, chapter, db: DB) -> str:
     lines = [
         f"Novel: {novel['title'] or novel['url']} (#{novel['id']}), chapter {chapter['number']} — {chapter['title'] or 'untitled'}.",
     ]
+    if role == "translator":
+        # The last run of *this* source text, whatever it decided: a note about a draft that was
+        # refused for a shape is advice about this one, and a chapter re-scraped into a new revision
+        # or translated successfully since is not owed it.
+        last = repo.latest_agent_run(db, int(chapter["id"]), "translator")
+        if (
+            last is not None
+            and int(last.get("revision_id") or 0) == int(chapter["current_revision"] or 0)
+            and str(last["state"]) == "refused"
+            and str(last["reason"] or "").strip()
+            and agent_result.shape_problems(last["problems"])
+        ):
+            lines.append(
+                f"The last draft of this chapter was refused: {str(last['reason']).strip()}. " + agent_result.shape_note(last["problems"])
+            )
     if not rows:
         lines.append(
             "The library has no entries yet, so every name in this chapter is yours to decide. "

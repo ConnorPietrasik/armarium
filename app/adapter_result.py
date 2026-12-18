@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from app import adapter_loop, jobs, repo, translate_contract
 from app.db import DB
@@ -22,6 +23,7 @@ def apply_draft(
     readback,
     usage: dict,
     events_path: str,
+    sleep: object = time.sleep,
 ) -> dict:
     """A drafted adapter: run it, then route it — to review, back for another attempt, or to a stop."""
     novel_id = int(result["novel_id"] or 0) or 0
@@ -56,7 +58,18 @@ def apply_draft(
             usage,
         )
 
-    checks = adapter_loop.check(db, store, vm, site_id=site_id, source=source, evidence=evidence, novel_id=novel_id)
+    checks, evidence_path, graded_evidence = adapter_loop.grade(
+        db,
+        store,
+        vm,
+        site_id=site_id,
+        source=source,
+        url=url,
+        novel_id=novel_id,
+        evidence=evidence,
+        evidence_path=str(payload.get("evidence") or ""),
+        sleep=sleep,
+    )
     blocking = list(checks.get("blocking") or [])
     _, draft_path = store.put_text(
         DRAFT_KIND,
@@ -68,7 +81,7 @@ def apply_draft(
                 "url": url,
                 "source": source,
                 "report": report,
-                "evidence": str(payload.get("evidence") or ""),
+                "evidence": evidence_path or str(payload.get("evidence") or ""),
                 "check": checks.get("path"),
                 "job_id": str(result["job_id"]),
                 "model": _model_for(db, "adapter_drafter"),
@@ -118,10 +131,10 @@ def apply_draft(
             url=url,
             site_id=site_id,
             round_=round_ + 1,
-            evidence_path=str(payload.get("evidence") or ""),
+            evidence_path=str(evidence_path or payload.get("evidence") or ""),
             findings=blocking,
             prior_draft=draft_path,
-            render=adapter_loop.wants_render(blocking, evidence),
+            render=adapter_loop.wants_render(blocking, graded_evidence),
         )
         nxt = "redraft" if queued is not None else "no redraft: the site is out of service"
 

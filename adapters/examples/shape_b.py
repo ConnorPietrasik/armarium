@@ -27,8 +27,6 @@ ADAPTER_VERSION = "1.0.0"
 
 HOSTS: tuple[str, ...] = ("shape-b.example",)
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) ArmariumExampleAgent/1.0 (shape B reference)"
-
 PAGE_RE = re.compile(r"^(?P<stem>/.+?)(?:_(?P<page>\d+))?\.html(?:[?#].*)?$")
 H1_RE = re.compile(r'<h1 class="article-title"[^>]*>(.*?)</h1>', re.S | re.I)
 BID_RE = re.compile(r"bid:\s*(\d+)")
@@ -65,7 +63,6 @@ class ShapeBAdapter:
     site_id = SITE_ID
     adapter_version = ADAPTER_VERSION
     hosts = HOSTS
-    user_agent = USER_AGENT
     needs_browser = False
     transforms = TRANSFORMS
     body_tag = "article"
@@ -79,7 +76,6 @@ class ShapeBAdapter:
 
     def _headers(self, referer: str | None = None) -> dict[str, str]:
         h = {
-            "User-Agent": self.user_agent,
             "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9",
         }

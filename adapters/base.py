@@ -177,7 +177,6 @@ class Adapter(Protocol):
     site_id: str
     adapter_version: str
     hosts: tuple[str, ...]
-    user_agent: str
     needs_browser: bool = False
     transforms: tuple[Step, ...]
     body_tag: str

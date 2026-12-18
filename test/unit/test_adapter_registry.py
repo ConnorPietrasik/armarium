@@ -32,7 +32,6 @@ class adapter:
     site_id = "goodsite"
     adapter_version = "1.0.0"
     hosts = ("good.example",)
-    user_agent = "Mozilla/5.0 ArmariumTest/1.0"
     transforms = ()
     body_tag = "div"
     body_attrs = (("id", "Content"),)
@@ -589,7 +588,6 @@ class adapter:
     site_id = "goodsite"
     adapter_version = "1.0.0"
     hosts = ("good.example",)
-    user_agent = "Mozilla/5.0 ArmariumTest/1.0"
     transforms = ()
     body_tag = "div"
     body_attrs = (("id", "Content"),)

@@ -627,6 +627,7 @@ FINDING_KINDS = (
     "wrong_identity",
     "overfetch",
     "note_lost",
+    "truncated_chapter",
     "fragile",
     "unsafe",
     "other",

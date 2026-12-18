@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -117,8 +118,19 @@ class VMClient:
             {"site_id": site_id, "source": source, "digest": digest, "note": note},
         )
 
-    def fetch_pages(self, url: str, *, limit: int | None = None, budget_s: float | None = None, render: bool = False) -> dict:
-        """Fetch the pages an adapter has to be written from. `render` loads each one through the box's browser too."""
+    def fetch_pages(
+        self,
+        url: str,
+        *,
+        limit: int | None = None,
+        budget_s: float | None = None,
+        render: bool = False,
+        extra: Sequence[str] = (),
+    ) -> dict:
+        """Fetch the pages an adapter has to be written from. `render` loads each one through the box's browser too.
+
+        `extra` are urls instead of a walk: the pages a draft asked for and the evidence did not hold.
+        """
         body: dict = {"url": url}
         if limit:
             body["limit"] = int(limit)
@@ -127,6 +139,8 @@ class VMClient:
             body["budget_s"] = budget
         if render:
             body["render"] = True
+        if extra:
+            body["extra"] = [str(u) for u in extra]
         return self._post("/dispatch/evidence", body)
 
     def check_adapter(self, site_id: str, source: str, pages: list[dict], url: str = "", *, timeout_s: float = 180.0) -> dict:

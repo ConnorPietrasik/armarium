@@ -117,12 +117,12 @@ def test_a_page_without_the_article_element_raises_instead_of_returning_nothing(
         adapter.chapter(fetch, ref)
 
 
-def test_pages_are_fetched_with_the_sites_one_user_agent_and_a_referer(adapter, probe, fetch):
+def test_pages_carry_a_referer_and_no_declared_user_agent(adapter, probe, fetch):
     adapter.probe(fetch, INDEX)
     adapter.chapter(fetch, probe.chapters[0])
     assert len(fetch.calls) >= 3, "the probe fixture, the probe here, and the page"
     for _, headers in fetch.calls:
-        assert headers["User-Agent"] == adapter.user_agent
+        assert "User-Agent" not in headers, "the UA is the browser's to announce, not the adapter's to declare"
     url, headers = fetch.calls[-1]
     assert url.endswith(f"{STEM}_2.html"), url
     assert headers["Referer"] == INDEX, "a content page arrives from the novel's own page"

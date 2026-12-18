@@ -240,3 +240,85 @@ def paginated_like(
         blurb=identity,
         sample=f"/gl/{book_id}_2.html",
     )
+
+
+def split_like(
+    *,
+    book_id: str = "4820913",
+    sid: str = "7714",
+    host: str = "shape-c.example",
+    chapters: int = 8,
+    seed: str = "shape-c",
+    unmarked: tuple[int, ...] = (7,),
+) -> SyntheticSite:
+    """Shape C: a list of chapters, and each chapter cut over consecutive pages.
+
+    The directory links the first piece of every chapter and nothing else, which is the whole point
+    of the shape: a walk of the site can never find the second piece on its own, so an adapter that
+    stitches has to name the URL of a page nobody fetched.
+    """
+    title, author = SYNTH_TITLE, SYNTH_AUTHOR
+    blurb = paragraph(f"{seed}|blurb", 40, 70)
+    # One chapter of one piece and one of three, so "stop where the page says the chapter ends" is
+    # not a rule that only ever has one answer to check against. One chapter carries no piece marker
+    # at all: there the only thing that says a page continues a chapter is the URL's own shape.
+    pieces = {n: (1 if n == 2 else 3 if n == 5 else 2) for n in range(1, chapters + 1)}
+    # The author renumbered two chapters, so the directory prints 第5章 where it prints 第4章's page.
+    # A chapter numbered from its own title comes out of probe() out of order and the book is shelved
+    # backwards; the position in the list is the reading order, and that is what shape C numbers by.
+    called = {n: n for n in range(1, chapters + 1)}
+    if chapters >= 5:
+        called[4], called[5] = 5, 4
+
+    def heading(n: int) -> str:
+        return f"第{called[n]}章 {words(f'{seed}|t|{n}', 4)}"
+
+    latest = "".join(f'<li><a href="/{book_id}/{sid}_{n}.html">{heading(n)}</a></li>' for n in range(chapters, max(chapters - 5, 0), -1))
+    listing = "".join(f'<li><a href="/{book_id}/{sid}_{n}.html">{heading(n)}</a></li>' for n in range(1, chapters + 1))
+    index = (
+        '<!DOCTYPE html><html><head><meta charset="utf-8">'
+        f"<title>{title}章節列表 - {host}</title>"
+        f'<meta name="description" content="{title}, {author}在線閱讀">'
+        "</head><body>"
+        f'<nav><a href="https://{host}/">首页</a><a href="/{book_id}/">{title}</a></nav>'
+        f'<div class="chaplist"><div class="header"><h3><span>{title}...最新章節</span></h3></div>'
+        f'<ul class="flex">{latest}</ul>'
+        f'<div class="header has-btn"><h3><span>{title}...全部章节</span></h3></div>'
+        + f"<ul>{listing}</ul></div>"
+        + f'<div class="intro"><p>{blurb}</p></div>'
+        "</body></html>"
+    )
+    paths: dict[str, bytes] = {f"/{book_id}/dir": index.encode("utf-8")}
+    for n in range(1, chapters + 1):
+        total = pieces[n]
+        head = heading(n)
+        paras = chapter_paragraphs(n, 6 * total, seed)
+        for p in range(1, total + 1):
+            chunk = paras[(p - 1) * 6 : p * 6]
+            nxt = f"/{book_id}/{sid}_{n}_{p + 1}.html" if p < total else f"/{book_id}/{sid}_{n + 1}.html"
+            mark = "" if n in unmarked else f" ({p}/{total})"
+            body = "".join(f"<p>\u3000\u3000{x}</p>" for x in chunk)
+            ad = f'<div class="adBlock" data-ad="tamedia"><script>var ad = 1;</script><p>如果覺得本書不錯,請記得加入書架哦 {host}</p></div>'
+            paths[f"/{book_id}/{sid}_{n}.html" if p == 1 else f"/{book_id}/{sid}_{n}_{p}.html"] = (
+                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                f"<title>{head}{mark} - {title}</title></head><body id='read'>"
+                '<div class="header"><ul class="nav"><li><a href="/">首页</a></li>'
+                f'<li><a href="/{book_id}/dir">目錄</a></li></ul></div>'
+                f'<div class="chapter-content"><h1> {head}{mark} </h1>'
+                f'<div class="content py-5">{body}{ad}</div></div>'
+                '<div class="read-prog-info"><span class="prevBtn">上一章</span>'
+                '<span class="nextBtn">下一章</span></div>'
+                f"<script> var nextUrl = '{nxt}'; var prevUrl = '/{book_id}/{sid}_{n}.html';</script>"
+                "</body></html>"
+            ).encode()
+    return SyntheticSite(
+        shape="split",
+        book_id=book_id,
+        title=title,
+        author=author,
+        characters=SYNTH_CHARACTERS,
+        paths=paths,
+        download_hosts=(),
+        blurb=blurb,
+        sample=f"/{book_id}/dir",
+    )

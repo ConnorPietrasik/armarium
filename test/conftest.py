@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from adapters.examples import shape_a, shape_b  # noqa: E402
+from adapters.examples import shape_a, shape_b, shape_c  # noqa: E402
 from app import repo  # noqa: E402
 from app.db import DB, DEFAULT_SETTINGS  # noqa: E402
 from app.fetch import HttpFetcher  # noqa: E402
@@ -38,9 +38,9 @@ CHAPTER_ONE_TITLE = chapter_titles(61, "shape-a|titles")[0].split(" ", 1)[1]
 
 @pytest.fixture(scope="session", autouse=True)
 def reference_adapters_installed():
-    """Install the two reference adapters the way the app installs any adapter: source through the gate."""
+    """Install the reference adapters the way the app installs any adapter: source through the gate."""
     REGISTRY.clear()
-    for module in (shape_a, shape_b):
+    for module in (shape_a, shape_b, shape_c):
         REGISTRY.load_text(module.SITE_ID, Path(module.__file__).read_text(encoding="utf-8"))
     yield
     REGISTRY.clear()

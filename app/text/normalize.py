@@ -35,7 +35,9 @@ TRUNCATION_MARKERS: tuple[str, ...] = (
 
 AUTHOR_NOTE_MARKERS: tuple[str, ...] = ("作者有话要说", "作者有话说", "作者说", "本文作者")
 
-_ZERO_WIDTH = re.compile(r"[\u200b-\u200f\ufeff\u2060]")
+#: What `strip_zero_width` deletes. Public because the acceptance battery compares a page against a
+#: chapter and cannot reach for what a transform it does not own deletes.
+ZERO_WIDTH = re.compile(r"[\u200b-\u200f\ufeff\u2060]")
 _IDEOGRAPHIC_INDENT = re.compile(r"^[　\s\t]+")
 _BLANK_RUN = re.compile(r"\n{3,}")
 
@@ -76,7 +78,7 @@ def _indent():
 
 @transform("strip_zero_width")
 def _zwsp():
-    return lambda t: _ZERO_WIDTH.sub("", t)
+    return lambda t: ZERO_WIDTH.sub("", t)
 
 
 @transform("strip_watermarks")

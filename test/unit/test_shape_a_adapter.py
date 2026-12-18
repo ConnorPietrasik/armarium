@@ -9,7 +9,7 @@ import pytest
 
 from adapters.base import PACE, Blocked, cross_check
 from adapters.examples.shape_a import HOSTS, ShapeAAdapter
-from app.fetch import HttpFetcher
+from app.fetch import DEFAULT_USER_AGENT, HttpFetcher
 from test.mocks.synthetic_site import SYNTH_AUTHOR, SYNTH_TITLE, chapter_titles
 
 BOOK = "27965"
@@ -75,8 +75,11 @@ def test_ua_is_fixed_per_site(adapter, site, probe):
         adapter.chapter(fetch, probe.numbered[0])
         adapter.chapter(fetch, probe.numbered[1])
     uas = {r["ua"] for r in site.requests}
-    assert uas == {adapter.user_agent}
-    assert "ArmariumExampleAgent" in adapter.user_agent
+    # One UA for the whole site, and it is the box's: the adapter declares none of its own. A
+    # visitor who changes what they call themselves between requests is a louder fingerprint than
+    # any one of them is.
+    assert len(uas) == 1, uas
+    assert uas == {DEFAULT_USER_AGENT}, uas
 
 
 def test_bulk_links_are_discovered_not_constructed(adapter, site, probe):

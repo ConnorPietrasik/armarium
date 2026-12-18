@@ -16,7 +16,7 @@ def capture(monkeypatch):
     """Record the timeout every call actually goes out with, and answer 200 to all of them."""
 
     def fake_post(url, *, json, timeout, headers):
-        POSTED.append({"url": url, "timeout": timeout})
+        POSTED.append({"url": url, "timeout": timeout, "body": json})
         return httpx.Response(200, json={"ok": True})
 
     def fake_get(url, *, timeout, headers):
@@ -112,3 +112,14 @@ def test_a_guest_that_never_accepts_a_connection_is_not_called_slow():
             client().dispatch_scrape(novel_id=1, url="http://x/read/1/")
     assert "not reachable" in got.value.reason, got.value.reason
     assert "stopped responding" not in got.value.reason, got.value.reason
+
+
+def test_a_top_up_names_the_pages_on_the_wire_and_a_walk_does_not():
+    """`extra` is the whole difference between the two kinds of ask: urls instead of a walk. A guest
+    that never saw the key would walk the directory again and answer nothing the draft needed.
+    """
+    c = client()
+    c.fetch_pages("http://x/read/1/")
+    assert "extra" not in POSTED[-1]["body"], POSTED[-1]["body"]
+    c.fetch_pages("http://x/read/1/", extra=["http://x/read/1_2.html", "http://x/read/1_3.html"])
+    assert POSTED[-1]["body"]["extra"] == ["http://x/read/1_2.html", "http://x/read/1_3.html"], POSTED[-1]["body"]

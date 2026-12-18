@@ -6,6 +6,7 @@ import base64
 import json
 import re
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from app.store import Store
 from app.translate_contract import Job
 from app.vm_client import VMClient, VMError
 
-EXAMPLES = ("shape_a.py", "shape_b.py")
+EXAMPLES = ("shape_a.py", "shape_b.py", "shape_c.py")
 CONTRACT_FILE = "contract/adapters_base.py"
 # The contract names the types an adapter returns; these are the functions it may call. Sent with it
 # because a drafter that guesses a name here spends the round on an ImportError instead of the site.
@@ -44,12 +45,13 @@ def _no_evidence(url: str, detail: str) -> Pipeline:
 def gather(
     db: DB,
     store: Store,
-    vm: VMClient,
+    vm: VMClient | None,
     *,
     url: str,
     novel_id: int,
     evidence_path: str = "",
     render: bool = True,
+    extra: Sequence[str] = (),
 ) -> tuple[dict, str]:
     """The pages an adapter is to be written against, from the guest, once per novel.
 
@@ -58,56 +60,131 @@ def gather(
     a permutation to a machine and a book to a reader — without it, nothing in the pipeline can tell
     an extract that reads like prose from one that is a shuffled copy of the chapter. It costs a
     request a page.
+
+    `extra` is the other kind of walk: those urls and nothing else, merged into the evidence at
+    `evidence_path` rather than replacing it. It is how a site that splits one chapter over several
+    pages gets read at all — the directory links the first piece and no second piece, so the pages a
+    stitching draft needs can only come from the draft saying so.
     """
+    held: dict = {}
     if evidence_path:
         try:
-            return json.loads(store.text_of(evidence_path)), evidence_path
+            got = json.loads(store.text_of(evidence_path))
         except (OSError, ValueError) as e:
             raise Pipeline(f"stored evidence at {evidence_path} is unreadable: {e}") from e
+        if not isinstance(got, dict):
+            # A top-up merges into what is stored at this path; a file that is not an evidence
+            # document would be replaced in silence, and the walk's pages gone without a word.
+            raise Pipeline(f"stored evidence at {evidence_path} is not an evidence document")
+        held = got
+    if evidence_path and not extra:
+        return held, evidence_path
     if vm is None:
         raise Pipeline("no scraper VM configured, so there is no way to look at the site")
     settings = dict(db.setting("provider") or {})
     limit = int(settings.get("adapter_evidence_pages") or scrape_contract.EVIDENCE_PAGES)
     budget = float(settings.get("adapter_evidence_budget_s") or 0) or None
     try:
-        out = vm.fetch_pages(url, limit=limit, budget_s=budget, render=render)
+        out = vm.fetch_pages(url, limit=limit, budget_s=budget, render=render, extra=extra)
     except VMError as e:
         raise _no_evidence(url, e.detail) from e
     pages = [p for p in (out.get("pages") or []) if isinstance(p, dict)]
     if not any(p.get("text") for p in pages):
         why = str(out.get("stopped") or out.get("error") or "no page carried any text")
-        raise Pipeline(f"the guest reached the site and brought back nothing readable: {why}")
+        if not extra:
+            raise Pipeline(f"the guest reached the site and brought back nothing readable: {why}")
+    failures = out.get("failures") or []
+    meta = dict(out.get("meta") or {})
+    if held:
+        pages = _merge(held.get("pages") or [], pages)
+        failures = _merge(held.get("failures") or [], failures)
+        # A url that came back as a page is not a failure any more.
+        served = {str(p.get("url")) for p in pages}
+        failures = [f for f in failures if str(f.get("url")) not in served]
+        # The document's meta describes the walk the pages came from: a top-up's own counts and stop
+        # reason are about a second, smaller operation, and must not stand in for the first's.
+        meta = dict(held.get("meta") or {})
+        meta["asked_for"] = list(dict.fromkeys([*(_asked_for(held)), *(_asked_for(out))]))
+    doc = {
+        "url": url,
+        "pages": pages,
+        "failures": failures,
+        "meta": meta,
+        "pacing": out.get("pacing"),
+        # A top-up asks for pages only, so it must not undo the DOMs the first walk already paid for.
+        "rendered": bool(render) or any(p.get("rendered_b64") for p in pages),
+    }
     _, path = store.put_text(
         EVIDENCE_KIND,
         novel_id,
-        json.dumps({"url": url, "pages": pages, "pacing": out.get("pacing"), "rendered": bool(render)}),
+        json.dumps(doc),
     )
     shown = sum(1 for p in pages if p.get("rendered_b64"))
     db.event(
         "adapter",
-        f"evidence gathered from {url}: {len(pages)} page(s)" + (f", {shown} of them through the browser" if render else ""),
+        (f"asked the site for {len(extra)} page(s) a draft needed: " if extra else "")
+        + f"evidence gathered from {url}: {len(pages)} page(s)"
+        + (f", {shown} of them through the browser" if render else ""),
         novel_id=novel_id,
     )
-    return {"url": url, "pages": pages}, path
+    return doc, path
+
+
+def _asked_for(doc: dict) -> list:
+    return [str(u) for u in ((doc.get("meta") or {}).get("asked_for") or [])]
+
+
+def _merge(held: Sequence[dict], more: Sequence[dict]) -> list[dict]:
+    """Pages already in hand stay, and a page asked for again replaces its earlier copy."""
+    by_url = {str(p.get("url")): p for p in held if isinstance(p, dict)}
+    for page in more:
+        if isinstance(page, dict):
+            by_url[str(page.get("url"))] = page
+    return list(by_url.values())
+
+
+def walked_dom(evidence: dict) -> bool:
+    """Did this walk leave a DOM behind? One answer, read the same way by the pool below and by the
+    top-up that decides whether a page it goes and fetches has to be rendered too.
+    """
+    return any(p.get("rendered_b64") for p in evidence.get("pages") or [] if isinstance(p, dict))
+
+
+def evidence_urls(evidence: dict, *, browser: bool = False) -> set[str]:
+    """Urls the evidence can serve a chapter from — the pool `ReplayFetcher` builds for that tier.
+
+    A browser tier replays from the DOM, so bytes alone are not holding a page for it. Only once the
+    walk has rendered something: a walk that rendered nothing is a box with no browser, and asking
+    that box a second time is a loop and not a fallback.
+    """
+    pages = [p for p in evidence.get("pages") or [] if isinstance(p, dict)]
+    rendered = walked_dom(evidence)
+    out = set()
+    for page in pages:
+        held = page.get("rendered_b64") if browser and rendered else page.get("raw_b64")
+        if held:
+            out.add(str(page.get("url")))
+    return out
 
 
 def page_files(evidence: dict) -> dict[str, str]:
     """The evidence as an agent can be shown it: HTML as text, and a manifest that says what is what."""
     files: dict[str, str] = {}
+    pages = [*(evidence.get("pages") or []), *(evidence.get("failures") or [])]
     manifest: list[dict[str, Any]] = []
-    for i, page in enumerate(evidence.get("pages") or [], start=1):
+    for i, page in enumerate(pages, start=1):
         name = f"pages/{i:02d}-{_slug(str(page.get('name') or page.get('url') or 'page'))}.html"
         text = str(page.get("text") or "")
         if not text:
-            manifest.append(
-                {
-                    "file": name,
-                    "url": page.get("url"),
-                    "status": page.get("status"),
-                    "outside": bool(page.get("outside")),
-                    "error": str(page.get("error") or ""),
-                }
-            )
+            absent: dict[str, Any] = {
+                "url": page.get("url"),
+                "status": page.get("status"),
+                "outside": bool(page.get("outside")),
+                "error": str(page.get("error") or ""),
+            }
+            if page.get("asked_for"):
+                absent["asked_for"] = True
+            manifest.append(absent)
             continue
         files[name] = text
         entry: dict[str, Any] = {
@@ -117,6 +194,8 @@ def page_files(evidence: dict) -> dict[str, str]:
             "outside": bool(page.get("outside")),
             "chars": len(text),
         }
+        if page.get("asked_for"):
+            entry["asked_for"] = True
         if page.get("rendered_b64"):
             dom = base64.b64decode(str(page["rendered_b64"])).decode("utf-8", "replace")
             shown = f"pages/{i:02d}-{_slug(str(page.get('name') or page.get('url') or 'page'))}.rendered.html"
@@ -140,7 +219,10 @@ def page_files(evidence: dict) -> dict[str, str]:
                 "not give: the status and error are the fact, and it is a fact worth reading. "
                 "`rendered` is the same url loaded through a browser: when `same_as_bytes` is false "
                 "the two disagree, and one of them is not the page a reader sees. `bytes_empty` means "
-                "the bytes carried no words, so the rendered copy is the page."
+                "the bytes carried no words, so the rendered copy is the page. `asked_for: true` means "
+                "a page an earlier attempt asked for and the first walk could not find — usually the "
+                "second piece of a chapter this site splits over several pages, and the reason such a "
+                "chapter can be pieced back together at all."
             ),
         },
         indent=1,
@@ -199,7 +281,7 @@ def draft_job(
     evidence: dict,
     prior: dict | None = None,
 ) -> Job:
-    """The drafting run's directory: the pages, the contract, two worked examples, and last attempt."""
+    """The drafting run's directory: the pages, the contract, the worked examples, and last attempt."""
     files: dict[str, str] = {
         "brief.md": _draft_brief(url=url, site_id=site_id, round_=round_, evidence=evidence, prior=prior),
         "job.json": json.dumps(
@@ -305,6 +387,10 @@ def _dom_of(page: dict) -> str:
 
 def _review_brief(*, url: str, site_id: str, checks: dict, round_: int = 1) -> str:
     blocking = [f for f in checks.get("findings") or [] if f.get("blocking")]
+    # `probe` is absent exactly when probe() raised, and "0 chapter reference(s)" there reads as "the
+    # site has no chapters" — the opposite of the finding beside it.
+    chapters = (checks.get("probe") or {}).get("chapters")
+    probe = f"{len(chapters or [])} chapter reference(s)" if chapters is not None else "no probe summary: probe() raised"
     return (
         "\n".join(
             [
@@ -314,7 +400,7 @@ def _review_brief(*, url: str, site_id: str, checks: dict, round_: int = 1) -> s
                 "",
                 f"The automated run said: {'ok' if checks.get('ok') else 'not ok'}; "
                 f"{len(blocking)} blocking finding(s); probe found "
-                f"{(checks.get('probe') or {}).get('chapters', '?')} chapter reference(s); "
+                f"{probe}; "
                 f"{len(checks.get('samples') or [])} chapter(s) extracted.",
                 "",
                 "Your instructions are in `agent-config/roles/adapter_reviewer.md`. The machine already "
@@ -463,6 +549,10 @@ def check(
         "fetched": said.get("fetched"),
         "tier": said.get("tier"),
         "rendered": said.get("rendered"),
+        # The pages this verdict wanted and the evidence did not hold: `grade` goes and fetches them
+        # and asks the same draft again, which is the only way a site that splits a chapter over
+        # several pages can be graded at all.
+        "needed": [str(u) for u in (said.get("needed") or ())],
         "guest_said": there.get("ok") if there is not None else None,
     }
     _, path = store.put_text(CHECK_KIND, novel_id, json.dumps(out | {"samples": said.get("samples")}))
@@ -475,6 +565,143 @@ def check(
         novel_id=novel_id,
     )
     return out
+
+
+# How far the pipeline will go to give a draft the pages it asked for. A page that declares "(1/4)"
+# names all of its pieces at once, so one pass is usually enough; five is for a site that only shows
+# the next page on the page it served, and it is a bound because a draft with a wrong idea about a
+# URL would otherwise keep asking the site for a page that is not there. `TOPUP_PAGES` is the same
+# bound counted in requests.
+TOPUP_PASSES = 5
+#: The default for the `adapter_topup_pages` setting, which is the operator's to move: how much of a
+#: site one draft is allowed to be sent back for.
+TOPUP_PAGES = 24
+
+
+def topup_pages(db: DB) -> int:
+    """How many pages one draft's top-up may ask the site for. 0 fetches none."""
+    value = (db.setting("provider") or {}).get("adapter_topup_pages")
+    return TOPUP_PAGES if value is None else max(0, int(value))
+
+
+def grade(
+    db: DB,
+    store: Store,
+    vm: VMClient | None,
+    *,
+    site_id: str,
+    source: str,
+    url: str,
+    novel_id: int,
+    evidence: dict,
+    evidence_path: str = "",
+    sleep: object = time.sleep,
+) -> tuple[dict, str, dict]:
+    """Check a draft, going and fetching any page it needed first, and report the last verdict.
+
+    A site that splits one chapter over several pages links its first piece from the directory and
+    nothing else, so no walk can bring back the second piece — and a draft that stitches cannot be
+    graded without it. The draft names what it needed; the guest fetches exactly that, politely, and
+    the same draft is checked again against the fuller evidence. What the draft said is not a reason
+    to believe the page exists: if the site does not answer it, the next check says so.
+
+    The evidence that came back is handed out beside the verdict and its path: a top-up can add pages
+    and DOMs, so a caller deciding what the *next* round has to pay for has to ask about the evidence
+    this verdict was reached on and not the one it walked in with.
+    """
+    checks = check(db, store, vm, site_id=site_id, source=source, evidence=evidence, novel_id=novel_id, sleep=sleep)
+    path = str(evidence_path or "")
+    seed_host = host_of(url)
+    asked: set[str] = set()
+    #: what the site itself left unanswered. The only thing a downgrade is allowed to be about: a page
+    #: the bound never reached, a guest that could not be reached, or a url off the book's own host are
+    #: none of them an answer the site gave.
+    unanswered: set[str] = set()
+    spent = 0
+    bound = topup_pages(db)
+    for _ in range(TOPUP_PASSES):
+        if vm is None or checks.get("unavailable") or not checks.get("graded", True):
+            # Evidence too thin to grade is the site's answer, not the draft's, and the caller parks on
+            # it: going and fetching a page or two would turn "this site gave us one page" into a
+            # verdict about a draft nobody can grade.
+            break
+        # The guest replays from the DOM for a browser tier, so a page the walk only fetched over
+        # HTTP is one this draft cannot read and has to go and get rendered.
+        browser = str(checks.get("tier") or "") == "browser"
+        wanted = [
+            u
+            for u in (checks.get("needed") or ())
+            if u not in evidence_urls(evidence, browser=browser)
+            and u not in asked
+            # A top-up only ever asks the book's own host, so a url off it can never come back and a
+            # verdict must not be downgraded for a page nobody was ever going to be sent to get.
+            and (not seed_host or host_of(u) == seed_host)
+        ]
+        if not wanted or spent >= bound:
+            break
+        wanted = wanted[: bound - spent]
+        if not path:
+            # A top-up merges into the stored document; with no path there is nothing to merge into,
+            # and gathering `extra` alone would answer with the top-up's pages and nothing else.
+            _, path = store.put_text(EVIDENCE_KIND, novel_id, json.dumps(evidence))
+        asked.update(wanted)
+        spent += len(wanted)
+        try:
+            # A site the first walk rendered is a site whose pages are read through the browser, and
+            # the pieces asked for since are no less rendered; merging keeps the DOMs already paid for.
+            evidence, path = gather(
+                db, store, vm, url=url, novel_id=novel_id, evidence_path=path, render=walked_dom(evidence), extra=wanted
+            )
+        except Pipeline as e:
+            db.event("adapter", f"{site_id}: the pages this draft needed could not be fetched: {e}", novel_id=novel_id)
+            break
+        # What came back is what the site answered: a browser-tier page whose render failed still
+        # came back, and "the site answered none of them" has to be about the site, not the render.
+        answered = {str(p.get("url")) for p in (evidence.get("pages") or []) if isinstance(p, dict)}
+        declined = {str(f.get("url")) for f in (evidence.get("failures") or []) if isinstance(f, dict)}
+        gained = [u for u in wanted if u in answered]
+        # Only a refusal the guest recorded is the site's answer. A url the budget stranded was never
+        # put on the wire, and the site cannot have declined what it never saw.
+        unanswered.update(u for u in wanted if u in declined and u not in answered)
+        db.event(
+            "adapter",
+            f"{site_id}: this draft needed {len(wanted)} page(s) the evidence did not hold; "
+            + (
+                f"{len(gained)} came back and the draft was graded again"
+                if gained
+                else "the site answered none of them, so the draft was graded on what it already had"
+            ),
+            novel_id=novel_id,
+        )
+        if not gained:
+            # The evidence gained no page, so the next check would grade the pages it just graded
+            # and answer the same way: the verdict stands on what it already had.
+            break
+        checks = check(db, store, vm, site_id=site_id, source=source, evidence=evidence, novel_id=novel_id, sleep=sleep)
+    # A verdict that passed while naming a page the site was asked for and did not answer has not seen
+    # the whole chapter, and it does not activate on one.
+    unheld = [u for u in (checks.get("needed") or ()) if u in unanswered]
+    if unheld and checks.get("ok") and checks.get("graded", True) and not checks.get("unavailable"):
+        finding = {
+            "kind": "coverage",
+            "detail": (
+                f"the draft's chapters need page(s) the site did not answer, e.g. {unheld[:3]}, and a check "
+                "that passed without them is a check on a chapter this site has not been shown to serve"
+            ),
+            "blocking": True,
+        }
+        said = json.loads(store.text_of(str(checks.get("path") or "")))
+        said["ok"] = False
+        said["findings"] = [finding, *(said.get("findings") or [])]
+        said["blocking"] = [f for f in said["findings"] if f.get("blocking")]
+        _, check_path = store.put_text(CHECK_KIND, novel_id, json.dumps(said))
+        checks = {**checks, "ok": False, "findings": said["findings"], "blocking": said["blocking"], "path": check_path}
+        db.event(
+            "adapter",
+            f"{site_id}: the check passed on a draft that needs page(s) the site did not answer; the verdict is downgraded",
+            novel_id=novel_id,
+        )
+    return checks, path, evidence
 
 
 # --- queue ---------------------------------------------------------------

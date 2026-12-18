@@ -106,7 +106,7 @@ def novel(agent_db: DB, agent_store: Store) -> int:
             path=f"cast/{entry.slug}.md",
         )
     repo.set_novel_library(agent_db, novel_id, str(library.root))
-    jobs.enqueue(agent_db, "translate", novel_id=novel_id, chapter_id=chapter_id)
+    jobs.enqueue(agent_db, "translate", novel_id=novel_id, chapter_id=chapter_id, payload={"revision": revision_id})
     return novel_id
 
 
@@ -388,6 +388,193 @@ def test_a_refused_draft_is_not_paid_for_twice(agents):
     assert len(agents["vm"].translate_jobs) == 1, f"the refused chapter was dispatched again: {again!r}"
     runs = repo.agent_runs(agents["db"], agents["novel_id"])
     assert len(runs) == 1 and runs[0]["state"] == "refused", runs
+
+
+MERGED = (
+    "Chapter One\n\n"
+    "The gate of Qingyun Sect stood above the clouds, and the wind was loud. Ming Ye stood there a long "
+    "time, and did not go up.\n"
+)
+
+
+def test_a_draft_that_merged_two_paragraphs_is_translated_again(agents):
+    """The paragraph count is right to refuse the draft and wrong to lose the chapter to it.
+
+    A line of dialogue no longer than 哞！ is a paragraph like any other, and merging two of them is
+    the slip a translator makes on a book full of them. The refused run stays refused; what comes
+    back is a second draft, and it is told what the first one did.
+    """
+    agents["vm"].pi_script = _script({"draft.md": MERGED})
+    out = _run(agents)
+    run = repo.get_agent_run(agents["db"], out.jobs[-1]["job_id"])
+    assert run["state"] == "refused", run["reason"]
+    assert "source has 3 paragraphs, the draft has 2" in str(run["reason"]), run["reason"]
+    assert _chapter(agents["db"], agents["chapter_id"])["state"] == "extracted", "the chapter was left failed"
+    # The row is `extracted` again, but the refusal is why it is not final: it is the operator's to
+    # read there, and a retry note that replaced it would leave the row saying only that something
+    # is happening.
+    why = str(_chapter(agents["db"], agents["chapter_id"])["failure_reason"])
+    assert "source has 3 paragraphs, the draft has 2" in why, why
+    assert "translating again" in why, why
+    queued = [
+        tuple(r)
+        for r in agents["db"].conn.execute("select state, attempts from jobs where type = 'translate' and state in ('ready','claimed')")
+    ]
+    assert queued == [("ready", 0)], f"nothing is queued to translate it again: {queued}"
+
+    _good(agents)
+    agents["worker"].tick(max_jobs=8)
+    assert len(agents["vm"].translate_jobs) == 2, "the retry never left"
+    job = agents["vm"].translate_jobs[-1]
+    assert "source has 3 paragraphs, the draft has 2" in job["files"]["brief.md"], "the retry was not told"
+    assert "one paragraph of draft.md" in job["files"]["brief.md"], "and it was not told what to do about it"
+    assert _chapter(agents["db"], agents["chapter_id"])["current_translation"], "the second draft was not stored"
+
+
+def test_a_chapter_is_not_translated_forever(agents):
+    """The retry is bounded: past it the chapter is failed, and the events say how many times."""
+    agents["vm"].pi_script = _script({"draft.md": MERGED})
+    for _ in range(agent_result.SHAPE_RETRIES + 2):
+        agents["worker"].tick(max_jobs=8)
+    attempts = int(agents["db"].conn.execute("select count(*) from jobs where type = 'translate'").fetchone()[0])
+    assert attempts == agent_result.SHAPE_RETRIES + 1, f"{attempts} drafts of one chapter"
+    open_jobs = [
+        tuple(r) for r in agents["db"].conn.execute("select state from jobs where type = 'translate' and state in ('ready','claimed')")
+    ]
+    assert open_jobs == [], f"a chapter is still being translated after {attempts} refused drafts: {open_jobs}"
+    said = [
+        r[0]
+        for r in agents["db"].conn.execute(
+            "select message from events where novel_id = ? and message like '%shape%'", (agents["novel_id"],)
+        )
+    ]
+    assert len(said) == agent_result.SHAPE_RETRIES, said
+    assert _chapter(agents["db"], agents["chapter_id"])["state"] == "failed"
+
+
+def test_the_advice_a_retry_is_given_is_the_advice_for_that_mistake():
+    """Both kinds are reachable through `SHAPE_KINDS`, and paragraph advice on a draft that kept every
+    paragraph and threw away the chapter is advice about a different mistake.
+    """
+    merged = [{"kind": "paragraphs", "detail": "source has 3 paragraphs, the draft has 2"}]
+    thin = [{"kind": "short", "detail": "draft is 14% of the source length"}]
+    assert agent_result.shape_problems(merged) and agent_result.shape_problems(thin)
+    assert "one paragraph of draft.md" in agent_result.shape_note(merged)
+    assert "translated in full" in agent_result.shape_note(thin)
+    assert "one paragraph of draft.md" not in agent_result.shape_note(thin)
+    assert "translated in full" not in agent_result.shape_note(merged)
+
+
+def test_a_translate_job_that_never_said_its_revision_still_counts(agents):
+    """The bound counts this chapter's attempts, and a queued job that will not say which revision it
+    was for is an attempt at whatever the chapter holds now.
+
+    Not counting it is how the bound quietly becomes one retry longer the day somebody adds an enqueue
+    site and forgets the key, which is why the count does not depend on every site remembering it.
+    """
+    agents["db"].write("update jobs set payload_json = '{}' where type = 'translate'", ())
+    agents["vm"].pi_script = _script({"draft.md": MERGED})
+    for _ in range(agent_result.SHAPE_RETRIES + 3):
+        agents["worker"].tick(max_jobs=8)
+    attempts = int(agents["db"].conn.execute("select count(*) from jobs where type = 'translate'").fetchone()[0])
+    assert attempts == agent_result.SHAPE_RETRIES + 1, f"{attempts} drafts of one chapter"
+    open_jobs = [
+        tuple(r) for r in agents["db"].conn.execute("select state from jobs where type = 'translate' and state in ('ready','claimed')")
+    ]
+    assert open_jobs == [], f"a chapter is still being translated: {open_jobs}"
+
+
+def test_a_retry_that_cannot_be_queued_does_not_claim_one(agents):
+    """`enqueue` is idempotent and answers with nothing when the chapter is already in the queue.
+
+    Taking that for a queued retry leaves the chapter `extracted` waiting on a job that does not
+    exist — the state the retry exists to avoid — and logs that it is translating again.
+    """
+    db, chapter_id = agents["db"], agents["chapter_id"]
+    repo.set_chapter_state(db, chapter_id, "failed", "translator refused a draft")
+    result = {"role": "translator", "chapter_id": chapter_id, "novel_id": agents["novel_id"], "job_id": "j" * 12}
+    agent_result._translate_again(db, result, [{"kind": "paragraphs", "detail": "source has 3 paragraphs, the draft has 2"}])
+    queued = int(db.conn.execute("select count(*) from jobs where type = 'translate'").fetchone()[0])
+    assert queued == 1, f"the chapter was queued a second time: {queued}"
+    assert _chapter(db, chapter_id)["state"] == "failed", "the chapter was moved with nothing behind it"
+    said = [r[0] for r in db.conn.execute("select message from events where message like '%translating again%'").fetchall()]
+    assert not said, said
+
+
+def test_a_translation_that_succeeded_before_does_not_spend_the_retry_budget(agents):
+    """A translation already stored for this revision is the chapter's history, not an attempt at the
+    draft being refused now: counting it would leave a chapter that was translated once one retry shorter.
+    """
+    db, chapter_id = agents["db"], agents["chapter_id"]
+    revision = int(db.conn.execute("select current_revision from chapters where id = ?", (chapter_id,)).fetchone()["current_revision"])
+    # The chapter's first draft was translated and accepted; two drafts after that were refused.
+    db.write("update jobs set state = 'done', created_at = 1 where type = 'translate'", ())
+    db.insert(
+        "insert into translations(chapter_id, revision_id, created_at, target_path, status) values(?, ?, 10, 'old.md', 'final')",
+        (chapter_id, revision),
+    )
+    for _ in range(2):
+        db.insert(
+            "insert into jobs(type, novel_id, chapter_id, payload_json, priority, state, created_at) "
+            "values('translate', ?, ?, ?, 5, 'failed', 20)",
+            (agents["novel_id"], chapter_id, json.dumps({"revision": revision})),
+        )
+    result = {"role": "translator", "chapter_id": chapter_id, "novel_id": agents["novel_id"], "job_id": "j" * 12}
+    agent_result._translate_again(db, result, [{"kind": "paragraphs", "detail": "source has 3 paragraphs, the draft has 2"}])
+    queued = [tuple(r) for r in db.conn.execute("select state from jobs where type = 'translate' and state in ('ready','claimed')")]
+    assert queued == [("ready",)], f"the retry was not queued: {queued}"
+
+
+def test_a_refusal_for_a_revision_the_chapter_has_left_is_not_retried(agents):
+    """The refusal is advice about one text: a run dispatched for an older revision, whose chapter
+    was re-scraped and translated to final while it was still in the box, is not owed a retry — the
+    chapter keeps its final translation, and the new text has its own queue.
+    """
+    db, chapter_id = agents["db"], agents["chapter_id"]
+    db.write("update jobs set state = 'done' where type = 'translate'", ())
+    old_revision = int(_chapter(db, chapter_id)["current_revision"])
+    new_revision = repo.add_revision(
+        db, chapter_id, raw_html_path=None, extracted_text_path="new.md", content_hash="new-hash", fetch_metadata={}, adapter_version=None
+    )
+    repo.set_current_revision(db, chapter_id, new_revision, content_hash="new-hash", word_count=50)
+    db.insert(
+        "insert into translations(chapter_id, revision_id, created_at, target_path, status) values(?, ?, ?, 'new.md', 'final')",
+        (chapter_id, new_revision, repo.now()),
+    )
+    repo.set_chapter_state(db, chapter_id, "final")
+    result = {"role": "translator", "chapter_id": chapter_id, "novel_id": agents["novel_id"], "job_id": "j" * 12}
+    problems = [{"kind": "paragraphs", "detail": "source has 3 paragraphs, the draft has 2"}]
+    agent_result._translate_again(db, result, problems, run_revision=old_revision)
+    queued = [tuple(r) for r in db.conn.execute("select state from jobs where type = 'translate' and state in ('ready','claimed')")]
+    assert not queued, f"a refusal of the old revision re-queued the chapter: {queued}"
+    assert _chapter(db, chapter_id)["state"] == "final", "the chapter was moved out of its final translation"
+    # and the same refusal for the revision the chapter holds is the retry it is
+    agent_result._translate_again(db, result, problems, run_revision=new_revision)
+    queued = [tuple(r) for r in db.conn.execute("select state from jobs where type = 'translate' and state in ('ready','claimed')")]
+    assert queued == [("ready",)], f"the retry was not queued: {queued}"
+    assert _chapter(db, chapter_id)["state"] == "extracted"
+
+
+def test_a_shape_refusal_with_no_detail_still_says_what_happened(agents):
+    """The event is the operator's only record: a problem that carries no detail must not leave an
+    empty pair of parentheses where the reason goes.
+    """
+    db = agents["db"]
+    db.write("update jobs set state = 'failed' where type = 'translate'", ())
+    result = {"role": "translator", "chapter_id": agents["chapter_id"], "novel_id": agents["novel_id"], "job_id": "j" * 12}
+    agent_result._translate_again(db, result, [{"kind": "paragraphs", "detail": ""}])
+    said = [r[0] for r in db.conn.execute("select message from events where message like '%translating again%'").fetchall()]
+    assert said and "()" not in said[0], said
+
+
+def test_a_draft_that_never_wrote_anything_is_not_translated_again(agents):
+    """The bound is about shape. A run that wrote no draft is a different failure and is not re-asked."""
+    agents["vm"].pi_script = _script({})
+    _run(agents)
+    queued = [
+        tuple(r) for r in agents["db"].conn.execute("select state from jobs where type = 'translate' and state in ('ready','claimed')")
+    ]
+    assert queued == [], f"a run that wrote nothing went back to the queue: {queued}"
 
 
 def test_the_dispatch_pushes_the_router_exception_it_needs(agents):
@@ -995,3 +1182,38 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
     assert "gender" in said and "belongs to" in said, said
     events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
     assert any("librarian: 2 file(s) applied, 2 refused" in m for m in events), events
+
+
+def test_the_retry_bound_is_the_operators_to_move(agents):
+    """A bound on how many drafts a chapter gets is a setting, not a ceiling the app enforces: the
+    count of shape refusals a site earns depends on the book, and moving it is an edit and not a deploy.
+    """
+    db, chapter_id = agents["db"], agents["chapter_id"]
+    result = {"role": "translator", "chapter_id": chapter_id, "novel_id": agents["novel_id"], "job_id": "j" * 12}
+    problems = [{"kind": "paragraphs", "detail": "source has 3 paragraphs, the draft has 2"}]
+    open_jobs = "select state from jobs where type = 'translate' and state in ('ready','claimed')"
+
+    db.write("update jobs set state = 'failed' where type = 'translate'", ())
+    repo.set_chapter_state(db, chapter_id, "failed", "translator refused a draft")
+    db.set_setting("provider", {**(db.setting("provider") or {}), "shape_retries": 0})
+    assert agent_result.shape_retries(db) == 0
+    agent_result._translate_again(db, result, problems)
+    assert not db.conn.execute(open_jobs).fetchall(), "shape_retries 0 still re-asked"
+    assert _chapter(db, chapter_id)["state"] == "failed", "the chapter was moved with nothing behind it"
+
+    db.set_setting("provider", {**(db.setting("provider") or {}), "shape_retries": 4})
+    assert agent_result.shape_retries(db) == 4
+    agent_result._translate_again(db, result, problems)
+    queued = [tuple(r) for r in db.conn.execute(open_jobs)]
+    assert queued == [("ready",)], f"the retry was not queued: {queued}"
+
+
+def test_a_database_from_before_the_setting_falls_back_to_the_default(agents):
+    """A row written before `shape_retries` existed has no such key, and reading it as 0 would take
+    the retry away from every chapter already in flight.
+    """
+    db = agents["db"]
+    provider = {k: v for k, v in (db.setting("provider") or {}).items() if k != "shape_retries"}
+    db.set_setting("provider", provider)
+    assert "shape_retries" not in provider
+    assert agent_result.shape_retries(db) == agent_result.SHAPE_RETRIES

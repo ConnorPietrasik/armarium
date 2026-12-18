@@ -216,12 +216,53 @@ class Chromium:
         # headless alike. The list is armarium-proxy's now, which is where egress is decided anyway.
         self.screen = screen or Screen()
         self._one_at_a_time = threading.Lock()
+        self._natural_ua: str | None = None
 
     @property
     def installed(self) -> bool:
         return bool(shutil.which(self.bin)) and self.screen.available
 
-    def argv(self, port: int, *, site: str = "", user_agent: str = "") -> list[str]:
+    def user_agent(self) -> str:
+        """The user agent this box's browser sends on its own, so the http tier can wear the same one.
+
+        A real browser announces the version it actually is, so the two tiers tell a site the same
+        story and both stay current when the box's browser is updated — where a pinned constant ages
+        into a fingerprint, and mismatches the browser tier. Read from the version the binary reports
+        rather than by starting the browser: it is not kept open, and a start just to be asked is a
+        memory the box has already promised to the renders. "" means there is no browser here to ask,
+        and the caller falls back to its own floor.
+
+        The version goes in the shape the browser itself sends it, which is not the shape `--version`
+        prints — see `_read_user_agent`.
+
+        An empty answer is the moment, not the box: it is asked again next time, so a browser
+        installed after the first ask is still worn. While no binary is there the re-ask costs a
+        `which`, not a start.
+        """
+        if not self._natural_ua:
+            self._natural_ua = self._read_user_agent()
+        return self._natural_ua
+
+    def _read_user_agent(self) -> str:
+        binpath = shutil.which(self.bin)
+        if not binpath:
+            return ""
+        try:
+            done = subprocess.run([binpath, "--version"], capture_output=True, timeout=15, check=False)
+        except OSError, subprocess.SubprocessError:
+            return ""
+        text = (done.stdout or b"").decode("utf-8", "replace") + " " + (done.stderr or b"").decode("utf-8", "replace")
+        # "Chromium 120.0.6099.109". Only the major goes into the UA, because that is not what the
+        # browser sends itself: since Chrome 101 the UA carries the major and `.0.0.0`, the build and
+        # patch numbers being a client hint and not a header. A four-part version in a UA is the
+        # thing a wall reads as a script, so copying the banner whole would announce the opposite of
+        # what this method is for.
+        version = re.search(r"\b(\d{1,5})\.\d+(?:\.\d+)*", text)
+        if not version:
+            return ""
+        return f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version.group(1)}.0.0.0 Safari/537.36"
+
+    def argv(self, port: int, *, site: str = "") -> list[str]:
         out = [
             self.bin,
             *FLAGS,
@@ -231,8 +272,6 @@ class Chromium:
         ]
         if self.proxy:
             out.append(f"--proxy-server={self.proxy}")
-        if user_agent:
-            out.append(f"--user-agent={user_agent}")
         return [*out, "about:blank"]
 
     def env(self) -> dict[str, str]:
@@ -246,7 +285,7 @@ class Chromium:
             "XDG_CACHE_HOME": str(self.profiles / "cache"),
         }
 
-    def render(self, url: str, *, site: str = "", user_agent: str = "") -> bytes:
+    def render(self, url: str, *, site: str = "") -> bytes:
         if not self.installed:
             raise NoBrowser(f"{self.bin} is not installed here: this box cannot render, so no needs_browser page can be fetched")
         if not self.proxy:
@@ -268,11 +307,11 @@ class Chromium:
                 raise FetchError(url, None, f"cannot create the render profile at {profile}: {e}") from e
             if deadline - time.monotonic() <= 0:
                 raise FetchError(url, None, f"{self.bin} waited {self.timeout_s:.0f}s for the box and never started on {url}")
-            return self._render(url, profile=profile, deadline=deadline, user_agent=user_agent)
+            return self._render(url, profile=profile, deadline=deadline)
         finally:
             self._one_at_a_time.release()
 
-    def _render(self, url: str, *, profile: Path, deadline: float, user_agent: str) -> bytes:
+    def _render(self, url: str, *, profile: Path, deadline: float) -> bytes:
         self.screen.start()
         port = _free_port()
         # To a file, not a pipe: a browser that outwrites a 64KB pipe buffer stops writing, and a
@@ -282,7 +321,7 @@ class Chromium:
             with log.open("wb") as err:
                 try:
                     proc = subprocess.Popen(
-                        self.argv(port, site=str(profile.name), user_agent=user_agent),
+                        self.argv(port, site=str(profile.name)),
                         stdout=subprocess.DEVNULL,
                         stderr=err,
                         env=self.env(),

@@ -7,7 +7,8 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from html import unescape
 from typing import Any
 from urllib.parse import urljoin
 
@@ -18,7 +19,7 @@ from adapters.registry import SITE_ID_MAX, Registry, check_source, sha256
 from app.guest.browser import BrowserBusy, NoBrowser
 from app.pacing import Pacer
 from app.text.encoding import decode_bytes
-from app.text.normalize import word_count
+from app.text.normalize import ZERO_WIDTH, word_count
 
 DEFAULT_LIMIT = 10_000
 
@@ -257,9 +258,34 @@ EVIDENCE_PAGES = 8
 SAMPLE_CHAPTERS = 3
 RESERVED_OTHER = 2
 REPLAY_SLACK = 6
+# A page fetched because a draft asked for it is never walked onwards from: the walk is for finding
+# the book's shape, and a page whose only reason to be here is one draft's guess about a continuation
+# has no business expanding into a crawl.
+NO_EXPANSION = 99
+# No chapter is cut into more pages than this. "(2024/2025)" in a title is a year range and not a
+# piece of a chapter, and the only thing that tells the two apart is that a piece count is small.
+MAX_PARTS = 99
 
 _TAG = re.compile(r"<[^>]+>")
 _SCRIPTISH = re.compile(r"<(script|style)\b.*?</\1>", re.S | re.I)
+# "(1/2)", "（2/3）", "[3/9]": a page telling the reader which piece of a chapter it is. Only ever
+# read out of a heading or the title, where a site puts it and nowhere else.
+_PART_BRACKET = re.compile(r"[（(\[【]\s*(\d{1,4})\s*(?:/|of|／)\s*(\d{1,4})\s*[）)\]】]", re.I)
+_PART_PAGE = re.compile(r"第\s*(\d{1,4})\s*[页頁]\s*[,，/]\s*共\s*(\d{1,4})\s*[页頁]")
+_HEADING = re.compile(r"<(h1|title)\b[^>]*>(.*?)</\1>", re.S | re.I)
+# The page's own next-page pointer, in the forms a reader's JavaScript or a pager link takes.
+# A page that calls itself part *i* of *N* and names nothing after it is a claim the pipeline cannot
+# corroborate, so the refusal below is an observation there and not a blocking finding.
+_NEXT_VAR = re.compile(r"""nextUrl\s*[:=]\s*['"]([^'"]+)['"]""", re.I)
+# `rel` as an attribute of its own: the whitespace before it is what keeps `href="...?rel=next"` and
+# a quoted value that happens to start with `rel=next` from counting as this chapter's next page.
+_REL_NEXT = re.compile(r"""\srel\s*=\s*["']?next\b""", re.I)
+# The pager link's whole label, not a prose mention of 下一页 somewhere inside a longer sentence.
+_NEXT_TEXT = re.compile(r"^\s*下[一]?[页頁]")
+_ANCHOR = re.compile(r"(<a\b[^>]*>)(.*?)</a>", re.S | re.I)
+# The leading class or slash: bare `href` also matches the tail of `data-href`, which is another
+# element's url and not this link's.
+_HREF_IN = re.compile(r"""[\s/]href\s*=\s*["']([^"']+)["']""", re.I)
 
 _HREF = re.compile(r"""<a\b[^>]*?href\s*=\s*["']([^"']+)["\']""", re.I)
 _SKIP_EXT = (
@@ -339,26 +365,60 @@ def collect_evidence(
     budget_s: float | None = None,
     render: bool = False,
     sleep: Callable[[float], None] = time.sleep,
+    extra: Sequence[str] = (),
 ) -> dict:
     """Fetch the handful of pages an adapter has to be written against, without an adapter.
 
     `render` keeps the DOM the browser left beside each page's bytes — a second request per page, and
     the only ground truth there is about a site that serves a machine a permutation and a reader a
     book. The drafting pipeline asks for it on every walk.
+
+    `extra` is the other way round: urls a draft already asked for and the evidence did not hold, so
+    they are fetched and nothing else is walked. A site that splits one chapter over several pages is
+    why this exists — the directory links the first piece of each chapter and nothing else, so a walk
+    can never find the second piece on its own, and a draft that stitches cannot be graded at all.
     """
     if not seed_url:
         raise ValueError("collect_evidence needs a url")
+    wanted = [str(u).strip() for u in (extra or ()) if str(u).strip()]
     pace = pacer or Pacer()
     started = float(pace.clock())
-    prefix_q: list[tuple[str, int]] = []
-    other_q: list[tuple[str, int]] = []
-    prefix_q.append((seed_url, 0))
-    if seed_url.endswith(".html") or "." in seed_url.rsplit("/", 1)[-1]:
-        prefix_q.append((seed_url.rsplit("/", 1)[0] + "/", 0))
     tried: set[str] = set()
     pages: list[dict[str, Any]] = []
+    prefix_q: list[tuple[str, int]] = []
+    other_q: list[tuple[str, int]] = []
+    seed_host = host_of(seed_url)
+    if wanted:
+        # A top-up answers a draft's guess about one continuation, so it stays on the book's own
+        # host: a typo in a URL is the usual reason one comes back off it, and the guest is the one
+        # box that can reach the internet. What is refused is recorded, not swallowed.
+        for url in dict.fromkeys(wanted):
+            if seed_host and host_of(url) != seed_host:
+                pages.append(
+                    {
+                        "name": _name_for(url, len(pages) + 1),
+                        "url": url,
+                        "outside": True,
+                        "asked_for": True,
+                        # No status: the request never went out, and there is no answer here — a
+                        # number in this field would be a refusal the site never gave.
+                        "status": None,
+                        "error": f"{host_of(url) or url} is not {seed_host}: a top-up only asks the site's own host",
+                        "depth": NO_EXPANSION,
+                    }
+                )
+                continue
+            prefix_q.append((url, NO_EXPANSION))
+        limit = max(int(limit), len(prefix_q))
+    else:
+        prefix_q.append((seed_url, 0))
+        if seed_url.endswith(".html") or "." in seed_url.rsplit("/", 1)[-1]:
+            prefix_q.append((seed_url.rsplit("/", 1)[0] + "/", 0))
     stopped = ""
     attempts = 0
+    #: the last url a request went to, for the pace report. It has its own name because a top-up that
+    #: fetches nothing must not report on whatever url the loop above happened to leave bound.
+    asked_url = seed_url
     max_requests = limit + 4
     while (prefix_q or other_q) and len([p for p in pages if p.get("text")]) < limit and attempts < max_requests:
         reserve = RESERVED_OTHER if limit >= 5 else 0
@@ -368,6 +428,7 @@ def collect_evidence(
             url, depth = other_q.pop(0)
         else:
             break
+        asked_url = url
         outside = url not in {seed_url, seed_url.rsplit("/", 1)[0] + "/"} and not _same_prefix(url, seed_url)
         if url in tried:
             continue
@@ -388,6 +449,22 @@ def collect_evidence(
         try:
             got = fetch.fetch(url)
             render_error = ""
+            # A page the site refused to give is not a page. Its error body is somebody's 404 template,
+            # and a draft shown it as evidence would stitch it into a chapter and be graded on that.
+            # Status 0 is the browser tier, which has no status to check.
+            if got.status and not 200 <= got.status < 300:
+                pages.append(
+                    {
+                        "name": _name_for(url, len(pages) + 1),
+                        "url": url,
+                        "outside": outside,
+                        "asked_for": url in wanted,
+                        "status": got.status,
+                        "error": f"the site answered {got.status}",
+                        "depth": depth,
+                    }
+                )
+                continue
             # Markup with no words in it is a page whose words are JavaScript, so script and style
             # text is stripped before the count. Rendering is the only way an adapter for this site
             # can be written at all: the emptiness is the evidence. The gate is `installed`, not the
@@ -427,6 +504,7 @@ def collect_evidence(
                     "name": _name_for(url, len(pages) + 1),
                     "url": url,
                     "outside": outside,
+                    "asked_for": url in wanted,
                     "status": e.status or 0,
                     "error": str(e),
                     "depth": depth,
@@ -438,6 +516,7 @@ def collect_evidence(
                 {
                     "name": _name_for(url, len(pages) + 1),
                     "url": url,
+                    "asked_for": url in wanted,
                     "status": e.status or 0,
                     "error": str(e),
                     "depth": depth,
@@ -453,6 +532,7 @@ def collect_evidence(
             "name": _name_for(url, len(pages) + 1),
             "url": url,
             "outside": outside,
+            "asked_for": url in wanted,
             "status": got.status or None,
             "encoding": decoded.encoding,
             "bytes": len(got.body),
@@ -488,9 +568,10 @@ def collect_evidence(
             "stopped": stopped,
             "asked": len(pages),
             "limit": limit,
+            "asked_for": wanted,
             "collected_utc": time.time(),
         },
-        "pacing": pacing_for(pace, url, {host_of(str(p.get("url") or "")) for p in pages if p.get("url")}),
+        "pacing": pacing_for(pace, asked_url, {host_of(str(p.get("url") or "")) for p in pages if p.get("url")}),
         "pacing_all": pace.to_dict(),
     }
 
@@ -592,6 +673,143 @@ def _out_of_order(text: str, page: str, *, min_len: int = 12, max_examples: int 
     return broken, examples
 
 
+def _part_of(html: str) -> tuple[int, int] | None:
+    """Which piece of a chapter this page says it is, `(i, n)`, or None.
+
+    Read out of the heading and the title only: that is where a site puts it, and a `(1/2)` anywhere
+    else in the page is as likely to be a score as a page index. The `<h1>` is read first, because
+    that is the line the page prints the chapter in and a title carries the site's own decoration.
+
+    A `(1/1)` counts: a site that numbers its single-page chapters says the whole chapter is one page,
+    and that page is still the start of a chapter. Reading it as no marker at all is how a correct
+    adapter that walked onto the next chapter's first page and refused it gets told to join it.
+    """
+    heads = sorted(_HEADING.findall(html or ""), key=lambda m: 0 if m[0].lower() == "h1" else 1)
+    for _, heading in heads:
+        title = _TAG.sub(" ", heading)
+        for rx in (_PART_BRACKET, _PART_PAGE):
+            # Every bracket in the heading, not just the first: "(2024/2025)" in front of "(1/2)"
+            # is a year range and a piece marker in one line, and reading only the first match
+            # throws the piece away with the year.
+            for hit in rx.finditer(title):
+                i, n = int(hit.group(1)), int(hit.group(2))
+                if 1 <= i <= n <= MAX_PARTS:
+                    return i, n
+    return None
+
+
+def _next_hrefs(html: str) -> list[str]:
+    """Every url this page offers as the chapter's next page: the reader's JS pointer and the pager
+    links that say so.
+
+    One reader for both questions is the point: `_points_on` asks whether a page points with these
+    same forms, so a blocking finding always names a page `grade` can go and fetch — a pointer in a
+    form only the question could see would park a draft on a page nobody was sent to get.
+    """
+    out: list[str] = []
+    if m := _NEXT_VAR.search(html or ""):
+        out.append(m.group(1))
+    for tag in _ANCHOR.finditer(html or ""):
+        # The opening tag only: a `rel=next` in the anchor's own text is not a pointer.
+        opening, inner = tag.group(1), tag.group(2)
+        href = _HREF_IN.search(opening)
+        if href and (_REL_NEXT.search(opening) or _NEXT_TEXT.search(_TAG.sub(" ", inner))):
+            out.append(href.group(1))
+    return out
+
+
+def _points_on(html: str) -> bool:
+    """Does this page send the reader to another page of the chapter it is on?"""
+    return bool(_next_hrefs(html or ""))
+
+
+_BLOCK_END = re.compile(r"</(?:p|div|h[1-6]|li|tr|blockquote|section|article)\s*>|<br\s*/?>", re.I)
+
+
+def _flat(text: str) -> str:
+    """A stretch of text with everything a declared transform may delete taken out.
+
+    Both sides of every comparison here go through this, because the chapter is the page after the
+    adapter's transforms and the page is not. `strip_zero_width` is on the list every adapter is told
+    to apply and whitespace collapsing does not reach what it deletes, so without this a correctly
+    joined chapter comes back as one that kept nothing.
+    """
+    return re.sub(r"\s+", "", ZERO_WIDTH.sub("", text))
+
+
+def _prose(html: str) -> list[str]:
+    """A page's own paragraphs, as an extract of it would contain them.
+
+    Block ends break a paragraph; inline tags are spaces inside it, or `<p>a <b>b</b></p>` would
+    count as two paragraphs and neither would match the joined text of the chapter.
+    """
+    flat = _TAG.sub(" ", _BLOCK_END.sub("\n", _SCRIPTISH.sub(" ", html or "")))
+    return [p for line in flat.split("\n") if (p := _flat(unescape(line)))]
+
+
+def _used(text: str, paras: Sequence[str]) -> int:
+    """How many of `paras` are in `text`, in order — the pages of a chapter, read as one."""
+    flat = _flat(text)
+    pos = -1
+    kept = 0
+    for para in paras:
+        at = flat.find(para, max(pos, 0))
+        if at >= 0:
+            pos = at + len(para)
+            kept += 1
+    return kept
+
+
+def _piece_marker(text: str) -> bool:
+    """Does this text carry a piece marker the bound believes?
+
+    "(2024/2025)" is a year range and "(1/2)" is a piece, and the only thing that tells them apart is
+    that a chapter is not cut into two thousand pages.
+    """
+    for rx in (_PART_BRACKET, _PART_PAGE):
+        for hit in rx.finditer(text):
+            if 1 <= int(hit.group(1)) <= int(hit.group(2)) <= MAX_PARTS:
+                return True
+    return False
+
+
+def _only_marker(para: str) -> bool:
+    """Is this paragraph nothing but a piece marker?
+
+    `(1/2)` on a line of its own is the pager, and a `<br>` inside a heading puts one on a line of its
+    own: either way it is furniture. A prose line that *mentions* a ratio is not, and that is the
+    difference this draws.
+    """
+    spent = sum(len(hit.group(0)) for rx in (_PART_BRACKET, _PART_PAGE) for hit in rx.finditer(para))
+    return spent > 0 and spent == len(para)
+
+
+def _headings_of(html: str) -> list[str]:
+    """The page's own headings, flattened the way `_prose` flattens them, marker-bearing ones only."""
+    out: list[str] = []
+    for _, heading in _HEADING.findall(html or ""):
+        flat = _flat(unescape(_TAG.sub(" ", heading)))
+        if flat and _piece_marker(flat):
+            out.append(flat)
+    return out
+
+
+def _is_repeated_heading(para: str, headings: Sequence[str]) -> bool:
+    """Is this paragraph the chapter heading with its `(i/N)` on it, or the pager under it?
+
+    Every piece repeats it and every adapter is told to strip it from every piece, so counting it as
+    prose the chapter owed is how a correctly joined chapter comes back looking like it lost one.
+
+    Matched against the page's own headings rather than read off the paragraph alone: "(3/5)" in a
+    chapter's prose and "(3/5)" as a pager are the same shape to a regex, and only the page saying
+    which of its lines is a heading tells them apart. Excusing a paragraph that is not a heading is
+    how a chapter that dropped a real one passes.
+    """
+    if _only_marker(para):
+        return True
+    return any(h in para for h in headings)
+
+
 def accept_adapter(
     source: str,
     pages: list[dict],
@@ -672,25 +890,45 @@ def accept_adapter(
             findings.append(_finding("identity", "probe() found no chapter links or pages"))
         numbers = [c.number for c in pr.chapters if c.number is not None]
         if numbers != sorted(numbers):
-            findings.append(_finding("ordering", "chapter numbers come out of probe() out of order"))
+            findings.append(_finding("ordering", _ordering_said(pr.chapters)))
         if len(numbers) != len(set(numbers)):
             findings.append(_finding("ordering", "probe() lists the same chapter number twice"))
 
     samples: list[dict] = []
+    pointed: list[str] = []
     refs = (pr.numbered if pr is not None else []) or []
     if pr is not None and not refs:
         findings.append(_finding("identity", "probe() returned only unnumbered references", blocking=False))
+    # Graded against the pages the evidence actually holds. A directory that lists the newest chapters
+    # first would otherwise be graded on its last three, none of which were fetched, and the draft
+    # would pass on the strength of a probe alone.
+    held = [r for r in refs if probe_fetch.has(r.url)]
+    graded_refs = (held or refs)[:max_chapters]
+    graded_urls = {ref.url for ref in graded_refs}
     for ref in refs[:max_chapters]:
+        if ref.url not in graded_urls:
+            # Grading runs over the pages in hand, but a chapter the probe listed first and the
+            # evidence cannot serve is named: silent absence is how a draft passes on three
+            # chapters of a book it was never shown.
+            findings.append(
+                _finding(
+                    "coverage",
+                    f"chapter {ref.number} ({ref.url}) is not among the pages the evidence holds, so it was not graded",
+                    blocking=False,
+                )
+            )
+    for ref in graded_refs:
         if not probe_fetch.has(ref.url):
             findings.append(
                 _finding(
                     "coverage",
-                    f"chapter {ref.number} ({ref.url}) is outside the evidence set",
+                    f"chapter {ref.number} ({ref.url}) could not be graded: nothing in the evidence answers that url",
                     blocking=False,
                 )
             )
             continue
         wanted_before = len(probe_fetch.missing)
+        asked_before = len(probe_fetch.asked)
         try:
             ch = adapter.chapter(probe_fetch, ref)
         except Exception as e:
@@ -724,6 +962,64 @@ def accept_adapter(
             )
         if not str(ch.title or "").strip():
             findings.append(_finding("identity", f"chapter {ref.number} has no title", blocking=False))
+        asked_after = probe_fetch.asked[asked_before:]
+        pieces = _pieces_of(stripped, probe_fetch, ref.url, asked_after)
+        # A page numbering itself 1 is the next chapter's. Reading it and refusing it is the join
+        # ending, not a piece thrown away — and a site that over-states its count would otherwise be
+        # told to join what it correctly walked past.
+        reached_end = bool(pieces) and bool(pieces[-1]["starts_chapter"])
+        for piece in pieces:
+            # A piece that added no paragraph of its own had nothing to use: only a piece with new
+            # prose that none of it kept is the fetched-and-thrown-away failure.
+            if piece["paragraphs"] and piece["used"] == 0 and not piece["starts_chapter"]:
+                findings.append(
+                    _finding(
+                        "split",
+                        f"chapter {ref.number} fetched {piece['url']} and used none of it: a chapter split "
+                        "over several pages has to be pieced back together, and this one kept only the "
+                        "page it started on",
+                        blocking=True,
+                    )
+                )
+            elif piece["used"] < piece["paragraphs"] and not piece["starts_chapter"]:
+                findings.append(
+                    _finding(
+                        "split",
+                        f"chapter {ref.number} joined {piece['used']} of the {piece['paragraphs']} paragraph(s) {piece['url']} added",
+                        blocking=False,
+                    )
+                )
+        copies = _copies_of(probe_fetch, ref.url)
+        part = next((hit for html in copies if (hit := _part_of(html))), None)
+        others = [u for u in asked_after if u != ref.url]
+        if part and len(pieces) + 1 < part[1]:
+            # Any page of the chapter fetched so far can carry the pointer, not only the first: a site
+            # that shows the next page only on the page it served names it there, and the seed's own
+            # pointer names a page already held. A page that says it *is* the last piece is left out —
+            # its pointer is the next chapter's first page, and paying for that is not a top-up.
+            onward: list[str] = []
+            for page_url in dict.fromkeys([ref.url, *asked_after]):
+                for html in _copies_of(probe_fetch, page_url):
+                    if _still_splitting(html, seed=page_url == ref.url):
+                        onward += [urljoin(page_url, u) for u in _next_hrefs(html)]
+            # The count is the whole of it: `(2/3)` says three pages the chapter has, so a chapter
+            # joined to two is short whatever piece the marker was read off. What the extra asks were
+            # is worth naming, but not as "kept none": the `pieces` block beside this finding says how
+            # much of each survived, and a refusal the report itself contradicts is one to be argued.
+            said = f"chapter {ref.number}'s page calls itself part {part[0]} of {part[1]} and chapter() joined {len(pieces) + 1} of its {part[1]} page(s)"
+            if others:
+                said += f": it asked for {others[:2]} besides the page it started on"
+            # A page that names nothing after it is a claim with no second page behind it, and a
+            # blocking refusal the drafter cannot answer parks a novel that was never split.
+            findings.append(
+                _finding(
+                    "split",
+                    f"{said}, so what would be stored is not the whole chapter. Read the page's own "
+                    "next-page pointer, fetch every piece, and join them in order",
+                    blocking=not reached_end and (any(_points_on(html) for html in copies) or bool(others)),
+                )
+            )
+            pointed.extend(u for u in onward if u not in probe_fetch.by_url and u not in probe_fetch.rendered)
         dom = probe_fetch.rendered.get(ref.url)
         if dom:
             # The one check that does not need an opinion. A site under attack serves the chapter and
@@ -749,10 +1045,13 @@ def accept_adapter(
                 "chars": ch.body.char_count,
                 "blocks": len(ch.body.blocks),
                 "text": text,
+                "pieces": pieces,
             }
         )
     if pr is not None and len(refs) > max_chapters:
-        findings.append(_finding("coverage", f"{len(refs)} references found, {max_chapters} executed", blocking=False))
+        # What ran, not what was meant to: a chapter whose `chapter()` raised is a finding of its own
+        # and is not one of the samples a reader of this line would go and look for.
+        findings.append(_finding("coverage", f"{len(refs)} references found, {len(samples)} executed", blocking=False))
 
     bulk_note = "none offered"
     try:
@@ -787,7 +1086,10 @@ def accept_adapter(
             findings.append(_finding("bulk", f"bulk() raised {type(e).__name__}: {e}"))
 
     if probe_fetch.missing:
-        said = f"the adapter fetched {len(probe_fetch.missing)} url(s) it was never shown, e.g. {probe_fetch.missing[:3]}"
+        said = (
+            f"the adapter fetched {len(probe_fetch.missing)} url(s) the evidence does not hold, e.g. "
+            f"{probe_fetch.missing[:3]}: either nobody fetched them or the site did not answer them"
+        )
         findings.append(_finding("invented_urls", said, blocking=not samples))
     offsite = sorted({host_of(u) for u in probe_fetch.asked if host_of(u) and host_of(u) != seed_host})
     if offsite:
@@ -814,5 +1116,81 @@ def accept_adapter(
         "evidence": len(pages),
         "rendered": len(rendered),
         "tier": "browser" if adapter.needs_browser else "http",
+        # The pages this verdict wanted and the evidence did not have, plus the page a chapter's own
+        # heading pointed at: a chapter split over several pages cannot be graded from a directory that
+        # links its first piece and nothing else, and the caller's way of going and getting them.
+        "needed": sorted(set(probe_fetch.missing) | set(pointed)),
         "findings": findings,
     }
+
+
+def _still_splitting(html: str, *, seed: bool) -> bool:
+    """Does this page say the chapter goes on past it, so its next link is a piece and not a chapter?
+
+    Read off the page's own count. The pointer on a page that says it *is* the last piece is the next
+    chapter's first page, and the pointer on a page numbering itself 1 is another chapter's start — a
+    draft that walked one page too far would otherwise send the top-up after the whole rest of the
+    book. Only the seed may number itself 1: it is the page the directory linked.
+    """
+    hit = _part_of(html)
+    if not hit:
+        return True
+    if hit[0] >= hit[1]:
+        return False
+    return seed or hit[0] > 1
+
+
+def _copies_of(fetch: ReplayFetcher, url: str) -> list[str]:
+    """Both copies of a page, the DOM first: on a site whose bytes are a shell the words are the
+    DOM's, and a piece read as bytes alone reads as a page that added nothing.
+    """
+    return [decode_bytes(c).text for c in (fetch.rendered.get(url), fetch.by_url.get(url)) if c]
+
+
+def _pieces_of(text: str, fetch: ReplayFetcher, seed: str, asked: Sequence[str]) -> list[dict]:
+    """What a chapter fetched besides its own page, and how much of each page survived into it.
+
+    `paragraphs` counts what the piece adds that the chapter's own page does not already repeat: a
+    piece carries the heading, the menus and the ads on every page of the chapter, and counting those
+    as prose is how a reader of `checks.json` comes to think a chapter lost thirty paragraphs.
+    """
+    out: list[dict] = []
+    seen = {p for html in _copies_of(fetch, seed) for p in _prose(html)}
+    for url in dict.fromkeys(u for u in asked if u != seed):
+        copies = _copies_of(fetch, url)
+        if not copies:
+            continue
+        paras: list[str] = []
+        headings = [h for html in copies for h in _headings_of(html)]
+        for html in copies:
+            for para in _prose(html):
+                if para not in seen and para not in paras and not _is_repeated_heading(para, headings):
+                    paras.append(para)
+        seen.update(paras)
+        head = next((hit for html in copies if (hit := _part_of(html))), None)
+        out.append(
+            {
+                "url": url,
+                "paragraphs": len(paras),
+                "used": _used(text, paras) if paras else 0,
+                "starts_chapter": head is not None and head[0] == 1,
+            }
+        )
+    return out
+
+
+def _ordering_said(chapters: Sequence[Any]) -> str:
+    """What an out-of-order chapter list looks like, so a redraft can answer it.
+
+    "Out of order" alone sends a drafter back to sort something that is already sorted. The cause is
+    not the machine's to name: the same jumps come from titles that are not in reading order and from
+    a list parsed in the wrong order, and picking one would be a guess.
+    """
+    numbered = [c for c in chapters if c.number is not None]
+    jumps = [(a, b) for a, b in zip(numbered, numbered[1:], strict=False) if b.number < a.number]
+    first = jumps[0]
+    return (
+        f"chapter numbers come out of probe() out of order: {first[0].number} is followed by "
+        f"{first[1].number}, and there are {len(jumps)} such jumps. Name the page that shows them "
+        "and which of the two numbers is right"
+    )

@@ -22,6 +22,7 @@ from test.mocks.pi import PiRun
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "adapters" / "examples"
 SHAPE_A_SOURCE = (EXAMPLES / "shape_a.py").read_text(encoding="utf-8")
+SHAPE_C_SOURCE = (EXAMPLES / "shape_c.py").read_text(encoding="utf-8")
 ROUTER_HOST = "router.test"
 ROUTER_PORT = 8443
 ROUTER_IP = "203.0.113.77"
@@ -636,3 +637,102 @@ def test_one_adapter_the_guest_refuses_does_not_stop_the_rest_of_the_sync(pipe_d
     assert out and out["pushed"] == ["freshsite"], out
     events = [str(r["message"]) for r in pipe_db.conn.execute("select message from events").fetchall()]
     assert any("liarpush" in m and "refused by the guest" in m for m in events), events
+
+
+# --- a site that splits one chapter over several pages -----------------------------------------
+
+
+@pytest.fixture
+def split_site():
+    from test.mocks.site_server import SplitSite
+
+    with SplitSite() as s:
+        yield s
+
+
+@pytest.fixture
+def split_pipe(tmp_path, split_site):
+    """A database, a store and a box, pointed at the shape-C site."""
+    from test.mocks.vm_stub import MockVM
+
+    db = DB.open(tmp_path / "split.sqlite3")
+    store = Store.open(tmp_path / "split-store")
+    with MockVM(site=split_site, token="vm-token", state_dir=tmp_path / "split-vm") as machine:
+        db.set_setting(
+            "provider",
+            {
+                "base_url": f"http://{ROUTER_HOST}:{ROUTER_PORT}/v1",
+                "model": "some-model",
+                "adapter_evidence_pages": 4,
+                "adapter_evidence_budget_s": 600,
+            },
+        )
+        seed = split_site.url(f"/{split_site.site.book_id}/dir")
+        yield {
+            "db": db,
+            "store": store,
+            "vm": machine,
+            "client": VMClient("127.0.0.1", machine.port, "vm-token"),
+            "seed": seed,
+            "host": split_site.base_url.split("//", 1)[1].split(":", 1)[0],
+            "novel_id": repo.create_novel(db, seed, state="drafting", adapter_id="shape_c"),
+        }
+
+
+def test_the_missing_pieces_of_a_split_chapter_are_fetched_before_the_verdict(split_pipe, rehost):
+    """The directory links a chapter's first piece and nothing else, so a draft that stitches asks for
+    pages the walk never found. Going and getting them is what turns "could not be graded" into a verdict.
+    """
+    from app import adapter_loop
+
+    pipe = split_pipe
+    evidence, path = adapter_loop.gather(pipe["db"], pipe["store"], pipe["client"], url=pipe["seed"], novel_id=pipe["novel_id"])
+    assert pipe["vm"].evidence_calls == 1
+    assert not [p["url"] for p in evidence["pages"] if p["url"].rsplit("/", 1)[-1].count("_") == 2], "a walk found a piece"
+
+    checks, graded_path, _evidence = adapter_loop.grade(
+        pipe["db"],
+        pipe["store"],
+        pipe["client"],
+        site_id="shape_c",
+        source=rehost(SHAPE_C_SOURCE, pipe["host"]),
+        url=pipe["seed"],
+        novel_id=pipe["novel_id"],
+        evidence=evidence,
+        evidence_path=path,
+    )
+    blocking = [f for f in checks["findings"] if f["blocking"]]
+    assert checks["ok"], blocking
+    assert checks["needed"] == [], checks["findings"]
+    assert len(checks["samples"]) == 3, checks["findings"]  # the three chapters the walk brought back
+    assert pipe["vm"].evidence_calls == 2, "the pages were not fetched, or the walk ran again"
+    assert pipe["vm"].evidence_extra[-1], "the second ask walked the site instead of naming pages"
+    assert graded_path != path, "the topped-up evidence was not stored"
+    held = json.loads(pipe["store"].text_of(graded_path))
+    assert [p["url"] for p in held["pages"] if p.get("asked_for")], "the pages a draft asked for are not marked"
+    said = " ".join(str(e["message"]) for e in pipe["db"].recent_events(30, pipe["novel_id"]))
+    assert "page(s) a draft needed" in said and "graded again" in said, "the operator is not told what happened"
+
+
+def test_a_draft_that_stores_a_piece_instead_of_a_chapter_is_sent_back(split_pipe, rehost):
+    """The pipeline's one opinion about a half chapter: it does not activate, and it says why."""
+    from app import adapter_loop
+
+    pipe = split_pipe
+    evidence, path = adapter_loop.gather(pipe["db"], pipe["store"], pipe["client"], url=pipe["seed"], novel_id=pipe["novel_id"])
+    source = rehost(SHAPE_C_SOURCE, pipe["host"])
+    patched = source.replace("total = max(total, piece[1])", "total = 1", 1)
+    assert patched != source, "shape_c changed shape; this patch needs updating"
+    checks, _path, _evidence = adapter_loop.grade(
+        pipe["db"],
+        pipe["store"],
+        pipe["client"],
+        site_id="shape_c",
+        source=patched,
+        url=pipe["seed"],
+        novel_id=pipe["novel_id"],
+        evidence=evidence,
+        evidence_path=path,
+    )
+    assert not checks["ok"]
+    assert any(f["kind"] == "split" and "part 1 of 2" in f["detail"] for f in checks["blocking"]), checks["findings"]

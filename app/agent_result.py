@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from app import adapter_result, jobs, repo, translate_contract
 from app.db import DB
@@ -19,7 +20,7 @@ from app.translate_contract import Contract, check_dispatch, check_result, store
 CAST_PREFIX = translate_contract.CAST_DIR
 
 
-def accept(db: DB, store: Store, data: dict, vm=None) -> dict:
+def accept(db: DB, store: Store, data: dict, vm=None, *, sleep: object = time.sleep) -> dict:
     """Take one agent result. Answers the machine listener and leaves an event row either way."""
     try:
         result = check_result(data)
@@ -84,6 +85,12 @@ def accept(db: DB, store: Store, data: dict, vm=None) -> dict:
             novel_id,
             int(result["chapter_id"]),
         )
+        # The run's own stored problems, so the retry and the note the retry is given cannot disagree
+        # about what the refusal was. `stored` is what the run said before it was refused, which is
+        # why this is read again — and a run row that has gone is a refusal that did not stick, so
+        # there is nothing to retry it against.
+        run = repo.get_agent_run(db, str(result["job_id"])) or {}
+        _translate_again(db, result, run.get("problems") or [], run_revision=run.get("revision_id"))
         return out
 
     if result["role"] == "translator":
@@ -95,7 +102,7 @@ def accept(db: DB, store: Store, data: dict, vm=None) -> dict:
     if result["role"] == "librarian":
         return _store_library(db, store, result, stored, job, readback, usage, events_path, moved)
     if result["role"] == "adapter_drafter":
-        return adapter_result.apply_draft(db, store, vm, result, stored, job, readback, usage, events_path)
+        return adapter_result.apply_draft(db, store, vm, result, stored, job, readback, usage, events_path, sleep=sleep)
     if result["role"] == "adapter_reviewer":
         return adapter_result.apply_review(db, store, vm, result, stored, job, readback, usage, events_path)
     return _refuse(
@@ -623,6 +630,116 @@ def _close_queue(db: DB, stored, *, ok: bool, reason: str = "") -> None:
     if stored["queue_job_id"] is None:
         return
     jobs.finish(db, int(stored["queue_job_id"]), ok=ok, error=reason or None)
+
+
+# A draft refused for its *shape* — the paragraph count, or a length far under the source — is one
+# more draft away from being a chapter, and the chapter is not lost to it. Anything else (a name left
+# Chinese, a marker that leaked, a title that will not settle) is the model not understanding the
+# job, and a second attempt at the same misunderstanding costs a run and buys nothing.
+SHAPE_KINDS = frozenset({"paragraphs", "short"})
+#: The default for the `shape_retries` setting. A bound on how many drafts a chapter gets is the
+#: operator's to move, so it is read from the settings and this is only the floor.
+SHAPE_RETRIES = 2
+
+
+def shape_retries(db: DB) -> int:
+    """How many more drafts a chapter refused for its shape gets. 0 never re-asks."""
+    value = (db.setting("provider") or {}).get("shape_retries")
+    return SHAPE_RETRIES if value is None else max(0, int(value))
+
+
+#: What a draft refused for its shape is told, one sentence per thing it got wrong. The advice has to
+#: match the refusal: a draft that was short is not going to learn anything about paragraph breaks.
+SHAPE_ADVICE = {
+    "paragraphs": "One paragraph of chapter.md is one paragraph of draft.md, and a line as short as "
+    "哞！ is still a paragraph: two of them side by side stay two paragraphs.",
+    "short": "The draft is the whole chapter: every paragraph of chapter.md is translated in full, and none of them is summarised away.",
+}
+
+
+def shape_problems(problems: list) -> bool:
+    """Was every refusal about the draft's shape? One question, asked by the retry and by the note."""
+    kinds = {str(p.get("kind") or "") for p in problems if isinstance(p, dict)}
+    return bool(kinds) and kinds <= SHAPE_KINDS
+
+
+def shape_note(problems: list) -> str:
+    """The advice for exactly the shape problems in `problems`, in a fixed order so it reads the same."""
+    kinds = {str(p.get("kind") or "") for p in problems if isinstance(p, dict)}
+    return " ".join(SHAPE_ADVICE[k] for k in ("paragraphs", "short") if k in kinds)
+
+
+def _translate_again(db: DB, result: dict, problems: list, *, run_revision: int | None = None) -> None:
+    """Queue one more translation of a chapter whose draft was refused for its shape.
+
+    Called after the refusal is recorded, so the queue row is already closed and the draft is already
+    in the store. The budget counts the translate jobs of this chapter's *current* revision made since
+    its last accepted translation — the same scope the redraft note is read in, so a re-scrape or a
+    re-translation starts a fresh budget. Every refusal is still an event, and the chapter goes back to
+    `extracted` rather than sitting `failed` behind a queued job; past the bound it stays failed and the
+    events say how many times and why.
+
+    A refusal for a revision the chapter has left is not retried: it is advice about the text the run
+    was dispatched for, and a chapter re-scraped since has its own text and its own queue.
+    """
+    if str(result.get("role") or "") != "translator":
+        return
+    if not shape_problems(problems):
+        return
+    chapter_id = int(result.get("chapter_id") or 0)
+    novel_id = int(result.get("novel_id") or 0)
+    if not chapter_id or not novel_id:
+        return
+    row = db.conn.execute("select current_revision, failure_reason from chapters where id = ?", (chapter_id,)).fetchone()
+    if row is None:
+        return
+    revision = int(row["current_revision"] or 0)
+    if run_revision is not None and int(run_revision) != revision:
+        return
+    # The count is the queue rows and not `agent_runs`: a retry of an identical brief carries the
+    # same job identity, and the run row it replaces takes the refusal it answers with it. A job that
+    # never said which revision it was for counts too, because it is an attempt at this chapter's text
+    # whatever it claims and not counting it is how the bound quietly becomes one retry longer.
+    # Only the jobs since this revision's last accepted translation count: a job that stored a draft is
+    # the chapter's history, not an attempt at the draft being refused now, and counting it would leave
+    # a chapter translated once one retry shorter.
+    stored = db.conn.execute("select max(created_at) from translations where revision_id = ?", (revision,)).fetchone()[0]
+    query = (
+        "select count(*) from jobs where type = 'translate' and chapter_id = ? "
+        "and (json_extract(payload_json, '$.revision') is null or json_extract(payload_json, '$.revision') = ?)"
+    )
+    args: list = [chapter_id, revision]
+    if stored is not None:
+        query += " and created_at > ?"
+        args.append(stored)
+    tried = int(db.conn.execute(query, tuple(args)).fetchone()[0])
+    bound = shape_retries(db)
+    if tried > bound:
+        return
+    detail = "; ".join(d for d in (str(p.get("detail") or "").strip() for p in problems if isinstance(p, dict)) if d)
+    said = f"translator refused a draft for its shape ({detail})" if detail else "translator refused a draft for its shape"
+    queued = jobs.enqueue(
+        db,
+        "translate",
+        novel_id=novel_id,
+        chapter_id=chapter_id,
+        payload={"retry_of": str(result["job_id"]), "revision": revision},
+    )
+    if queued is None:
+        # `enqueue` is idempotent, and re-stating a chapter that is already in the queue as
+        # `extracted` leaves it waiting on a job nobody queued.
+        return
+    # The refusal is why the chapter is not final, and this call runs a moment after the one that
+    # wrote it: the row keeps that and gains what happens next, rather than being told only that
+    # something is happening.
+    prior = str(row["failure_reason"] or "").strip()
+    repo.set_chapter_state(db, chapter_id, "extracted", reason=f"{prior}; translating again" if prior else said)
+    db.event(
+        "agent",
+        f"{said}; translating again, {tried + 1} of {bound + 1}",
+        novel_id,
+        chapter_id,
+    )
 
 
 def _thinking_note(usage: dict | None, problems: list) -> str:
