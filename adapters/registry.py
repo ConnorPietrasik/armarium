@@ -9,6 +9,7 @@ import importlib.util
 import re
 import sys
 import threading
+import warnings
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -112,6 +113,17 @@ REQUIRED_ATTRS: tuple[str, ...] = (
     "body_attrs",
 )
 REQUIRED_METHODS: tuple[str, ...] = ("matches", "probe", "chapter", "bulk_links", "bulk", "bulk_chapters")
+
+# One sentence for both doors — the app's static lint and the guest's loader — so a drafter is told the
+# same thing whichever of them meets the draft first.
+_ADAPTER_NOT_A_CLASS = (
+    "the module binds its adapter to something other than the class, and the caller builds the adapter: "
+    "bind the class itself (`adapter = Site`, not `adapter = Site()`)"
+)
+
+# `catch_warnings` swaps a process-global filter list. The lock keeps two threads reading adapters from
+# parsing under each other's filters; it cannot stop anything else in the process doing the same.
+_WARNINGS = threading.Lock()
 
 _MISSING = object()
 
@@ -307,9 +319,8 @@ def declared(source: str) -> dict[str, Any]:
     Returns {} for anything it cannot read statically. An adapter that computes its own attributes is
     the guest's problem to load; the app routes those by `site_id` alone.
     """
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
+    tree, problems = _parse(source)
+    if tree is None or problems:
         return {}
     consts = _module_consts(tree)
     node = _preferred_class(tree)
@@ -333,6 +344,53 @@ def declared(source: str) -> dict[str, Any]:
     return found if "site_id" in found or "hosts" in found else {}
 
 
+def _adapter_binding_not_a_class(tree: ast.Module) -> bool:
+    """Does the module bind `adapter`/`ADAPTER` at the top level by calling or by a non-None literal,
+    rather than to a class? `None` is not a binding: the loader reads it as unbound and falls back to
+    the classes. A binding inside a block is left to the loader — whether it runs is not an AST's to
+    know, and the loader gives the same refusal for one that does."""
+    for stmt in tree.body:
+        if isinstance(stmt, ast.AnnAssign):
+            targets, value = [stmt.target], stmt.value
+        elif isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        else:
+            continue
+        if not isinstance(value, (ast.Call, ast.Constant)):
+            continue
+        if isinstance(value, ast.Constant) and value.value is None:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id in ("adapter", "ADAPTER"):
+                return True
+    return False
+
+
+def _parse(source: str) -> tuple[ast.Module | None, list[str]]:
+    """The tree, and every reason the parse itself is a problem. The tree is None only when the source
+    does not parse at all; a tree that compiles only with a warning comes back carrying the warning.
+
+    `ast.parse` answers a lenient construct with a SyntaxWarning and a tree, so a module that will not
+    import on the next Python looks fine to a caller that only catches `SyntaxError`. Reading the
+    warning is the whole of telling the two apart.
+
+    A module this refuses imported and ran on the Python that graded it, so the refusal does cost
+    something: the novel that adapter feeds stops being scraped until the draft is answered. It is
+    deliberate. `load_dir` reports the refusal and names the file, which is the operator's door to it,
+    and the fix is the drafter's — the warning CPython writes is the fix, restated.
+    """
+    try:
+        with _WARNINGS, warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always", SyntaxWarning)
+            tree = ast.parse(source)
+    except SyntaxError as e:
+        return None, [f"does not parse: {e.msg} at line {e.lineno}"]
+    seen = dict.fromkeys((str(w.message), w.lineno) for w in warned)
+    return tree, [
+        f"compiles only with a warning, and will not import on the Python that turns it into an error: {m} (line {n})" for (m, n) in seen
+    ]
+
+
 def contract_from_source(source: str) -> list[str]:
     """The contract problems an AST can see, [] when it cannot tell: the class the loader would pick,
     and the REQUIRED names bound nowhere in it or in a same-module base.
@@ -341,10 +399,11 @@ def contract_from_source(source: str) -> list[str]:
     the guest would accept. A method bound to a lambda is a method; an imported base's members, a
     decorator's and a metaclass's are the guest's to resolve, not an AST's.
     """
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
+    tree, parse_problems = _parse(source)
+    if tree is None or parse_problems:
         return []
+    if _adapter_binding_not_a_class(tree):
+        return [_ADAPTER_NOT_A_CLASS]
     node = _preferred_class(tree)
     if node is None:
         return []
@@ -362,11 +421,9 @@ def check_source(source: str) -> list[str]:
     builtin (`e.__traceback__.tb_frame.f_globals` is one), so nothing here is what keeps an adapter off
     the app. Only the guest executes adapters — see `ExecDenied`.
     """
-    problems: list[str] = []
-    try:
-        tree = ast.parse(source)
-    except SyntaxError as e:
-        return [f"does not parse: {e.msg} at line {e.lineno}"]
+    tree, problems = _parse(source)
+    if tree is None:
+        return problems
 
     called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
 
@@ -544,6 +601,8 @@ def is_hosts(value: object) -> bool:
 def _contract_problems(target) -> list[str]:
     if target is None:
         return ["module defines no adapter class (name one `adapter`)"]
+    if not callable(target):
+        return [_ADAPTER_NOT_A_CLASS]
     problems: list[str] = []
     for name in REQUIRED_ATTRS:
         if not hasattr(target, name):

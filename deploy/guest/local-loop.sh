@@ -64,10 +64,17 @@ import hashlib, json, pathlib, sys
 man = json.load(open(sys.argv[1]))
 repo = pathlib.Path(sys.argv[2])
 stale = []
+substituted = []
 for guest, rec in (man.get("shipped") or {}).items():
     src = repo / rec["source"]
     if not src.exists() or hashlib.sha256(src.read_bytes()).hexdigest() != rec["sha256"]:
         stale.append(guest)
+    # The build records the files it rewrites on the way in, so the two digests differ there on purpose.
+    # Naming them is what keeps that from looking like a build that shipped something other than the
+    # checkout — and it is the build's own list, not a digest comparison, because a digest cannot tell
+    # an intended substitution from a checkout that moved mid-build.
+    if rec.get("substituted"):
+        substituted.append(guest)
 shipped = man.get("shipped") or {}
 if not shipped:
     print("    note: this image predates digest recording, so 'is it current?' has no answer.")
@@ -81,6 +88,8 @@ else:
         print(f"        {g}")
     if len(stale) > 6:
         print(f"        ... and {len(stale) - 6} more")
+for g in sorted(substituted):
+    print(f"        {g}: rewritten by the build, so it differs from the checkout on purpose")
 PY
 fi
 

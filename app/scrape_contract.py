@@ -20,6 +20,7 @@ from app.guest.browser import BrowserBusy, NoBrowser
 from app.pacing import Pacer
 from app.text.encoding import decode_bytes
 from app.text.normalize import ZERO_WIDTH, word_count
+from app.text.numerals import RE_BARE, RE_NUM, RE_PREFIX, ChapterTitle, parse_chapter_title
 
 DEFAULT_LIMIT = 10_000
 
@@ -273,6 +274,30 @@ _SCRIPTISH = re.compile(r"<(script|style)\b.*?</\1>", re.S | re.I)
 _PART_BRACKET = re.compile(r"[（(\[【]\s*(\d{1,4})\s*(?:/|of|／)\s*(\d{1,4})\s*[）)\]】]", re.I)
 _PART_PAGE = re.compile(r"第\s*(\d{1,4})\s*[页頁]\s*[,，/]\s*共\s*(\d{1,4})\s*[页頁]")
 _HEADING = re.compile(r"<(h1|title)\b[^>]*>(.*?)</\1>", re.S | re.I)
+# A line that is a chapter heading of its own and nothing else: the label at the front, then either the
+# end of the line or a separator and a title carrying no sentence punctuation. The numbers and the marks
+# are numerals' own; which of the lines that match name a chapter is `parse_chapter_title`'s call, not a
+# second rule here.
+#
+# The separator is what keeps prose out. `第二章讲的是主角的成长` opens on a label and carries on talking,
+# and nothing but the absence of a separator between the two says so; every heading a site prints puts
+# one there, a space or a colon or a full stop. A separator may be any of the marks a title may not hold,
+# so `Chapter 12. The long road` reads and `第12章：就地落户` reads, and the bare-number form needs no
+# second one because its label already ends in one.
+#
+# Both bounds sit far above any heading anyone writes. Their only work is the backstop: a wrapped prose
+# paragraph runs past either.
+_CHAPTER_TITLE_MAX = 120
+_CHAPTER_LINE_MAX = 160
+_HEADING_TITLE = r"[^\n.!?.,;:。！？，；：]"
+_HEADING_SEP = r"[\s:：、\-—·.!?.,;。！？，；：]"
+_CHAPTER_LABEL = rf"(?:{RE_NUM.pattern}|{RE_BARE.pattern.removeprefix(r'^\s*')})"
+_CHAPTER_LINE = re.compile(
+    rf"^\s*(?:{_CHAPTER_LABEL}(?:{_HEADING_SEP}+{_HEADING_TITLE}{{0,{_CHAPTER_TITLE_MAX}}}|)"
+    rf"|{RE_PREFIX.pattern.removeprefix(r'^\s*')}{_HEADING_TITLE}{{0,{_CHAPTER_TITLE_MAX}}})"
+    r"\s*$",
+    re.I,
+)
 # The page's own next-page pointer, in the forms a reader's JavaScript or a pager link takes.
 # A page that calls itself part *i* of *N* and names nothing after it is a claim the pipeline cannot
 # corroborate, so the refusal below is an observation there and not a blocking finding.
@@ -905,6 +930,9 @@ def accept_adapter(
     held = [r for r in refs if probe_fetch.has(r.url)]
     graded_refs = (held or refs)[:max_chapters]
     graded_urls = {ref.url for ref in graded_refs}
+    # (chapter number, the number its heading names, the heading), reported after the loop: a directory
+    # that numbers differently from the book is only visible across two of them.
+    neighbours: list[tuple[int, int, str]] = []
     for ref in refs[:max_chapters]:
         if ref.url not in graded_urls:
             # Grading runs over the pages in hand, but a chapter the probe listed first and the
@@ -960,10 +988,42 @@ def accept_adapter(
                     blocking=False,
                 )
             )
+        asked_after = probe_fetch.asked[asked_before:]
+        others = [u for u in asked_after if u != ref.url]
+        pieces = _pieces_of(stripped, probe_fetch, ref.url, asked_after)
+        head = _heading_line(stripped, ref.number)
+        if head is not None:
+            at, line, parsed = head
+            if parsed.number == ref.number:
+                # A heading for this chapter is furniture, not a wrong boundary, in the two places it can
+                # be: as the first line, and in a chapter assembled from several pages, where it is the
+                # heading of the piece the adapter failed to strip. One page with prose above its own
+                # heading is the slice, and there the prose above it is the chapter before this one's.
+                assembled = any(piece["used"] for piece in pieces) or any(not _copies_of(probe_fetch, u) for u in others)
+                if not at or assembled:
+                    findings.append(
+                        _finding(
+                            "extract",
+                            f"chapter {ref.number} keeps its own heading ({line!r}) in the text: the title carries it",
+                            blocking=False,
+                        )
+                    )
+                else:
+                    findings.append(
+                        _finding(
+                            "split",
+                            f"chapter {ref.number} keeps {at} line(s) of another chapter above its own "
+                            f"heading ({line!r}): a chapter heading is where its chapter starts, so the page is "
+                            "a slice of the book rather than a chapter, and everything above it is the chapter "
+                            "before this one's",
+                        )
+                    )
+            elif abs(parsed.number - ref.number) == 1:
+                # A heading further off is a section break inside the chapter, and calling that a wrong
+                # boundary is a guess.
+                neighbours.append((ref.number, parsed.number, line))
         if not str(ch.title or "").strip():
             findings.append(_finding("identity", f"chapter {ref.number} has no title", blocking=False))
-        asked_after = probe_fetch.asked[asked_before:]
-        pieces = _pieces_of(stripped, probe_fetch, ref.url, asked_after)
         # A page numbering itself 1 is the next chapter's. Reading it and refusing it is the join
         # ending, not a piece thrown away — and a site that over-states its count would otherwise be
         # told to join what it correctly walked past.
@@ -991,7 +1051,6 @@ def accept_adapter(
                 )
         copies = _copies_of(probe_fetch, ref.url)
         part = next((hit for html in copies if (hit := _part_of(html))), None)
-        others = [u for u in asked_after if u != ref.url]
         if part and len(pieces) + 1 < part[1]:
             # Any page of the chapter fetched so far can carry the pointer, not only the first: a site
             # that shows the next page only on the page it served names it there, and the seed's own
@@ -1048,6 +1107,24 @@ def accept_adapter(
                 "pieces": pieces,
             }
         )
+    # A page that runs into the next chapter would store that chapter's head under this one's number,
+    # and that is a wrong boundary whatever the other samples say. A page opening on the chapter before
+    # it can be a directory that numbers differently from the book — the prose is a whole chapter either
+    # way — unless the samples disagree about which way round they are, and then it is two bugs at once.
+    mixed = len({said_n - ref_n for ref_n, said_n, _ in neighbours}) > 1
+    for ref_n, said_n, line in neighbours:
+        if said_n < ref_n:
+            detail = (
+                f"chapter {ref_n} opens with the heading of chapter {said_n} ({line}): the page begins "
+                f"where chapter {said_n} begins, so what is stored under {ref_n}'s number opens with a "
+                "chapter that is not it"
+            )
+        else:
+            detail = (
+                f"chapter {ref_n} runs into the chapter after it: {line} is inside it, so what would be "
+                f"stored is chapter {said_n}'s head under chapter {ref_n}'s number"
+            )
+        findings.append(_finding("split", detail, blocking=said_n > ref_n or mixed))
     if pr is not None and len(refs) > max_chapters:
         # What ran, not what was meant to: a chapter whose `chapter()` raised is a finding of its own
         # and is not one of the samples a reader of this line would go and look for.
@@ -1145,6 +1222,31 @@ def _copies_of(fetch: ReplayFetcher, url: str) -> list[str]:
     DOM's, and a piece read as bytes alone reads as a page that added nothing.
     """
     return [decode_bytes(c).text for c in (fetch.rendered.get(url), fetch.by_url.get(url)) if c]
+
+
+def _heading_line(text: str, number: int) -> tuple[int, str, ChapterTitle] | None:
+    """The heading in a chapter's text that says the most about where its boundaries fall: the non-blank
+    line it sits on, the line itself, and what it says. None when no line is a chapter heading.
+
+    The whole text, not its opening: a page sliced at a fixed length drops the heading wherever the
+    slice fell, and a heading twenty paragraphs in is exactly the one that indicts the boundary.
+
+    The heading naming `number` wins over the first heading in the text, wherever the two sit. A page
+    can carry the chapter before this one's heading and its own further down, and a rule that read
+    only the first would grade that slice clean on the strength of the weaker of the two.
+    """
+    found: list[tuple[int, str, ChapterTitle]] = []
+    at = 0
+    for para in text.split("\n"):
+        line = para.strip()
+        if not line:
+            continue
+        if len(line) <= _CHAPTER_LINE_MAX and _CHAPTER_LINE.match(line):
+            said = parse_chapter_title(line)
+            if said.kind == "chapter":
+                found.append((at, line, said))
+        at += 1
+    return next((hit for hit in found if hit[2].number == number), None) or (found[0] if found else None)
 
 
 def _pieces_of(text: str, fetch: ReplayFetcher, seed: str, asked: Sequence[str]) -> list[dict]:

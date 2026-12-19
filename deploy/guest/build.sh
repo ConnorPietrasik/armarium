@@ -364,6 +364,47 @@ if ! chroot "$WORK/disk" /usr/bin/env PYTHONPATH=/opt/armarium ARMARIUM_SUBMIT_T
   exit 1
 fi
 
+# What shipped, digested next to the copy: the file in the image and the checkout file it came from.
+# Taken here rather than at the manifest because $WORK/disk is unmounted in step 6, and a digest of the
+# checkout taken at manifest time describes a file the image may never have seen.
+#
+# The manifest's whole point is that it describes the image and not the checkout, so a pair whose two
+# digests differ has to be one the build rewrites — and the build knows which those are. SUBSTITUTED is
+# that list; anything else that differs is a checkout that moved under the build, which is the failure
+# this recording exists to catch, and it stops the build instead of being written down as intended.
+SUBSTITUTED=$'deploy/guest/guest/systemd/armarium-proxy.service'
+SHIPPED_PAIRS=()
+for f in "${GUEST_MODULES[@]}"; do SHIPPED_PAIRS+=("/opt/armarium/$f	$f"); done
+for f in "$REPO"/agent-config/README.md "$REPO"/agent-config/roles.json \
+  "$REPO"/agent-config/models.json.in "$REPO"/agent-config/roles/*.md; do
+  SHIPPED_PAIRS+=("/opt/armarium/agent-config/${f#"$REPO"/agent-config/}	${f#"$REPO"/}")
+done
+SHIPPED_PAIRS+=(
+  "/usr/local/bin/armarium-proxy.py	deploy/guest/guest/armarium-proxy.py"
+  "/usr/local/sbin/armarium-nftables.sh	deploy/guest/guest/armarium-nftables.sh"
+  "/usr/local/sbin/armarium-bootreport.sh	deploy/guest/guest/armarium-bootreport.sh"
+  "/usr/local/bin/armarium-agent-smoke.sh	deploy/guest/guest/armarium-agent-smoke.sh"
+  "/opt/armarium/blocklist.json	deploy/guest/guest/blocklist.json"
+)
+for u in "$GUEST_SRC"/systemd/*.service "$GUEST_SRC"/systemd/*.path; do
+  SHIPPED_PAIRS+=("/etc/systemd/system/$(basename "$u")	deploy/guest/guest/systemd/$(basename "$u")")
+done
+while IFS=$'\t' read -r there source; do
+  [[ -n $source ]] || continue
+  [[ -f $REPO/$source ]] || { echo "FATAL: $source is listed as shipped and is not in the repo" >&2; exit 1; }
+  [[ -f $WORK/disk$there ]] || { echo "FATAL: $source is listed as shipped but never reached $there in the image" >&2; exit 1; }
+  image_sha="$(sha256sum "$WORK/disk$there" | cut -d' ' -f1)"
+  source_sha="$(sha256sum "$REPO/$source" | cut -d' ' -f1)"
+  case $'\n'"$SUBSTITUTED"$'\n' in *$'\n'"$source"$'\n'*) rewritten=substituted ;; *) rewritten=verbatim ;; esac
+  if [[ $rewritten == verbatim && $image_sha != $source_sha ]]; then
+    echo "FATAL: $source is not rewritten by the build, yet the image holds a different copy at $there" >&2
+    echo "       either the build grew a substitution and SUBSTITUTED does not name it, or the checkout" >&2
+    echo "       moved while this build was running. A manifest may not describe an image it did not ship." >&2
+    exit 1
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$there" "$source" "$image_sha" "$source_sha" "$rewritten"
+done < <(printf '%s\n' "${SHIPPED_PAIRS[@]}") >"$WORK/shipped.tsv"
+
 echo "==> [5/7] boot files"
 [[ -f $WORK/disk/boot/vmlinuz-linux ]] || { echo "FATAL: no vmlinuz-linux in the image (linux package missing?)" >&2; exit 1; }
 cp "$WORK/disk/boot/vmlinuz-linux" "$WORK/vmlinuz"
@@ -459,35 +500,19 @@ cp "$WORK/vmlinuz" "$IMAGES/${IMAGE%.qcow2}.vmlinuz"
 cp "$WORK/initramfs.img" "$IMAGES/${IMAGE%.qcow2}.initramfs.img"
 cp "$WORK/facts/pkglist.txt" "$WORK/pkglist.txt"
 [[ -s "$WORK/pkglist.txt" ]] || { echo "FATAL: no package list to write into the manifest" >&2; exit 1; }
-SHIPPED_PAIRS=()
-for f in "${GUEST_MODULES[@]}"; do SHIPPED_PAIRS+=("/opt/armarium/$f	$f"); done
-for f in "$REPO"/agent-config/README.md "$REPO"/agent-config/roles.json \
-  "$REPO"/agent-config/models.json.in "$REPO"/agent-config/roles/*.md; do
-  SHIPPED_PAIRS+=("/opt/armarium/agent-config/${f#"$REPO"/agent-config/}	${f#"$REPO"/}")
-done
-SHIPPED_PAIRS+=(
-  "/usr/local/bin/armarium-proxy.py	deploy/guest/guest/armarium-proxy.py"
-  "/usr/local/sbin/armarium-nftables.sh	deploy/guest/guest/armarium-nftables.sh"
-  "/usr/local/sbin/armarium-bootreport.sh	deploy/guest/guest/armarium-bootreport.sh"
-  "/usr/local/bin/armarium-agent-smoke.sh	deploy/guest/guest/armarium-agent-smoke.sh"
-  "/opt/armarium/blocklist.json	deploy/guest/guest/blocklist.json"
-)
-for u in "$GUEST_SRC"/systemd/*.service "$GUEST_SRC"/systemd/*.path; do
-  SHIPPED_PAIRS+=("/etc/systemd/system/$(basename "$u")	deploy/guest/guest/systemd/$(basename "$u")")
-done
-printf '%s\n' "${SHIPPED_PAIRS[@]}" >"$WORK/shipped.tsv"
-
-python3 - "$IMAGES/manifest.json" "$IMAGE" "$VERSION" "$ROOT_UUID" "$WORK/pkglist.txt" "$WORK/shipped.tsv" "$REPO" \
+python3 - "$IMAGES/manifest.json" "$IMAGE" "$VERSION" "$ROOT_UUID" "$WORK/pkglist.txt" "$WORK/shipped.tsv" \
   "$RAM_MB" "$VCPUS" "$DISK_GB" "$NODE_BUILT" "$PI_BUILT" "$PI_PKG" "$PI_VERSION" "$ARMARIUM_VM_IP" "$GUEST_GW" "${DEV:-0}" <<'PY'
-import datetime, hashlib, json, pathlib, sys
-out, image, version, uuid, pkglist, shipped, repo, ram, vcpus, disk, node, pi, pi_pkg, pi_ver, guest_ip, guest_gw, dev = sys.argv[1:18]
+import datetime, json, pathlib, sys
+out, image, version, uuid, pkglist, shipped, ram, vcpus, disk, node, pi, pi_pkg, pi_ver, guest_ip, guest_gw, dev = sys.argv[1:17]
 files = {}
 for line in pathlib.Path(shipped).read_text().splitlines():
-    guest, _, source = line.partition("\t")
-    if not source:
-        continue
-    blob = pathlib.Path(repo, source).read_bytes()
-    files[guest] = {"source": source, "sha256": hashlib.sha256(blob).hexdigest()}
+    guest, source, image_sha, source_sha, rewritten = line.split("\t")
+    files[guest] = {
+        "source": source,
+        "sha256": source_sha,
+        "shipped_sha256": image_sha,
+        "substituted": rewritten == "substituted",
+    }
 pathlib.Path(out).write_text(json.dumps({
     "active": image,
     "image_version": version,
@@ -495,12 +520,14 @@ pathlib.Path(out).write_text(json.dumps({
     "root_uuid": uuid,
     "boot_files": [image[:-6] + ".vmlinuz", image[:-6] + ".initramfs.img"],
     "packages": [l.strip() for l in pathlib.Path(pkglist).read_text().splitlines() if l.strip()],
-    "sizes": {"ram_mb": int(ram), "vcpus": int(vcpus), "disk_gb": int(disk), "dev_sizing": bool(int(sys.argv[17]))},
+    "sizes": {"ram_mb": int(ram), "vcpus": int(vcpus), "disk_gb": int(disk), "dev_sizing": bool(int(dev))},
     "guest": {"addr": guest_ip, "gateway": guest_gw},
     "agent_runtime": {"node": node, "pi": pi, "package": pi_pkg, "pinned": pi_ver},
     "shipped": files,
-    "note": "what was actually installed, and the digest of every file copied in verbatim. "
-            "The pin is the starting point; this is the result.",
+    "note": "what the build installed of the files it names: the digest of the checkout's copy and the"
+            " digest of the copy in the image, and which of them the build rewrites on the way in."
+            " Everything else in the image — the whole deploy/ tree, guest.env, the generated units —"
+            " is not named here.",
 }, indent=1) + "\n")
 PY
 chmod 0644 "$IMAGES/manifest.json"

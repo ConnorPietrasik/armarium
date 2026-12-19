@@ -33,8 +33,9 @@ GROUPS = {"万": 10**4, "萬": 10**4, "亿": 10**8, "億": 10**8}
 
 _NUM_CHARS = "".join([*DIGITS, *UNITS, *GROUPS])
 
-_CH_MARK = "章節节张"
-_UNIT_MARK = "卷回集幕折部"
+# 回 is a chapter in a 章回 novel, not a volume: the rest of _UNIT_MARK really is a part of a book.
+_CH_MARK = "章節节张回"
+_UNIT_MARK = "卷集幕折部"
 
 RE_NUM = re.compile(rf"第\s*([{_NUM_CHARS}0-9]+)\s*([{_CH_MARK}{_UNIT_MARK}])")
 RE_BARE = re.compile(r"^\s*(?:chapter|ch\.?|no\.?)\s*([0-9]+)", re.I)

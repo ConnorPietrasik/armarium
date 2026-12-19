@@ -89,6 +89,38 @@ def test_the_indirect_routes_are_refused_too():
         assert check_source(GOOD + "\n" + bad), bad
 
 
+def test_a_draft_that_only_compiles_because_python_is_lenient_is_refused():
+    r"""A regex quoted in a docstring: fine today with a warning, a SyntaxError on the next Python.
+
+    The module would stop importing on the upgrade that makes the warning an error, long after anyone
+    read it, so it is refused where a round can still fix it.
+    """
+    quoted = GOOD + '\n"""the fix was re.sub(r"(?:\\s|x)+$", ...) below."""\n'
+    problems = check_source(quoted)
+    # Not CPython's wording for the warning: it rewrites that sentence between releases, and the point
+    # is whether the lint reads the warning at all. GOOD carries nothing else, so a problem has to be one.
+    assert problems and problems[0].startswith("compiles only with a warning") and "(line " in problems[0], problems
+
+    raw = GOOD + '\nr"""the fix was re.sub(r"(?:\\s|x)+$", ...) below."""\n'
+    assert check_source(raw) == [], "a raw docstring is the fix, and it has to stay allowed"
+
+
+def test_every_lenient_line_is_reported_and_so_is_everything_else():
+    """One round of redrafting answers every problem, not one per line and not one per lint.
+
+    `app.adapters_runtime._source_problems` promises the drafter both lints at once, and a module with
+    an escape on each of three lines costs a round each if only the first is named.
+    """
+    both = 'A = "a\\d"\nB = "b\\s"\nimport socket\n' + GOOD
+    problems = check_source(both)
+    assert sum("compiles only with a warning" in p for p in problems) == 2, problems
+    assert any("socket" in p for p in problems), problems
+
+    # The two other doors read the same tree, so they have to agree about when it cannot be read.
+    assert contract_from_source(both) == []
+    assert declared(both) == {}
+
+
 def test_a_grabbed_handle_is_refused_whatever_else_the_file_binds():
     """The name check is scope-blind on purpose: forgiving a name bound in one scope lets a grab in another through."""
     for grab in (
@@ -201,6 +233,39 @@ def test_the_registry_refuses_an_adapter_that_does_not_satisfy_the_contract():
     assert "bulk_chapters" in str(exc.value)
     assert registry.drop("goodsite") is True
     assert "goodsite" not in registry
+
+
+def test_an_adapter_bound_to_an_instance_says_so_rather_than_raising_typeerror():
+    """`ADAPTER = Site()` answers every contract question and then cannot be built.
+
+    The TypeError came out of the caller and read as "the check itself failed", so the drafter was told
+    nothing about what it had written.
+    """
+    registry = guest_registry()
+    for binding in ("ADAPTER = SiteAdapter()\n", "adapter: object = SiteAdapter()\n", "adapter = ADAPTER = SiteAdapter()\n"):
+        instance = GOOD.replace("class adapter:", "class SiteAdapter:") + "\n" + binding
+        assert "class adapter" not in instance, "the class has to stop answering to `adapter`, or it wins the lookup"
+        assert any("bind the class itself" in p for p in contract_from_source(instance)), (
+            f"the app's static door passed {binding!r}, and it is the door a human goes through"
+        )
+        with pytest.raises(AdapterRejected) as exc:
+            registry.load_text("goodsite", instance)
+        assert "bind the class itself" in str(exc.value), exc.value
+        assert "goodsite" not in registry
+
+
+def test_a_module_that_binds_adapter_to_none_still_loads_its_class():
+    """`adapter = None` is not a binding: the loader reads it as unbound and falls back to the class.
+
+    The static door used to refuse it as bound to something other than the class, which the guest would
+    have accepted — a refusal the install gate must not make on the guest's behalf.
+    """
+    registry = guest_registry()
+    source = GOOD.replace("class adapter:", "class SiteAdapter:") + "\nadapter = None\n"
+    assert contract_from_source(source) == []
+    adapter = registry.load_text("goodsite", source)
+    assert adapter.site_id == "goodsite"
+    assert "goodsite" in registry
 
 
 def test_a_site_id_that_lies_about_itself_is_refused():

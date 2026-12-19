@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
@@ -572,3 +573,261 @@ def test_a_piece_owes_the_paragraphs_its_page_added_and_not_its_heading():
     )
     dropped = "第2章(1/2)第一段正文内容足够长可以匹配。"
     assert _pieces_of(dropped, fetch, asked[0], asked)[0]["used"] == 0, "and the paragraph is still owed"
+
+
+def _chapter_returning(
+    text_paragraphs: list[str],
+    *,
+    own_heading_at: int | None = None,
+    heading_offset: int | Mapping[int, int] = 0,
+    joined_with: Sequence[str] = (),
+) -> str:
+    """Shape A with `chapter()` answering with paragraphs handed to it instead of reading the page.
+
+    `own_heading_at` inserts a heading for the reference there, numbered `ref.number + heading_offset`:
+    the battery grades three chapters from this one source, and a heading typed into it can only ever be
+    one of theirs. A mapping instead of one offset says which chapter gets which, so one source can be
+    off in both directions at once. `joined_with` asks for those urls as well, which is what a chapter
+    assembled from several pages does — and a fetch the evidence cannot answer is still a fetch made.
+    """
+    body = ",\n        ".join(repr(p) for p in text_paragraphs)
+    own = ""
+    if own_heading_at is not None:
+        by_number = isinstance(heading_offset, int)
+        table = "{}" if by_number else "{" + ", ".join(f"{n}: {o}" for n, o in sorted(heading_offset.items())) + "}"
+        fallback = heading_offset if by_number else 0
+        own = (
+            f"    said_number = ref.number + {table}.get(ref.number, {fallback})\n"
+            f'    prose.insert({own_heading_at}, f"第{{said_number}}章")\n'
+        )
+    joins = "".join(f"    try:\n        fetch.fetch({url!r})\n    except Exception:\n        pass\n" for url in joined_with)
+    return (
+        _broken(
+            SHAPE_A_SOURCE,
+            "        body = extract_blocks(",
+            "        return _sliced_chapter(fetch, ref)\n        body = extract_blocks(",
+        )
+        + """
+
+def _sliced_chapter(fetch, ref):
+    from adapters.base import Chapter
+    from app.text.html_extract import Block, ExtractedBody
+
+"""
+        + joins
+        + """    prose = [
+        """
+        + body
+        + """
+    ]
+"""
+        + own
+        + """    raw = "".join(f"<p>{p}</p>" for p in prose).encode("utf-8")
+    return Chapter(
+        number=ref.number,
+        title=ref.title,
+        kind=ref.kind,
+        url=ref.url,
+        body=ExtractedBody(blocks=tuple(Block(kind="para", text=p) for p in prose)),
+        raw=raw,
+        via="http",
+    )
+"""
+    )
+
+
+TAIL_OF_THE_LAST_CHAPTER = "这一段是上一章的结尾，它本该属于上一章，只是被同一个页面一并带了进来，所以出现在这里。"
+THE_NEXT_CHAPTER_STARTS = "这一段是下一章的开头，它本该紧跟在自己那一章的标题之后，却落在了这一章的正文中间。"
+
+
+def test_a_chapter_that_starts_with_another_chapters_ending_is_a_refusal(evidence_a):
+    """A page that is a slice of the book is not a chapter, and the heading inside it says so.
+
+    The prose looks like prose, so only the heading gives it away: what sits above it is the chapter
+    before this one's, and the reader gets the wrong boundaries.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning([TAIL_OF_THE_LAST_CHAPTER, "第002章 就地落户", THE_NEXT_CHAPTER_STARTS]),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    assert not out["ok"]
+    said = [f for f in out["findings"] if f["kind"] == "split" and f["blocking"]]
+    assert said and "第002章 就地落户" in said[0]["detail"], out["findings"]
+
+
+def test_prose_above_the_chapters_own_heading_is_a_refusal(evidence_a):
+    """The heading is this chapter's and it is not the first line, so the lines above it are not its.
+
+    The distinction that matters is where the heading sits, not which chapter it names.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning([TAIL_OF_THE_LAST_CHAPTER, THE_NEXT_CHAPTER_STARTS], own_heading_at=1),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    said = [f for f in out["findings"] if f["kind"] == "split" and f["blocking"]]
+    assert len(said) == 3 and all("above its own heading" in f["detail"] for f in said), out["findings"]
+
+
+def test_a_heading_twenty_paragraphs_in_is_still_a_boundary(evidence_a):
+    """A page cut at a fixed length drops the heading wherever the slice fell, so the whole text is read."""
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning([TAIL_OF_THE_LAST_CHAPTER] + ["正文段落，长得足够长，不会被当成一个标题。"] * 12, own_heading_at=12),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    assert not out["ok"], out["findings"]
+    said = [f for f in out["findings"] if f["kind"] == "split" and f["blocking"]]
+    assert len(said) == 3 and all("above its own heading" in f["detail"] for f in said), out["findings"]
+
+
+def test_a_heading_separated_by_a_colon_is_still_a_heading(evidence_a):
+    """`第N章：标题` is how a great many sites write it, and the rule has to see it."""
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning([TAIL_OF_THE_LAST_CHAPTER, "第002章：就地落户", THE_NEXT_CHAPTER_STARTS]),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    assert any(f["kind"] == "split" and f["blocking"] and "第002章：就地落户" in f["detail"] for f in out["findings"]), out["findings"]
+
+
+def test_a_joined_chapter_that_kept_one_pieces_heading_is_an_observation(evidence_a):
+    """Every piece carries the heading and every adapter is told to strip it; the one it missed is furniture.
+
+    The chapter asked for another page, so it is assembled rather than sliced, and what sits above the
+    heading is this chapter's own. A rule that read the whole text and stopped there refused this.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning(["正文段落，是这一章自己的内容。"] * 12, own_heading_at=6, joined_with=[f"{seed}?piece=2"]),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    assert any("keeps its own heading" in f["detail"] for f in out["findings"]), out["findings"]
+    assert not [f for f in out["findings"] if f["kind"] == "split" and "heading" in f["detail"]], out["findings"]
+
+
+def test_a_probe_that_contributed_nothing_does_not_make_a_slice_an_assembly(evidence_a):
+    """A page the chapter asked for is only a piece of it when some of that page's prose is in the text.
+
+    The probed page sits in the evidence with prose of its own and none of it was kept, so the text is
+    one page after all, and the prose above the heading is the chapter before this one's.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    probed = next(p["url"] for p in evidence_a["pages"][1:])
+    out = grade(
+        _chapter_returning(
+            [TAIL_OF_THE_LAST_CHAPTER] + ["正文段落，长得足够长，不会被当成一个标题。"] * 12,
+            own_heading_at=12,
+            joined_with=[probed],
+        ),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    said = [f for f in out["findings"] if f["kind"] == "split" and f["blocking"] and "above its own heading" in f["detail"]]
+    assert len(said) == 3, out["findings"]
+
+
+def test_a_directory_that_numbers_differently_from_the_book_is_an_observation(evidence_a):
+    """Every chapter one lower than the book calls it is a numbering quirk, not three wrong boundaries.
+
+    The prose is a whole chapter either way, and parking a novel on it is the refusal this battery is
+    careful not to make everywhere else.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning([THE_NEXT_CHAPTER_STARTS, TAIL_OF_THE_LAST_CHAPTER], own_heading_at=0, heading_offset=-1),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    neighbours = [f for f in out["findings"] if "opens with the heading of chapter" in f["detail"]]
+    assert len(neighbours) == 3, out["findings"]
+    assert not [f for f in neighbours if f["blocking"]], out["findings"]
+
+
+def test_samples_that_disagree_about_which_way_they_are_off_are_refused(evidence_a):
+    """One chapter early and another one late is two wrong boundaries, not one directory's numbering.
+
+    The observation above is only safe while every sample agrees. Mixed, the samples cancel nothing and
+    the early one stops being excusable.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning(
+            [THE_NEXT_CHAPTER_STARTS, TAIL_OF_THE_LAST_CHAPTER],
+            own_heading_at=0,
+            heading_offset={1: 1, 2: -1, 3: 1},
+        ),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    said = [
+        f for f in out["findings"] if "runs into the chapter after it" in f["detail"] or "opens with the heading of chapter" in f["detail"]
+    ]
+    assert len(said) == 3, out["findings"]
+    assert all(f["blocking"] for f in said), out["findings"]
+
+
+def test_a_chapter_that_runs_into_the_next_one_is_a_refusal_even_when_every_sample_agrees(evidence_a):
+    """A uniform +1 gap is not a numbering quirk: the next chapter's head would sit under this one's number.
+
+    Only a page opening on the chapter before it can be a directory that numbers differently from the
+    book; a page running into the next one is a wrong boundary whatever the other samples say.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning([THE_NEXT_CHAPTER_STARTS, TAIL_OF_THE_LAST_CHAPTER], own_heading_at=0, heading_offset=1),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    runners = [f for f in out["findings"] if "runs into the chapter after it" in f["detail"]]
+    assert len(runners) == 3, out["findings"]
+    assert all(f["blocking"] for f in runners), out["findings"]
+
+
+def test_a_chapter_that_keeps_its_own_heading_is_an_observation(evidence_a):
+    """Furniture, not a wrong boundary: the title carries it, and the reader is not mis-served."""
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning([THE_NEXT_CHAPTER_STARTS, TAIL_OF_THE_LAST_CHAPTER], own_heading_at=0),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    kept = [f for f in out["findings"] if "keeps its own heading" in f["detail"]]
+    assert kept and not kept[0]["blocking"], out["findings"]
+    assert not [f for f in out["findings"] if f["kind"] == "split" and f["blocking"]], out["findings"]
+
+
+PROSE_THAT_MENTIONS_A_CHAPTER = "她记得上一章说过第3章的事，可是那本书本身根本没有第三章。"
+PROSE_THAT_OPENS_ON_A_LABEL = "第二章讲的是他如何在宗门里一步步立足并最终登上那位冷面妖女的床榻成为一代宗师"
+
+
+def test_a_sentence_that_mentions_a_chapter_number_is_not_a_heading(evidence_a):
+    """The rule reads labels, not prose: a line that is about 第3章 is the chapter talking.
+
+    Two ways a sentence escapes it — it does not open on the label at all, and it opens on one and then
+    carries on talking, which only the missing separator between the two says.
+    """
+    seed = evidence_a["pages"][0]["url"]
+    out = grade(
+        _chapter_returning([TAIL_OF_THE_LAST_CHAPTER, PROSE_THAT_MENTIONS_A_CHAPTER, PROSE_THAT_OPENS_ON_A_LABEL]),
+        evidence_a["pages"],
+        seed_url=seed,
+        site_id="shape_a",
+    )
+    assert not [f for f in out["findings"] if f["kind"] == "split" and f["blocking"]], out["findings"]

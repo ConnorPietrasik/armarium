@@ -37,6 +37,7 @@ def test_chapter_numbers(raw, number):
         ("尾声", "back"),
         ("前言", "front"),
         ("第2卷 起", "volume"),
+        ("第三回 大唐双龙", "chapter"),
         ("第9章", "chapter"),
         ("乱七八糟的东西", "unknown"),
     ],
