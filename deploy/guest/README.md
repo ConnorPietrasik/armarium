@@ -14,7 +14,7 @@ app container ── POST /dispatch/{probe,scrape} ──▶ guest agent :ARMARI
       │                                                   │            └─ needs_browser → chromium (CDP over Xvfb) → same proxy
       │                                                   ├─ POST /guest/router → the agent's one egress exception
       │                                                   └─ pi (read/grep/find/ls/write, never bash) ──▶ model router
-      └──── POST /machine/{scrape,events} ◀───────────────┘
+      └──── POST /machine/{scrape,translate} ◀────────────┘
             (ARMARIUM_SUBMIT_PORT, never routed by Traefik)
 ```
 

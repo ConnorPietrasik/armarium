@@ -55,6 +55,9 @@ HEARTBEAT_KEEP_S = 120.0
 PRUNE_AFTER_S = 3600.0
 # Beats are written every HEARTBEAT_S; sweeping the dead ones every beat is writes for nothing.
 PRUNE_EVERY_BEATS = 8
+# A sweep is two deletes, so it waits hours between passes. The first pass of a process still
+# sweeps, so a restart tidies too.
+PRUNE_EVERY_S = 6 * 3600.0
 # What each worker *process* declared it would run, keyed by process identity. The doctor and the
 # panel read the union of these instead of the environment's loop counts, so a box split into
 # `--purpose scrape` and `--purpose agent` processes is not reported as missing the other half.
@@ -494,12 +497,16 @@ class Worker:
         keeper.start()
         try:
             beat = time.monotonic()
+            swept: float | None = None
             while not self._stop:
                 jobs.release_stale(self.db, stale_s)
                 if self.purpose == "scrape":
                     self.schedule_polls()
                 self.sync_adapters()
                 got = self.tick()
+                if swept is None or time.monotonic() - swept >= PRUNE_EVERY_S:
+                    self.db.prune_history()
+                    swept = time.monotonic()
                 if time.monotonic() - beat >= self.HEARTBEAT_S:
                     self.heartbeat()
                     beat = time.monotonic()

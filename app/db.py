@@ -256,6 +256,17 @@ DEFAULT_SETTINGS: dict[str, object] = {
 }
 
 
+# Retention for the rows the app is done with: a floor on age and a cap on rows, and whichever is
+# crossed first retires the row. The floor is the month an operator reads back; the cap is the bound
+# on a box that will not stop writing, and 200k rows is a few tens of MB rather than a library.
+RETAIN_FLOOR_S = 30 * 24 * 3600.0
+RETAIN_CAP_ROWS = 200_000
+# The two job types that grow with time instead of with the shelf: one row per ask, for as long as
+# the book stays up. The other six are the size of the library and are read by a decision — see
+# `prune_history`.
+PRUNE_JOB_TYPES = ("poll", "scrape")
+
+
 def now() -> float:
     return time.time()
 
@@ -412,3 +423,36 @@ class DB:
         if novel_id is None:
             return list(self.conn.execute("select * from events order by id desc limit ?", (limit,)))
         return list(self.conn.execute("select * from events where novel_id = ? order by id desc limit ?", (novel_id, limit)))
+
+    def prune_history(self, *, floor_s: float | None = None, cap_rows: int | None = None, ts: float | None = None) -> dict[str, int]:
+        """Retire what grows with time rather than with the library, and say how many rows went.
+
+        The event log, and the finished asks to a site: a poll is enqueued every interval for as long
+        as the book is on the shelf, and a site that keeps failing writes an event per try. Whichever
+        bound is crossed retires the row, and the cap is the harder of the two — a row past the cap
+        goes even when it is young.
+
+        Nothing else is a candidate, and that is deliberate: a chapter is translated once, so
+        `translate` and `library` rows and every `agent_runs` row are the size of the shelf, and
+        decisions are read off them. `agent_result` counts `translate` rows to bound shape retries
+        and `library` rows to send the librarian once per chapter, and `_review_number` counts done
+        reviewer runs — retiring one of those is how a chapter ends up translated a second time. Live
+        work stays, and so do `parked` (owed to a human) and `failed` (what an operator requeues).
+        """
+        floor = RETAIN_FLOOR_S if floor_s is None else floor_s
+        cap = RETAIN_CAP_ROWS if cap_rows is None else cap_rows
+        cutoff = (now() if ts is None else ts) - floor
+        marks = ",".join("?" * len(PRUNE_JOB_TYPES))
+        done = f"state = 'done' and type in ({marks})"
+        with self.write_transaction():
+            return {
+                "events": self.changed(
+                    "delete from events where created_at < ? or id not in (select id from events order by id desc limit ?)",
+                    (cutoff, max(0, int(cap))),
+                ),
+                "jobs": self.changed(
+                    f"delete from jobs where {done} and (finished_at < ? "
+                    f"or id not in (select id from jobs where {done} order by id desc limit ?))",
+                    (*PRUNE_JOB_TYPES, cutoff, *PRUNE_JOB_TYPES, max(0, int(cap))),
+                ),
+            }

@@ -441,3 +441,88 @@ def test_a_slot_owed_across_the_night_is_not_spent_inside_it(db):
     assert repo.claim_site(db, "shape-b.example", 3600, ts=closes - 60, quiet=quiet) > 0, "not a minute early"
     assert db.conn.execute("select fetches from site_contacts where host = 'shape-b.example'").fetchone()["fetches"] == 1
     assert repo.claim_site(db, "shape-b.example", 3600, ts=closes + 1, quiet=quiet) == 0
+
+
+# --- the sweep retires what grows with time, and nothing the library owns -----
+
+
+def _event_at(db, message: str, *, at: float) -> None:
+    db.write("insert into events(type, message, created_at) values(?,?,?)", ("test", message, at))
+
+
+def _job_at(db, type_: str, state: str, *, at: float) -> None:
+    db.write(
+        "insert into jobs(type, payload_json, state, created_at, finished_at) values(?,?,?,?,?)",
+        (type_, "{}", state, at, at),
+    )
+
+
+def test_a_row_goes_when_either_bound_is_crossed(db):
+    """The floor is a month of reading back; the cap is what a box that will not stop writing cannot pass."""
+    at = repo.now()
+    _event_at(db, "young", at=at)
+    _event_at(db, "old", at=at - 90 * 86400)
+
+    assert db.prune_history(ts=at)["events"] == 1
+    assert [r["message"] for r in db.recent_events()] == ["young"]
+
+    for i in range(4):
+        _event_at(db, f"burst {i}", at=at)
+
+    assert db.prune_history(cap_rows=2, ts=at)["events"] == 3
+    assert [r["message"] for r in db.recent_events()] == ["burst 3", "burst 2"], "the cap wins: a minute-old row went too"
+
+
+def test_the_sweep_retires_the_asks_and_nothing_the_chapters_owed(db):
+    """A poll is written every interval for as long as the book is up; a translation is written once.
+
+    The sweep knows the first kind only. `agent_result` counts `translate` rows to bound shape
+    retries and `library` rows to send the librarian once per chapter, so retiring those two is how
+    a chapter ends up translated a second time — ninety days of age is no reason to forget them.
+    """
+    at = repo.now() - 90 * 86400
+    for type_ in ("poll", "scrape"):
+        _job_at(db, type_, "done", at=at)
+    for type_ in ("translate", "library", "review", "fix", "adapter_draft", "adapter_review"):
+        _job_at(db, type_, "done", at=at)
+    for state in ("ready", "claimed", "parked", "failed"):
+        _job_at(db, "poll", state, at=at)
+    for job_id, role, state in (("came-back", "reviewer", "done"), ("still-working", "translator", "dispatched")):
+        db.write(
+            "insert into agent_runs(job_id, role, state, dispatched_at, finished_at) values(?,?,?,?,?)",
+            (job_id, role, state, at, at),
+        )
+
+    counts = db.prune_history(ts=repo.now())
+
+    assert counts == {"events": 0, "jobs": 2}, counts
+    assert [(r["type"], r["state"]) for r in db.conn.execute("select type, state from jobs order by type, state")] == [
+        ("adapter_draft", "done"),
+        ("adapter_review", "done"),
+        ("fix", "done"),
+        ("library", "done"),
+        ("poll", "claimed"),
+        ("poll", "failed"),
+        ("poll", "parked"),
+        ("poll", "ready"),
+        ("review", "done"),
+        ("translate", "done"),
+    ]
+    assert {r["job_id"] for r in db.conn.execute("select job_id from agent_runs")} == {"came-back", "still-working"}, (
+        "the run row is the only index into the evidence the guest left, and `_review_number` counts these"
+    )
+
+
+def test_the_cap_reaches_only_the_types_the_sweep_owns(db):
+    """A box that will not stop writing is a box asking a site over and over, so the cap is on asks."""
+    at = repo.now()
+    for _ in range(4):
+        _job_at(db, "poll", "done", at=at)
+    _job_at(db, "translate", "done", at=at)
+
+    assert db.prune_history(cap_rows=2, ts=at)["jobs"] == 2, "the two newest asks stay"
+    assert [(r["type"], r["state"]) for r in db.conn.execute("select type, state from jobs order by type")] == [
+        ("poll", "done"),
+        ("poll", "done"),
+        ("translate", "done"),
+    ]

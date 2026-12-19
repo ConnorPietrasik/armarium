@@ -67,17 +67,4 @@ def create_submit_app(db: DB, store: Store, submit_token: str, vm=None) -> FastA
             return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
         return JSONResponse(out, status_code=200 if out.get("ok") else 422)
 
-    @app.post("/machine/events")
-    async def events(request: Request):
-        if bad := guarded(request):
-            return bad
-        data = await request.json()
-        db.event(
-            str(data.get("type") or "guest"),
-            str(data.get("message") or ""),
-            data.get("novel_id"),
-            data.get("chapter_id"),
-        )
-        return {"ok": True}
-
     return app

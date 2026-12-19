@@ -445,10 +445,9 @@ def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
     if not pushed.get("pushed"):
         return Check(
             "vm_agent_router",
-            WARN,
-            f"no router exception pushed: the guest cannot reach {host}:{port}. Harmless while "
-            "translation runs in the app container; the day the agents run in the guest, every "
-            "translate job fails there",
+            SKIP,
+            f"nothing pushed yet: the app pushes the {host}:{port} exception with the first agent "
+            "dispatch, so there is nothing to judge until then",
         )
     if str(pushed.get("host")) != host or str(pushed.get("port")) != port:
         return Check(
@@ -512,7 +511,11 @@ def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
     if res.get("router_pushed") is False:
         if ours and theirs and ours != theirs:
             return Check("vm_agent_model_key", WARN, drifted)
-        return Check("vm_agent_model_key", WARN, reason or "no router exception pushed since this boot")
+        return Check(
+            "vm_agent_model_key",
+            SKIP,
+            reason or "nothing pushed yet, so there is no probe to judge the key against",
+        )
     if not res.get("ok"):
         fatal = res.get("status") in (401, 403) or res.get("key") is False
         return Check(

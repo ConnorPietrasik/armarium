@@ -105,6 +105,18 @@ def test_a_clean_stop_takes_its_beat_with_it(db, store):
     assert heartbeats(db) == {}
 
 
+def test_a_loop_sweeps_on_its_first_pass(db, store):
+    """The first pass sweeps rather than waiting out the interval, so a restart tidies too."""
+    db.write("insert into events(type, message, created_at) values('sweep', 'old', ?)", (repo.now() - 90 * 86400,))
+
+    Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent").run(once=True)
+
+    # Age is the bound that can only be the sweep's doing: whatever else the pass writes is a minute
+    # old, so the one row that went is the one that was ninety days old when the loop woke.
+    kept = {r["message"] for r in db.conn.execute("select message from events where type = 'sweep'")}
+    assert "old" not in kept, kept
+
+
 def test_beats_of_slots_that_stopped_being_run_are_pruned(db, store):
     db.set_setting(HEARTBEAT_PREFIX + "scrape:2", {"at": repo.now() - PRUNE_AFTER_S - 10, "purpose": "scrape"})
     db.set_setting(HEARTBEAT_PREFIX + "scrape:1", {"at": repo.now(), "purpose": "scrape"})

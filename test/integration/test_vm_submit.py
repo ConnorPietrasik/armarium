@@ -550,7 +550,7 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
 def test_the_doctor_asks_whether_the_guest_can_reach_the_router(db, vm, vm_client):
     provider = Provider(base_url="https://router.example/v1", model="m")
     none = check_agent_router(provider, vm_client)
-    assert none.state == "warn" and "no router exception pushed" in none.detail
+    assert none.state == "skip" and "nothing pushed yet" in none.detail
 
     vm_client.push_router("router.example", ["203.0.113.7"], 443)
     good = check_agent_router(provider, vm_client)
@@ -569,7 +569,7 @@ def test_the_doctor_asks_whether_the_guest_can_reach_the_router(db, vm, vm_clien
     assert caught_up.state == "ok", caught_up.detail
     vm_client.push_router("router.example", ["203.0.113.7"], 443)
     vm.router_exception = None
-    assert check_agent_router(provider, vm_client).state == "warn"
+    assert check_agent_router(provider, vm_client).state == "skip"
     assert check_agent_router(provider, None).state == "skip"
 
 
@@ -604,7 +604,8 @@ def test_the_doctor_asks_whether_the_router_takes_the_guests_key(vm, vm_client, 
     vm.router_exception = None
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
     unpushed = check_agent_model_key(vm_client, provider)
-    assert unpushed.state == "warn" and "no router exception" in unpushed.detail, unpushed.detail
+    # Nothing pushed yet is not a warning, and `check_agent_router` says the same about it.
+    assert unpushed.state == "skip" and "no router exception" in unpushed.detail, unpushed.detail
 
     class OldImage(VMClient):
         def model_probe(self, models_url: str) -> dict:
