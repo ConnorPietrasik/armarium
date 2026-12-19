@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-port="" proto="" iface="" dest="" from=""
+port="" proto="" iface="" dest="" from="" fwd_from=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --port) port="${2:?--port needs a value}"; shift 2 ;;
@@ -9,11 +9,24 @@ while [ $# -gt 0 ]; do
     --iface) iface="${2:?--iface needs a value}"; shift 2 ;;
     --dest) dest="${2:?--dest needs a value}"; shift 2 ;;
     --from) from="${2:?--from needs a value}"; shift 2 ;;
-    *) echo "unknown argument: $1 (try --port --proto [--iface] [--dest] [--from])" >&2; exit 2 ;;
+    --fwd-from) fwd_from="${2:?--fwd-from needs a value}"; shift 2 ;;
+    *) echo "unknown argument: $1 (try --port --proto [--iface] [--dest] [--from], or --fwd-from)" >&2; exit 2 ;;
   esac
 done
+if [ -n "$fwd_from" ]; then
+  # The one question about a FORWARD rule that has no port, interface or destination: can this address
+  # be routed out at all. A /32 or /128 is the same rule with the mask written down: ufw drops it when
+  # it writes one itself, and only a hand-edited user.rules keeps it.
+  [ -z "$port$proto$iface$dest$from" ] || { echo "--fwd-from takes no other clause" >&2; exit 2; }
+  awk -v ip="$fwd_from" 'BEGIN{ gsub(/\./, "\\.", ip) }
+    { line = tolower($0); sub(/#.*/, "", line) }
+    line ~ /allow[[:space:]]+fwd([^a-z]|$)/ && line ~ ("(^|[[:space:],])" ip "(/(32|128))?([[:space:],]|$)") { found = 1 }
+    END { exit !found }'
+  exit $?
+fi
 if [ -z "$port" ] || [ -z "$proto" ]; then
   echo "usage: ufw status | $0 --port <n> --proto <tcp|udp> [--iface <iface>] [--dest <address>] [--from <network>]" >&2
+  echo "       ufw status | $0 --fwd-from <address>" >&2
   exit 2
 fi
 case "$port" in (*[!0-9]*) echo "--port must be a number, not '$port'" >&2; exit 2 ;; esac

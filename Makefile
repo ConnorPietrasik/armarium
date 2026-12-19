@@ -60,10 +60,10 @@ doctor-local: venv
 	$(ENV_LOAD); $(PY) -m app.doctor --local
 
 guest:
-	@if [ "$$(id -u)" != 0 ]; then echo "needs root: sudo make guest (it builds a disk image)" >&2; exit 2; fi
+	@if [ "$$(id -u)" != 0 ]; then echo "needs root: sudo make guest (it builds a disk image and defines the domain)" >&2; exit 2; fi
 	./deploy/guest/build.sh
-	@echo "then: virsh define deploy/guest/domain.xml && virsh start armarium-guest" >&2
-	@echo "      ./deploy/guest/local-loop.sh   # closes the loop against the booted guest" >&2
+	./deploy/guest/register.sh
+	@echo "then: ./deploy/guest/local-loop.sh   # closes the loop against the booted guest" >&2
 
 sync:
 	$(ENV_LOAD); ./deploy/sync.sh $(if $(DRY),--dry-run,)

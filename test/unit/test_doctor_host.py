@@ -426,6 +426,34 @@ def test_the_shell_helper_and_the_doctor_answer_the_firewall_the_same_way():
             )
 
 
+def test_the_shell_helper_reads_a_forward_rule_the_same_way_the_doctor_does():
+    """The same two readers, on the one question setup.sh asks before it writes a rule: is this address let out?"""
+    import subprocess
+    from pathlib import Path
+
+    helper = Path(__file__).resolve().parents[2] / "deploy" / "ufw_rule.sh"
+    hand_written = "Any                        ALLOW FWD    192.168.122.91/32\n"
+    for shape in (
+        UFW_WITH_RULES,
+        UFW_GUEST_EGRESS,
+        UFW_OTHER_VMS_EGRESS,
+        UFW_ROUTE_ALLOW_ONLY,
+        UFW_WITHOUT_RULES,
+        UFW_WITH_RULES + hand_written,
+    ):
+        for ip in ("192.168.122.91", "192.168.122.1", "172.18.0.15", "192.168.122.9"):
+            want = _fwd_rule_present(shape.splitlines(), ip)
+            got = subprocess.run([str(helper), "--fwd-from", ip], input=shape, capture_output=True, text=True)
+            assert got.returncode in (0, 1), got.stderr
+            assert (got.returncode == 0) is want, f"{helper.name} and _fwd_rule_present disagree on {ip}\n{shape}"
+
+
+def test_a_forward_rule_with_the_mask_written_down_is_still_that_guests_rule():
+    """ufw drops a /32 when it writes one, so only a hand-edited user.rules keeps it — and it works."""
+    assert _fwd_rule_present(["Any  ALLOW FWD  192.168.122.91/32"], "192.168.122.91") is True
+    assert _fwd_rule_present(["Any  ALLOW FWD  192.168.122.91/24"], "192.168.122.91") is False
+
+
 def test_the_app_has_to_be_on_the_edge_network_for_traefik_to_find_it():
     """Not a firewall question any more: both are containers on one bridge, so it is membership."""
     cfg = Config(bind="0.0.0.0", port=8790, edge_subnet="172.18.0.0/16", edge_key="k" * 40)

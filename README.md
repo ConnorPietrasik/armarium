@@ -57,16 +57,18 @@ make openapi     # writes openapi.json - the HTTP contract of the UI listener (m
 make doctor-local  # checks things locally that don’t require server/VM/model access
 ```
 
-`make guest` builds the scraper VM image with `sudo ./deploy/guest/build.sh`. `make sync` will push new site domains to the guest. `make doctor` will check the host and the guest health (`sudo` and `virsh` required), `make update` updates the server from git. `make lock` will re-pin the dependencies in `constraints.txt` (this and `make venv` and the updates install with `-c constraints.txt`, so an update can’t accidentally upgrade the web framework).
+`make guest` builds the scraper VM image with `sudo ./deploy/guest/build.sh` and then defines and starts the domain on it (`deploy/guest/register.sh`). `make sync` will push new site domains to the guest. `make doctor` will check the host and the guest health (`sudo` and `virsh` required), `make update` updates the server from git. `make lock` will re-pin the dependencies in `constraints.txt` (this and `make venv` and the updates install with `-c constraints.txt`, so an update can’t accidentally upgrade the web framework).
 
 ## Running the app
 
 ```
 sudo deploy/setup.sh --dry-run   # review
-sudo deploy/setup.sh             # one-time server prep: packages, the state dirs and the uid the containers run as, secrets, the libvirt network and its firewall rules, optionally the guest image
+sudo deploy/setup.sh             # one-time server prep: packages, the state dirs and the uid the containers run as, secrets, the libvirt network, its firewall rules and the guest image (--no-image to skip that last one)
 sudo deploy/doctor.sh            # green = ready to start the stack (also runs the host checks in `app/doctor_host.py`)
 sudo make up                     # builds the image, then docker compose up -d (.env is root 0600 after setup.sh)
 ```
+
+That is the app running, not yet a site: the panel-side half is `deploy/portcullis/fragments.md`, and `ARMARIUM_EDGE_KEY` has to be the same string on both sides.
 
 `compose.yaml` at the repository root runs one `python -m app.main --role` per service: `armarium-ui`,
 `armarium-submit` and `armarium-worker`, all from one image built by `deploy/docker/Dockerfile`. It

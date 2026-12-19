@@ -33,7 +33,7 @@ panel-api LLM router    armarium-scraper VM
  submit raw chapters   | (through FORWARD/masquerade)
                        v
                    internet
-(ufw route allow from <VM_IP>/32)
+(ufw route allow from <VM_IP>)
 
 (panel-do -> /opt/armarium-repo/deploy/*.sh, root-owned deploy key)
 
@@ -271,7 +271,7 @@ to merge (`traefik-dynamic/armarium.yml`, `traefik-dynamic/armarium-edge-middlew
 
 * one route, to the UI/API port only. Nothing may ever route `ARMARIUM_SUBMIT_PORT`.
 * `ARMARIUM_EDGE_KEY` is one string held in two files, and Armarium is the one that generates it. The panel fills the placeholder with Armarium's value.
-* the guest has no route through Traefik at all. Its only way to the app is the unrouted submit listener, over `virbr0`, with the machine token in both directions — which needs two host INPUT rules on the bridge (DNS and the submit port).
+* the guest has no route through Traefik at all. Its only way to the app is the unrouted submit listener, over `virbr0`, with the machine token in both directions — which needs the two DNS rules on the bridge (tcp and udp); the submit port needs no rule of its own, because docker’s DNAT precedes ufw’s INPUT chain.
 
 ## Secrets and env vars
 
@@ -320,7 +320,7 @@ The following checks pass:
 | see what an agent was shown, answered and refused for | “show the runs” on the chapter page → `GET /api/chapters/{id}/runs` for the `agent_runs` rows themselves, then `GET /api/agent-runs/{job_id}/artifact?name=…` for the job directory it was handed (`job.json`), pi’s own event stream (`events.jsonl`) and any answer kept under `model_output/` instead of stored. The client names an artifact and never a path: the route resolves the name against that run’s own row and refuses anything outside the store |
 | rename a name everywhere | “Rename…” on the card → `POST /api/novels/{id}/library/rename`, which re-renders stored chapters and says what it touched |
 | rotate keys | edit both .env files, make update, then armarium-sync |
-| rebuild the guest image | `sudo -E unshare -m deploy/guest/build.sh`, then `virsh undefine/define/start`, then `make sync`. Any change under `app/guest/`, `adapters/`, `agent-config/` or `deploy/guest/` needs this — `make update` restarts the guest but never rebuilds it |
+| rebuild the guest image | `sudo -E unshare -m deploy/guest/build.sh`, then `deploy/guest/register.sh` (defines and starts; a running guest is refused, with the replace commands printed), then `make sync`. Any change under `app/guest/`, `adapters/`, `agent-config/` or `deploy/guest/` needs this — `make update` restarts the guest but never rebuilds it |
 
 The first four rows are commands because this repo ships no panel actions: the buttons (`armarium-status`, `-doctor`, `-sync`, `-update`, `-vm-restart`) are what `deploy/portcullis/fragments.md` §5 asks the panel for.
 

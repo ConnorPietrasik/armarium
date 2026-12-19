@@ -78,7 +78,7 @@ for guest, rec in (man.get("shipped") or {}).items():
 shipped = man.get("shipped") or {}
 if not shipped:
     print("    note: this image predates digest recording, so 'is it current?' has no answer.")
-    print("          sudo ./deploy/guest/build.sh  # then this check becomes meaningful")
+    print("          sudo make guest  # then this check becomes meaningful")
 elif not stale:
     print(f"    the guest image matches this checkout ({len(shipped)} files checked)")
 else:

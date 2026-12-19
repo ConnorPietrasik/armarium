@@ -255,7 +255,9 @@ if command -v virsh >/dev/null; then
 else HOST_IP=""; GUEST_NET=""; NET_WHY="virsh is not installed: the guest and its firewall rules are manual here"; fi
 if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
   need_root "firewall rules"
-  UFW_STATUS="$(ufw status)"
+  # A dry run may not be root: an unreadable status reads as "no rule yet", which the doctor reports.
+  UFW_STATUS="$(ufw status 2>/dev/null || true)"
+  UFW_STATUS_VERBOSE="$(ufw status verbose 2>/dev/null || true)"
   ufw_has_in_rule() { # ufw_has_in_rule <port> <proto> [destination]
     if [ -n "${3:-}" ]; then
       "$SELF/ufw_rule.sh" --port "$1" --proto "$2" --iface "$HOST_IF" --dest "$3" <<<"$UFW_STATUS"
@@ -289,7 +291,16 @@ if command -v ufw >/dev/null && [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
     echo "       decides anything (docker's DNAT precedes ufw). Harmless, but delete it so the port has one"
     echo "       story: sudo ufw status numbered, then sudo ufw delete <n>."
   fi
-  echo "  NOT added, by hand: sudo ufw route allow from ${ARMARIUM_VM_IP}/32 comment 'armarium VM egress'"
+  # The guest's way out: the scraper VM is the only thing here allowed to reach the internet, and
+  # without this every site it asks times out.
+  if printf '%s\n' "$UFW_STATUS_VERBOSE" | grep -qi 'allow (routed)'; then
+    echo "  egress: the FORWARD policy already allows routed traffic, so $ARMARIUM_VM_IP needs no rule"
+  elif "$SELF/ufw_rule.sh" --fwd-from "$ARMARIUM_VM_IP" <<<"$UFW_STATUS"; then
+    echo "  egress rule present for $ARMARIUM_VM_IP"
+  else
+    run ufw route allow from "$ARMARIUM_VM_IP" comment 'armarium VM egress' ||
+      echo "  NOTE the egress rule was not added. By hand: sudo ufw route allow from $ARMARIUM_VM_IP comment 'armarium VM egress'" >&2
+  fi
 else
   if [ "$DRY" = "1" ] && [ "$(id -u)" != "0" ] && command -v virsh >/dev/null; then
     echo "  no virbr0 read: a dry run as $(id -un) may not be allowed to read qemu:///system. The three"
@@ -391,8 +402,7 @@ if command -v virsh >/dev/null; then
     need_root "image build and domain definition"
     if [ "$DRY" = "1" ]; then echo "  would: build the guest image (long; root + network)"; else
       run "$REPO_DEPLOY/guest/build.sh"
-      run $VIRSH_SYS define "$REPO/deploy/guest/domain.xml"
-      run $VIRSH_SYS start armarium-guest || echo "  domain did not start: check deploy/guest/README.md (a rebuilt image is not the running guest: undefine it first)"
+      run "$REPO_DEPLOY/guest/register.sh" || echo "  the domain was not moved onto the image just built: do what register.sh printed"
     fi
   else
     echo "  --no-image: the guest image was not rebuilt or defined. Build and define it before the app can scrape anything."

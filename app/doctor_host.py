@@ -179,8 +179,7 @@ def check_guest_domain(run: Runner, domain: str = GUEST_DOMAIN) -> Check:
         return Check(
             "guest_domain",
             FAIL,
-            f"`virsh dominfo {domain}` has no such domain: virsh define deploy/guest/domain.xml "
-            "(after a rebuild, undefine the stale definition first)",
+            f"`virsh dominfo {domain}` has no such domain: deploy/guest/register.sh defines it from deploy/guest/domain.xml",
         )
     state = ""
     for line in out.splitlines():
@@ -294,7 +293,8 @@ def _fwd_rule_present(lines: list[str], ip: str) -> bool:
     """Is there a FORWARD (`route allow`) rule whose source is this address?"""
     if not ip:
         return False
-    want = re.compile(rf"(^|[\s,]){re.escape(ip)}([\s,]|$)")
+    # The mask is optional: ufw drops a /32 of its own accord, so only a hand-written rule keeps one.
+    want = re.compile(rf"(^|[\s,]){re.escape(ip)}(?:/(?:32|128))?([\s,]|$)")
     return any("allow fwd" in line.split("#", 1)[0].lower() and want.search(line.split("#", 1)[0]) for line in lines)
 
 
@@ -317,14 +317,15 @@ def check_vm_egress_rule(run: Runner, *, vm_ip: str = "", iface: str = GUEST_IFA
             f"the FORWARD policy already allows routed traffic, so {vm_ip} needs no rule of its own",
         )
     if _fwd_rule_present(out.splitlines(), vm_ip):
-        return Check("vm_egress_rule", OK, f"route rule present for {vm_ip}/32")
+        return Check("vm_egress_rule", OK, f"route rule present for {vm_ip}")
     return Check(
         "vm_egress_rule",
         FAIL,
         f"nothing lets {vm_ip} out: the host forwards nothing and no `ALLOW FWD` rule names it, so every "
-        f"site the guest asks times out. sudo ufw route allow from {vm_ip}/32 comment 'armarium VM egress' "
-        f"— and if that rule is already there and nothing changes, the policy is what wins it: "
-        f"sudo ufw default allow routed (deploy/setup.sh adds the rule; prove it from inside the guest with curl, not here)",
+        f"site the guest asks times out. deploy/setup.sh writes this rule; by hand, "
+        f"sudo ufw route allow from {vm_ip} comment 'armarium VM egress'. "
+        f"And if the rule is there and nothing changes, the policy is what wins it: "
+        f"sudo ufw default allow routed. Prove it from inside the guest with curl, not here.",
     )
 
 

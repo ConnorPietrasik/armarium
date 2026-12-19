@@ -420,8 +420,9 @@ def check_agent_version(vm: VMClient | None) -> Check:
             "vm_agent_version",
             WARN,
             f"the box runs agent {got}, this checkout is {want}: the disk behind the code (briefs, tool "
-            "allowlists and the rendered models.json all travel in the image). Rebuild with `make guest`, "
-            "then `virsh undefine` the stale definition before `virsh define` and `virsh start`",
+            "allowlists and the rendered models.json all travel in the image). Rebuild with `make guest`: "
+            "a shut-off guest is redefined and started onto the new image, and a running one is left "
+            "alone with the commands to replace it printed",
         )
     return Check("vm_agent_version", OK, f"agent {got}, the version this tree dispatches")
 
