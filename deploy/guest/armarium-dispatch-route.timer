@@ -1,0 +1,14 @@
+# Re-applies deploy/dispatch-route.sh after a libvirt network restart rewrites libvirt's firewall
+# table: the boot service covers a reboot, this covers everything after it. The script reads the
+# table first, so a run while the flow is already open changes nothing.
+[Unit]
+Description=Armarium — re-check the containers' route to the guest's dispatch port
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+Persistent=true
+Unit=armarium-dispatch-route.service
+
+[Install]
+WantedBy=timers.target

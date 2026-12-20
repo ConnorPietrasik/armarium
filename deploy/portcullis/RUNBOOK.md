@@ -88,14 +88,39 @@ the list above:
 
 ### Not yet verified — every line of it needs the server, or a real chapter
 
+- **The dispatch route from inside a container.** Every app role builds a VM client (`app/main.py`'s
+  `build()`), so all three containers can be the one that dispatches, and they are not all on one
+  bridge: `armarium-ui` is on `edge`, `armarium-submit` and `armarium-worker` on the project default.
+  `vm_dispatch` in `app/doctor_host.py` asks from inside every running container and compares against
+  the host, because `deploy/doctor.sh` runs the doctor on the host, where a green `vm` says nothing
+  about a container. In the app it reads as an adapter event rather than a log line — `sync skipped:
+  VMError the scraper VM is not reachable at http://<guest>:8790: no connection within 10s`, the
+  `CONNECT_S` of `app/vm_client.py` — and no job leaves. What refuses it is libvirt's own firewall
+  table `ip libvirt_network`, which libvirt installs for the stock `default` network that
+  `deploy/setup.sh` activates: one of its chains accepts established traffic to the guest's segment
+  and then refuses every new connection to it. A container's packets cross the host's FORWARD path and
+  meet that; the host's own connects leave by OUTPUT and never see it, and ufw sitting at
+  `allow (routed)` does not clear it. Only one direction breaks — the guest still posts home, because
+  libvirt accepts the segment's egress and docker's DNAT takes the post — so it is dispatch-in that
+  fails, not submit-out. The fix is shipped rather than a line in a runbook:
+  `deploy/dispatch-route.sh` reads the table, finds the chain that refuses (it does not assume the name
+  `guest_input`) and inserts an accept for the dispatch port ahead of it;
+  `deploy/guest/armarium-dispatch-route.service` re-applies it at boot (retrying while the bridge
+  comes up) and its timer re-checks a minute after every run, because libvirt rewrites that table
+  whenever the network restarts; `deploy/setup.sh` installs and enables both and applies the rule
+  once. The guest's own nftables admits the dispatch port only from `ARMARIUM_EDGE_SUBNET` /
+  `ARMARIUM_OPS_SUBNET`, and docker masquerades a container's source onto the host's address on that
+  segment, which is what gets it admitted at all. Still unproven: that the rule clears a container's
+  connect, and then that a scrape round trip crosses it.
 - **Boot ordering against virbr0.** Docker can only program the submit port's DNAT while
   `192.168.122.1` exists, so a container that starts before libvirt's bridge has no route in.
   `restart: unless-stopped` retries with backoff, which is an assumption and not a test: reboot the
   server and confirm `published_bindings` is green with nobody touching it.
 - **`read_only: true` under a real chapter.** Proven for start-up, database creation, serving the SPA
   and a SIGTERM drain of an idle worker. A write path that first fires mid-translation has not run.
-- **The guest-to-container submit path.** Nothing has posted through the DNAT yet. The guest was up
-  during the build, but no scrape round trip has gone through the container.
+- **The guest-to-container submit path.** The HTTP path is proven: a `GET /machine/healthz` from inside
+  the guest answers `200` through the DNAT with the submit token. A real scrape payload has not been
+  posted through it.
 - **The router, from inside a container.** `model_router` runs on the *host*, so a green there says
   nothing about the container — a check that can pass for the wrong reason. On a dev box the worker
   container resolved `llm.pietrasik.top` and completed TLS (401 without a key, which is a reachable

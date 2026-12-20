@@ -67,7 +67,23 @@ done
 
 [[ $EUID -eq 0 ]] || { echo "run as root (loop devices + chroot): sudo ./build.sh" >&2; exit 1; }
 GUEST_NET="${ARMARIUM_OPS_SUBNET}"
-GUEST_GW="$(python3 -c "import ipaddress; print(next(ipaddress.ip_network('$GUEST_NET').hosts()))")"
+if [ -n "${ARMARIUM_EDGE_GATEWAY:-}" ]; then
+  # The operator named the gateway: take it, but only one that is an address inside the segment.
+  GUEST_GW="$ARMARIUM_EDGE_GATEWAY"
+  python3 -c 'import ipaddress, sys
+try:
+    sys.exit(0 if ipaddress.IPv4Address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2], strict=False) else 1)
+except ValueError:
+    sys.exit(1)' "$GUEST_GW" "$GUEST_NET" || {
+    echo "FATAL: ARMARIUM_EDGE_GATEWAY=$GUEST_GW is not an address inside ARMARIUM_OPS_SUBNET=$GUEST_NET" >&2
+    exit 1; }
+else
+  # The same file the guest's firewall falls back to, so the two cannot render two different gateways.
+  GUEST_GW="$(python3 "$HERE/gateway.py" "$GUEST_NET")" || {
+    echo "FATAL: cannot render ARMARIUM_EDGE_GATEWAY from ARMARIUM_OPS_SUBNET=$GUEST_NET" >&2
+    echo "       (guest.env carries no gateway, so the guest's DNS rule would resolve to nothing)" >&2
+    exit 1; }
+fi
 GUEST_DNS="${ARMARIUM_GUEST_DNS:-$GUEST_GW}"
 SUBMIT_HOST="${ARMARIUM_SUBMIT_URL#*://}"
 SUBMIT_HOST="${SUBMIT_HOST%%/*}"

@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 
 from app.api.security import is_loopback
 from app.doctor import FAIL, OK, SKIP, WARN, Check
 from app.env import Config
+from app.vm_client import CONNECT_S
 
 Runner = Callable[[Sequence[str]], tuple[int, str]]
 
@@ -38,6 +41,8 @@ GUEST_DOMAIN = "armarium-guest"
 GUEST_NETWORK = "default"
 GUEST_IFACE = "virbr0"
 BOOT_UNIT = "armarium-vm-boot"
+# The one reading of libvirt's firewall table, next to the remedy that opens the flow with it.
+LIBVIRT_ROUTE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "deploy", "libvirt_route.py")
 
 
 def shell_runner(argv: Sequence[str]) -> tuple[int, str]:
@@ -326,6 +331,211 @@ def check_vm_egress_rule(run: Runner, *, vm_ip: str = "", iface: str = GUEST_IFA
         f"sudo ufw route allow from {vm_ip} comment 'armarium VM egress'. "
         f"And if the rule is there and nothing changes, the policy is what wins it: "
         f"sudo ufw default allow routed. Prove it from inside the guest with curl, not here.",
+    )
+
+
+# What the probe prints, so a line of output can be told apart from a container that never ran it.
+# Not an ARMARIUM_ name: test/check_contract.py reads every one of those as an env var the app takes.
+_PROBE_MARKER = "dispatch probe:"
+
+# Every path answers, the snippet's own mistakes included: one that raises reads as "never ran it",
+# which blames the container for a bug in here.
+_DISPATCH_PROBE = """
+import socket, sys
+try:
+    with socket.create_connection((sys.argv[1], int(sys.argv[2])), float(sys.argv[3])):
+        pass
+except Exception as e:
+    print("dispatch probe: " + type(e).__name__ + ": " + str(e))
+    raise SystemExit(0)
+print("dispatch probe: connected")
+"""
+
+
+def _tcp_open(host: str, port: int, wait: float) -> str:
+    """Empty when it connects, else why not. Same contract as the probe: nothing escapes to the caller."""
+    try:
+        with socket.create_connection((host, port), wait):
+            pass
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    return ""
+
+
+def _probe_container(run: Runner, container: str, cfg: Config, wait: float) -> tuple[str | None, str]:
+    """The probe's answer from inside the container, or None when the container never ran it.
+
+    The output rides along because a None is only useful beside what the container said instead.
+    """
+    _, out = run(
+        [
+            "docker",
+            "exec",
+            container,
+            "python",
+            "-c",
+            _DISPATCH_PROBE,
+            cfg.vm_ip,
+            str(cfg.vm_port),
+            str(wait),
+        ]
+    )
+    for line in out.splitlines():
+        if line.startswith(_PROBE_MARKER):
+            answer = line[len(_PROBE_MARKER) :].strip()
+            return ("" if answer == "connected" else answer), out
+    return None, out
+
+
+def _guest_bridge(run: Runner, vm_ip: str, fallback: str) -> str:
+    """The bridge the host routes the guest through, or *fallback* when that cannot be told.
+
+    Only a direct (on-link) route names the bridge: a route through a gateway means the bridge is
+    down, and the device it names belongs to the default route, not to libvirt's table.
+    """
+    code, out = run(["ip", "-o", "-4", "route", "get", vm_ip])
+    if code != 0 or " via " in out:
+        return fallback
+    if (dev := re.search(r"\bdev\s+(\S+)", out)) and dev.group(1) != "lo":
+        return dev.group(1)
+    return fallback
+
+
+def _libvirt_route(run: Runner, iface: str, vm_ip: str, port: int) -> tuple[str, str]:
+    """(state, chain) from deploy/libvirt_route.py — the one reading of libvirt's table.
+
+    Shelled out to rather than re-parsed here: deploy/dispatch-route.sh opens the flow from the same
+    answer, and a second parser is how the doctor and the remedy come to disagree about the box.
+    """
+    code, out = run([sys.executable, LIBVIRT_ROUTE, iface, vm_ip, str(port)])
+    if code != 0:
+        return "unreadable", ""
+    state, _, chain = out.strip().partition("\t")
+    return (state.strip() or "unreadable"), chain.strip()
+
+
+def _how(why: str) -> str:
+    """Refused, dropped or unrouted: they send an operator to different files.
+
+    Only a refusal can be libvirt's, because its `reject` answers with a reset and can only ever look
+    like that; a timeout is the absence of an answer.
+    """
+    low = why.lower()
+    if "timed out" in low or "timeout" in low:
+        return "dropped"
+    if "refus" in low or "reset" in low:
+        return "refused"
+    if "unreachable" in low or "no route" in low:
+        return "unrouted"
+    return "failed"
+
+
+def check_vm_dispatch(run: Runner, cfg: Config, *, wait: float = CONNECT_S, probe=_tcp_open, iface: str = GUEST_IFACE) -> Check:
+    """Can a container reach the guest's dispatch endpoint?
+
+    app/doctor.py's `vm` check asks a version of this from wherever the doctor runs, and
+    deploy/doctor.sh runs the doctor on the host. Those are not one route: a container's packets cross
+    the host's FORWARD path, and libvirt's firewall for the NAT network answers a new connection to the
+    guest's segment from there, so the host can be green while no job can leave. Every role builds a VM
+    client (app/main.py build()), so all three containers are asked. A connect that succeeds is all
+    this proves — not the token, the path, or an answer.
+
+    `wait` is the app's own CONNECT_S, so the probe fails where a dispatch would fail. `probe` is this
+    host's half of the comparison and takes `_tcp_open`'s arguments; it is a parameter so the suite can
+    answer it without a network.
+    """
+    if not cfg.vm_ip:
+        return Check("vm_dispatch", SKIP, "ARMARIUM_VM_IP not configured")
+    if run(["docker", "info", "--format", "{{.ServerVersion}}"])[0] != 0:
+        return Check("vm_dispatch", SKIP, "docker is not installed or not reachable here")
+    bridge = _guest_bridge(run, cfg.vm_ip, iface)
+    asked: list[tuple[str, str]] = []
+    mute: list[str] = []
+    for service in SERVICES.values():
+        names = _docker_containers(run, service)
+        if not names:
+            continue
+        there, said = _probe_container(run, names[0], cfg, wait)
+        if there is None:
+            mute.append(f"{names[0]}: {said.strip()[:160] or 'no output'}")
+        else:
+            asked.append((names[0], there))
+    if not asked:
+        return Check(
+            "vm_dispatch",
+            SKIP,
+            "no running container to ask from"
+            + (f" ({'; '.join(mute)})" if mute else "")
+            + ": a stopped container is check_containers' finding, and a `docker exec` that outlives the "
+            "runner's own 20s reads the same from here",
+        )
+    here = probe(cfg.vm_ip, cfg.vm_port, wait)
+    where = f"{cfg.vm_ip}:{cfg.vm_port}"
+    blocked = [(name, why) for name, why in asked if why]
+    if not blocked:
+        tail = f"; this host cannot ({here}), so it is the doctor's host-side `vm` checks that are down" if here else ""
+        who = ", ".join(name for name, _ in asked)
+        return Check(
+            "vm_dispatch",
+            OK,
+            f"{where} answers from inside {who}, which is the route the app dispatches over{tail}"
+            + (f"; {len(mute)} more container(s) could not be asked ({'; '.join(mute)})" if mute else ""),
+        )
+    single = len(blocked) == 1
+    said = "; ".join(why if single else f"{name}: {why}" for name, why in blocked)
+    who = blocked[0][0] if single else ", ".join(name for name, _ in blocked)
+    mute_note = f"; {len(mute)} more container(s) could not be asked ({'; '.join(mute)})" if mute else ""
+    if here:
+        return Check(
+            "vm_dispatch",
+            FAIL,
+            f"neither {who} nor this host ({here}) can reach {where}: the guest is down, {bridge} has no "
+            "address, or the guest's own nftables drops the source — `guest_domain` and `guest_network` "
+            f"say which{mute_note}",
+        )
+    state, chain = _libvirt_route(run, bridge, cfg.vm_ip, cfg.vm_port)
+    # Two facts, kept apart: what the table says, and what the failures looked like. One run has been
+    # seen answering some containers with a reset and leaving others waiting, so neither alone is the
+    # whole story — and the chain is named only where the check is actually blaming it.
+    table = {
+        "missing": "libvirt's table refuses a new connection to this segment",
+        "open": "libvirt already accepts this flow",
+        "none": "libvirt's table refuses nothing on this bridge",
+        "absent": "libvirt has no firewall table here (backend off or not managing one)",
+        "unreadable": "libvirt's table needs root to read",
+    }.get(state, "libvirt's table says nothing about this bridge")
+    kinds = {_how(why) for _, why in blocked}
+    if kinds == {"refused"} and state == "missing":
+        cause = f"libvirt's `{chain}` chain is what refuses it: a connect that did not leave by OUTPUT"
+    else:
+        bits = []
+        if "refused" in kinds:
+            bits.append("some failures were refused, which is an answer")
+        if "dropped" in kinds:
+            bits.append("some timed out, which no refusal is")
+        if "unrouted" in kinds:
+            bits.append("some were unreachable")
+        if "failed" in kinds:
+            bits.append("some failed in another way")
+        cause = f"{table}, and {' and '.join(bits)}"
+        if "refused" not in kinds:
+            cause += (
+                " — so look at the guest's own nftables input chain, or at ARMARIUM_EDGE_SUBNET/ARMARIUM_OPS_SUBNET "
+                "not covering the address docker masquerades the container's source to"
+            )
+        elif state == "missing":
+            cause += " — refusals point at libvirt's chain, but not every failure was one, so the guest's input chain is suspect too"
+    fix = (
+        "Open the host's half with `sudo deploy/dispatch-route.sh` (armarium-dispatch-route.service, and its "
+        "timer, re-apply it after libvirt rewrites its table)"
+        if state in ("missing", "unreadable")
+        else "deploy/portcullis/RUNBOOK.md has the long version"
+    )
+    return Check(
+        "vm_dispatch",
+        FAIL,
+        f"{who} cannot reach {where} while this host can ({said}), so the broken route is the containers' "
+        f"and not the guest's. {cause}. {fix}.{mute_note}",
     )
 
 
@@ -624,6 +834,7 @@ def host_checks(
         check_guest_network(run, network),
         *check_ufw(run, iface=iface, network=network),
         check_vm_egress_rule(run, vm_ip=cfg.vm_ip, iface=iface),
+        check_vm_dispatch(run, cfg, iface=iface),
         check_edge_reach(run, cfg),
         check_published_bindings(run, cfg),
         check_container_mounts(run, cfg),

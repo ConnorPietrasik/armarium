@@ -27,9 +27,24 @@ load_env "$ENV_FILE"
 : "${ARMARIUM_GUEST_PORT:?ARMARIUM_GUEST_PORT (the agents dispatch listener)}"
 : "${ARMARIUM_GUEST_PROXY:?ARMARIUM_GUEST_PROXY (http://127.0.0.1:PORT)}"
 
-GATEWAY="${ARMARIUM_EDGE_GATEWAY:-${ARMARIUM_OPS_SUBNET%%.*.*.*}.1}"
-PROXY_UID="$(id -u armarium-proxy)"
 PY="${PYTHON:-/usr/bin/python}"
+# The gateway the agents resolve DNS through. build.sh renders it into guest.env with
+# deploy/guest/gateway.py, and that file ships into the image with the rest of deploy/, so a hand-edited
+# env that lost the line falls back to the build's own derivation and not to a second one that could
+# disagree. The reason is kept rather than dropped: "cannot derive" reads the same whether the segment
+# is a /32 or the interpreter is missing, and the fix is the same knob either way.
+GATEWAY="${ARMARIUM_EDGE_GATEWAY:-}"
+if [ -z "$GATEWAY" ]; then
+  GW_WHY="$(mktemp)"
+  if ! GATEWAY="$("$PY" "${ARMARIUM_GATEWAY_PY:-/opt/armarium/deploy/guest/gateway.py}" "$ARMARIUM_OPS_SUBNET" 2>"$GW_WHY")"; then
+    echo "armarium-nft: cannot derive the gateway from ARMARIUM_OPS_SUBNET=$ARMARIUM_OPS_SUBNET: $(cat "$GW_WHY")" >&2
+    echo "armarium-nft: set ARMARIUM_EDGE_GATEWAY in $ENV_FILE" >&2
+    rm -f "$GW_WHY"
+    exit 1
+  fi
+  rm -f "$GW_WHY"
+fi
+PROXY_UID="$(id -u armarium-proxy)"
 
 EGRESS_PORTS="${ARMARIUM_EGRESS_PORTS:-80 443}"
 case "${EGRESS_PORTS//[, 0-9]/}" in

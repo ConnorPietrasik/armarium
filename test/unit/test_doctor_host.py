@@ -5,14 +5,21 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import socket
+import subprocess
+import sys
 
 import pytest
 
 from app.doctor import check_disk
 from app.doctor import check_worker as doctor_check_worker
 from app.doctor_host import (
+    _DISPATCH_PROBE,
+    _PROBE_MARKER,
+    SERVICES,
     _fwd_rule_present,
     _rule_present,
+    _tcp_open,
     _virsh_ip,
     check_container_mounts,
     check_containers,
@@ -24,6 +31,7 @@ from app.doctor_host import (
     check_state_dirs,
     check_ufw,
     check_vm_boot_unit,
+    check_vm_dispatch,
     check_vm_egress_rule,
     container_uid,
     host_checks,
@@ -498,6 +506,231 @@ def test_the_edge_range_is_reported_from_docker_not_from_the_env_that_may_disagr
     assert not any("172.17.0.0/16" in c for c in seen), "the env range must not be consulted at all"
 
 
+# --- can a container reach the guest? -------------------------------------------------------
+
+REFUSED = "ConnectionRefusedError: [Errno 111] Connection refused"
+TIMED_OUT = "TimeoutError: timed out"
+
+
+def _box(answers, *, libvirt="missing\tguest_input", route=True, seen=None, route_get=None, route_via=False):
+    """A box: *answers* maps a role to what its container's probe says (a value beginning with `!` is
+    what the container printed *instead of* running the probe), `libvirt` is what
+    deploy/libvirt_route.py answers and None stands for "the table cannot be read". *seen*, given,
+    collects every argv."""
+
+    def run(argv):
+        cmd = " ".join(argv)
+        if seen is not None:
+            seen.append(list(argv))
+        if "route get" in cmd:
+            if route_via:
+                return 0, "192.168.122.91 via 10.0.0.1 dev wlan0 src 10.0.0.139 uid 0\n"
+            if route_get:
+                return 0, f"192.168.122.91 dev {route_get} src 192.168.122.1 uid 0\n"
+            return (-1, "absent")
+        if "docker info" in cmd:
+            return (0, "29.10.1") if route else (-1, "Cannot connect to the Docker daemon")
+        if "docker ps -a" in cmd:
+            for role, service in SERVICES.items():
+                if f"service={service}" in cmd:
+                    if answers.get(role):
+                        return (0, f"armarium-{service}-1\trunning\t2026-12-19T00:00:00Z")
+                    return (-1, "absent")
+            return (-1, "absent")
+        if "docker exec" in cmd:
+            for role, service in SERVICES.items():
+                if answers.get(role) and f"armarium-{service}-1" in cmd:
+                    said = answers[role]
+                    return (0, said[1:] if said.startswith("!") else f"dispatch probe: {said}")
+            return (-1, "no such container")
+        if "libvirt_route.py" in cmd:
+            return (0, libvirt) if libvirt is not None else (-1, "nft: Operation not permitted")
+        return (-1, "absent")
+
+    return run
+
+
+def _every(role_answers="connected"):
+    """Every role's container present, each answering *role_answers* from inside."""
+    return dict.fromkeys(SERVICES, role_answers)
+
+
+def test_every_container_the_app_dispatches_from_is_asked_and_not_the_host():
+    """The host's route to the guest is not a container's, so the question is asked where the dispatch
+    happens — and every role builds a VM client (app/main.py build()), so all three are asked."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    seen: list[list[str]] = []
+    out = check_vm_dispatch(_box(_every(), seen=seen), cfg, wait=6.5, probe=lambda *_: "")
+    assert out.state == "ok", out.detail
+    asked = [argv for argv in seen if argv[:2] == ["docker", "exec"]]
+    assert len(asked) == len(SERVICES), seen
+    # Every argument the snippet reads out of sys.argv: drop one and it dies with IndexError, which the
+    # check then reports as a route that does not work — a wrong word, and no test the wiser.
+    for argv in asked:
+        assert argv[3:] == ["python", "-c", _DISPATCH_PROBE, "192.168.122.91", "8790", "6.5"], argv
+
+
+def test_a_host_that_cannot_reach_the_guest_does_not_leave_the_doctor_guessing():
+    """The reverse asymmetry: the dispatch route is fine, and it is the doctor's own VM checks that are
+    down. The host's reason is the part worth reading, so it rides along rather than a bare green."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(_box(_every()), cfg, probe=lambda *_: TIMED_OUT)
+    assert out.state == "ok", out.detail
+    assert TIMED_OUT in out.detail and f"{cfg.vm_ip}:{cfg.vm_port}" in out.detail, out.detail
+
+
+def test_a_refusal_is_reported_with_the_chain_that_caused_it():
+    """The failure this check exists for: `vm` green from the host, every dispatch loop timing out. The
+    cause is the chain libvirt's own table names, not a guess at one."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(_box({"worker": REFUSED}), cfg, probe=lambda *_: "")
+    assert out.state == "fail", out.detail
+    for want in ("armarium-armarium-worker-1", f"{cfg.vm_ip}:{cfg.vm_port}", REFUSED, "guest_input", "dispatch-route.sh"):
+        assert want in out.detail, f"{want!r} missing from {out.detail}"
+
+
+def test_a_container_left_waiting_is_not_reported_as_a_refusal():
+    """A reject answers; a silence does not. Naming libvirt for a dropped connect sends the operator to
+    the one file that cannot hold the cause, so the table is reported and the chain is not blamed."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(_box({"worker": TIMED_OUT}), cfg, probe=lambda *_: "")
+    assert out.state == "fail", out.detail
+    assert TIMED_OUT in out.detail and "guest_input" not in out.detail, out.detail
+
+
+def test_mixed_refusals_and_timeouts_are_reported_as_both():
+    """Some containers get a reset and others wait: saying 'nothing answered' erases the reset, and
+    blaming the chain for a timeout sends the operator to the wrong file."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(_box({"worker": REFUSED, "ui": TIMED_OUT}), cfg, probe=lambda *_: "")
+    assert out.state == "fail", out.detail
+    assert "some failures were refused" in out.detail and "some timed out" in out.detail, out.detail
+    assert "nothing answered" not in out.detail and "guest_input" not in out.detail, out.detail
+
+
+def test_a_container_that_could_not_be_asked_is_named_in_a_failure_too():
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(
+        _box({"worker": REFUSED, "submit": "!Error response from daemon: container is not running"}), cfg, probe=lambda *_: ""
+    )
+    assert out.state == "fail" and "could not be asked" in out.detail and "not running" in out.detail, out.detail
+
+
+def test_the_libvirt_table_is_read_for_the_bridge_the_host_routes_on():
+    """A renamed bridge must be read where it is, not assumed to be virbr0."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    seen: list[list[str]] = []
+    out = check_vm_dispatch(_box({"worker": REFUSED}, seen=seen, route_get="virbr1"), cfg, probe=lambda *_: "")
+    assert out.state == "fail", out.detail
+    assert any(argv[1].endswith("libvirt_route.py") and argv[2] == "virbr1" for argv in seen), seen
+
+
+def test_a_route_through_a_gateway_falls_back_to_the_libvirt_bridge():
+    """When the bridge is down the lookup names the default route's device; the table to read is
+    still libvirt's bridge."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    seen: list[list[str]] = []
+    out = check_vm_dispatch(_box({"worker": REFUSED}, seen=seen, route_via=True), cfg, probe=lambda *_: "")
+    assert out.state == "fail", out.detail
+    assert any(argv[1].endswith("libvirt_route.py") and argv[2] == "virbr0" for argv in seen), seen
+
+
+def test_an_absent_table_is_not_offered_the_remedy():
+    """No table at all is a backend-off fact, not a rule that needs opening."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(_box({"worker": REFUSED}, libvirt="absent\t"), cfg, probe=lambda *_: "")
+    assert out.state == "fail" and "no firewall table" in out.detail, out.detail
+    assert "dispatch-route.sh" not in out.detail, out.detail
+
+
+def test_a_table_that_cannot_be_read_blames_nobody():
+    """nft needs root. A check that cannot look says so instead of reaching for the usual suspect."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(_box({"worker": REFUSED}, libvirt=None), cfg, probe=lambda *_: "")
+    assert out.state == "fail" and "root" in out.detail, out.detail
+    assert "guest_input" not in out.detail, out.detail
+
+
+def test_a_route_that_is_already_open_is_not_offered_as_the_fix():
+    """A check that says "open it" about a flow libvirt already accepts is wrong twice: the operator is
+    sent to fix the one thing on the path that is not broken."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(_box({"worker": REFUSED}, libvirt="open\tguest_input"), cfg, probe=lambda *_: "")
+    assert out.state == "fail", out.detail
+    assert "guest_input" not in out.detail and "dispatch-route.sh" not in out.detail, out.detail
+
+
+def test_a_guest_that_answers_neither_side_is_a_different_failure():
+    """Saying "the route is broken" when the box is off sends the operator to the wrong file."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(_box({"worker": REFUSED}), cfg, probe=lambda *_: REFUSED)
+    assert out.state == "fail", out.detail
+    assert "guest_domain" in out.detail, out.detail
+
+
+def test_a_container_that_never_ran_the_probe_is_a_skip_that_says_what_it_said_instead():
+    """A skipped check is not a pass, and the reason is the only useful part of it."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    out = check_vm_dispatch(_box({"worker": "!Error response from daemon: container is not running"}), cfg)
+    assert out.state == "skip" and "not running" in out.detail, out.detail
+
+
+def test_no_vm_and_no_docker_are_each_their_own_skip():
+    """Two boxes that cannot be asked, and only one of them is about a container being stopped."""
+    cfg = Config(vm_ip="192.168.122.91", vm_port=8790)
+    assert check_vm_dispatch(_box({}), Config()).state == "skip", "no guest address to ask about"
+    no_docker = check_vm_dispatch(_box(_every(), route=False), cfg)
+    assert no_docker.state == "skip" and "docker" in no_docker.detail.lower(), no_docker.detail
+
+
+def test_the_probe_the_container_runs_is_the_one_the_app_fails_on():
+    """If the snippet stops being `socket.create_connection`, the check stops proving the dispatch."""
+    assert "socket.create_connection" in _DISPATCH_PROBE
+    assert _PROBE_MARKER in _DISPATCH_PROBE
+    compile(_DISPATCH_PROBE, "<probe>", "exec")
+
+
+def test_the_probe_answers_on_every_path_including_its_own_mistakes():
+    """Run for real, against a listener and against a port nothing listens on.
+
+    A snippet that raises instead of printing turns into a SKIP that reads as "the route is unknown",
+    which blames the container for a bug in here. Loopback only: no network, no guest.
+    """
+
+    def run_against(host, port):
+        proc = subprocess.run(
+            [sys.executable, "-c", _DISPATCH_PROBE, host, str(port), "2"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert "Traceback" not in proc.stderr, proc.stderr
+        lines = [line for line in proc.stdout.splitlines() if line.startswith(_PROBE_MARKER)]
+        assert len(lines) == 1, (proc.stdout, proc.stderr)
+        return lines[0][len(_PROBE_MARKER) :].strip()
+
+    # Both sockets stay bound: a listening one answers, a bound-but-never-listening one gets an RST,
+    # which is a refused connect without handing the port to anything else first.
+    with socket.socket() as listener, socket.socket() as dark:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        dark.bind(("127.0.0.1", 0))
+        assert run_against("127.0.0.1", listener.getsockname()[1]) == "connected"
+        refused = run_against("127.0.0.1", dark.getsockname()[1])
+    assert refused and refused != "connected", refused
+    assert "Errno" in refused or "Error" in refused, refused
+
+
+def test_the_host_half_answers_like_the_probe_instead_of_raising():
+    """`_tcp_open` is the host's half of the same question, so it owes the same contract: a reason back,
+    never an exception out of the doctor."""
+    with socket.socket() as dark:
+        dark.bind(("127.0.0.1", 0))
+        refused = _tcp_open("127.0.0.1", dark.getsockname()[1], 2)
+    assert refused and refused != "", refused
+    assert "Errno" in refused or "Error" in refused, refused
+
+
 def test_the_submit_port_is_published_to_the_address_the_guest_posts_back_to():
     """Docker's DNAT decides this, not ufw, so the binding is what has to be asserted."""
     cfg = Config(
@@ -739,9 +972,16 @@ def test_the_host_section_reports_every_check_and_never_raises(tmp_path):
     cfg = Config(db_path=str(tmp_path / "db.sqlite3"), store_root=str(tmp_path / "store"))
     checks = host_checks(cfg, run=stub())
     names = [c.name for c in checks]
-    assert {"containers", "guest_domain", "guest_network", "ufw_guest_dns", "edge_reach", "published_bindings", "container_mounts"} <= set(
-        names
-    )
+    assert {
+        "containers",
+        "guest_domain",
+        "guest_network",
+        "ufw_guest_dns",
+        "vm_dispatch",
+        "edge_reach",
+        "published_bindings",
+        "container_mounts",
+    } <= set(names)
     for c in checks:
         assert c.state in ("ok", "warn", "fail", "skip")
     assert host_checks(cfg, run=shell_runner)[0].name == "containers"

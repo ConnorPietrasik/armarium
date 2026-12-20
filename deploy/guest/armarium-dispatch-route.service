@@ -1,0 +1,25 @@
+# Re-opens the host's route to the guest's dispatch port after libvirt rewrites its own firewall
+# table — a network restart or a reboot does, and the table is libvirt's to rewrite. Install:
+# deploy/setup.sh substitutes @REPO@ with the checkout it installed from, copies this and its timer
+# to /etc/systemd/system/ and enables both. The timer re-runs the script a minute after every
+# activation, so a network restart is picked up without waiting for a reboot; the script reads the
+# table first and is a no-op while the flow is already open.
+#
+# The script reads the guest's address and port out of the checkout's .env rather than being told
+# them here, so moving the guest is a .env edit and not a unit edit.
+[Unit]
+Description=Armarium — let the containers reach the guest's dispatch port
+After=libvirtd.service network-online.target
+Wants=libvirtd.service network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+Restart=on-failure
+RestartSec=10
+ExecStart=/usr/bin/bash @REPO@/deploy/dispatch-route.sh --env @REPO@/.env
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

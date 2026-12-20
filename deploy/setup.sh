@@ -398,6 +398,20 @@ if command -v virsh >/dev/null; then
     run systemctl enable armarium-vm-boot
     run systemctl start armarium-vm-boot
   fi
+  # The containers dispatch to the guest from inside themselves, and libvirt's firewall for the NAT
+  # network refuses a new connection to that segment unless it left by OUTPUT: without this the host's
+  # own connects succeed and no job ever leaves. libvirt rewrites the table, so the rule is a unit and
+  # a timer (boot, then every minute after a network restart) and not a one-off. Re-installed on every
+  # run, rendered for this checkout: a stale unit or a disabled one would otherwise survive forever.
+  RENDERED="$(mktemp)"
+  sed -e "s|@REPO@|$REPO|g" "$REPO/deploy/guest/armarium-dispatch-route.service" > "$RENDERED"
+  run install -m 0644 "$RENDERED" /etc/systemd/system/armarium-dispatch-route.service
+  rm -f "$RENDERED"
+  run install -m 0644 "$REPO/deploy/guest/armarium-dispatch-route.timer" /etc/systemd/system/
+  run systemctl daemon-reload
+  run systemctl enable armarium-dispatch-route armarium-dispatch-route.timer
+  run "$REPO/deploy/dispatch-route.sh" --env "$ENV_FILE" ||
+    echo "  NOTE the containers' route to the guest was not opened: vm_dispatch will say so until it is" >&2
   if [ "$IMAGE" = "1" ]; then
     need_root "image build and domain definition"
     if [ "$DRY" = "1" ]; then echo "  would: build the guest image (long; root + network)"; else

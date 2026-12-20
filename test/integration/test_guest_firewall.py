@@ -59,6 +59,8 @@ def render(tmp_path: Path, *, router: str = "", **over: str) -> tuple[str, subpr
         # the script reads the router exception through the app's own digest helper
         "PYTHONPATH": str(REPO),
         "PYTHON": sys.executable,
+        # where the image keeps deploy/, so the fallback runs the file the build renders with
+        "ARMARIUM_GATEWAY_PY": str(REPO / "deploy" / "guest" / "gateway.py"),
         "ARMARIUM_NFT_ENV": str(env_file),
         "ARMARIUM_NFT_RENDER": str(out),
         "ARMARIUM_ROUTER_EXCEPTION": str(conf),
@@ -124,6 +126,68 @@ def test_a_value_that_is_not_a_cidr_is_refused_rather_than_installed(tmp_path, b
     _, proc = render(tmp_path, ARMARIUM_EGRESS_PRIVATE=bad)
     assert proc.returncode != 0
     assert "ARMARIUM_EGRESS_PRIVATE" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("ops", "gateway"),
+    [
+        ("192.168.122.0/24", "192.168.122.1"),
+        ("10.66.128.0/17", "10.66.128.1"),
+    ],
+)
+def test_the_gateway_is_derived_when_the_env_lost_the_line(tmp_path, ops, gateway):
+    """build.sh renders ARMARIUM_EDGE_GATEWAY into guest.env with deploy/guest/gateway.py; a hand-edited
+    env may have dropped the line, so the fallback runs that same file rather than a derivation of its
+    own that could answer differently."""
+    ruleset, proc = render(tmp_path, ARMARIUM_EDGE_GATEWAY="", ARMARIUM_OPS_SUBNET=ops)
+    assert proc.returncode == 0, proc.stderr
+    for proto in ("udp", "tcp"):
+        assert f"ip daddr {gateway} {proto} dport 53" in ruleset, (proc.stderr, ruleset)
+
+
+@pytest.mark.parametrize("ops", ["192.168.122.5/32", "192.168.122.0", "192.168.122.128/31", "all of it", "1.2.3.4/99"])
+def test_a_segment_with_no_gateway_address_is_refused_rather_than_rendered(tmp_path, ops):
+    """A /31 or /32 (a bare address parses as one) names no address a gateway can be, and neither
+    does a value ipaddress rejects: rendering a DNS rule to the network's own number would install
+    a ruleset that resolves nothing, so the script says which knob to set instead."""
+    _, proc = render(tmp_path, ARMARIUM_EDGE_GATEWAY="", ARMARIUM_OPS_SUBNET=ops)
+    assert proc.returncode != 0
+    assert "ARMARIUM_OPS_SUBNET" in proc.stderr and "ARMARIUM_EDGE_GATEWAY" in proc.stderr
+
+
+@pytest.mark.parametrize("ops", ["192.168.122.128/31", "all of it", "1.2.3.4/99"])
+def test_the_helper_says_why_rather_than_only_that_it_failed(tmp_path, ops):
+    """The script keeps the helper's reason instead of discarding it: "cannot derive" reads the same
+    whether the segment is a /31 or the interpreter is missing, and only one of those is a .env edit."""
+    proc = subprocess.run(
+        [sys.executable, str(REPO / "deploy" / "guest" / "gateway.py"), ops],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 1 and proc.stdout == "", (proc.returncode, proc.stdout)
+    assert "gateway address" in proc.stderr or "not a network" in proc.stderr, proc.stderr
+
+
+def test_the_helper_is_the_file_the_build_renders_with(tmp_path):
+    """One derivation, two callers: if build.sh grows its own, the image's guest.env and the guest's
+    fallback can disagree about which address the resolver is."""
+    build = (REPO / "deploy" / "guest" / "build.sh").read_text(encoding="utf-8")
+    assert "gateway.py" in build, "build.sh does not run the helper it claims to"
+    ruleset, proc = render(tmp_path, ARMARIUM_EDGE_GATEWAY="", ARMARIUM_OPS_SUBNET="192.168.122.0/24")
+    assert proc.returncode == 0, proc.stderr
+    assert "ip daddr 192.168.122.1 udp dport 53" in ruleset, (proc.stderr, ruleset)
+
+
+def test_build_honours_an_operator_named_gateway_instead_of_deriving_one():
+    """`.env.example` tells the operator to set ARMARIUM_EDGE_GATEWAY when the gateway is not the
+    first host: build.sh must take it (and check it is inside the segment), not overwrite it with
+    the derivation."""
+    build = (REPO / "deploy" / "guest" / "build.sh").read_text(encoding="utf-8")
+    assert 'if [ -n "${ARMARIUM_EDGE_GATEWAY:-}" ]; then' in build, "build.sh never reads the override"
+    assert 'GUEST_GW="$ARMARIUM_EDGE_GATEWAY"' in build, "build.sh does not use the override it reads"
+    assert "is not an address inside ARMARIUM_OPS_SUBNET" in build, "an override outside the segment is not checked"
 
 
 @pytest.mark.skipif(shutil.which("nft") is None, reason="nft is not on this box")

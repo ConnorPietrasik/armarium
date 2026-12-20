@@ -307,6 +307,8 @@ The following checks pass:
 * Run one scraper session for an installed adapter, against the generated shapes and then against one real page through the guest
 * Call the model router end-to-end
 
+Not yet proven on the server: the VM reachable **from the containers**, not only from the host (`vm_dispatch`) — a container's packets cross the host's FORWARD path, where libvirt's firewall for the NAT network refuses a new connection to the guest's segment, while the host's own connects leave by OUTPUT and pass either way. The doctor checks it and `deploy/dispatch-route.sh` opens the flow; that the rule clears a container's connect is still unproven (see `deploy/portcullis/RUNBOOK.md`).
+
 ## Day 2
 
 | need | do |
