@@ -57,7 +57,7 @@ make openapi     # writes openapi.json - the HTTP contract of the UI listener (m
 make doctor-local  # checks things locally that don’t require server/VM/model access
 ```
 
-`make guest` builds the scraper VM image with `sudo ./deploy/guest/build.sh` and then defines and starts the domain on it (`deploy/guest/register.sh`). `make sync` will push new site domains to the guest. `make doctor` will check the host and the guest health (`sudo` and `virsh` required), `make update` updates the server from git. `make lock` will re-pin the dependencies in `constraints.txt` (this and `make venv` and the updates install with `-c constraints.txt`, so an update can’t accidentally upgrade the web framework).
+`make guest` builds the scraper VM image with `sudo ./deploy/guest/build.sh` and then defines and starts the domain on it (`deploy/guest/register.sh`). `make sync` will push new site domains to the guest. `make doctor` will check the host and the guest health (`sudo` and `virsh` required), `make update` updates the server from git. Dependencies float within the `>=x,<MAJOR` ranges in `pyproject.toml` — `deploy/update.sh` gates the rebuild on the doctor before and after, and rolls back to the previous sha's image if the new one does not verify.
 
 ## Running the app
 

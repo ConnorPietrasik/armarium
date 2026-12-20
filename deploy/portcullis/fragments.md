@@ -223,11 +223,19 @@ if [[ "${ARMARIUM_UPDATE:-1}" == "1" ]]; then
     if (( ! managed_ok )); then
       warn "armarium: a managed script in /opt/armarium-repo/deploy (update/sync/doctor/guest-build.sh) failed the managed-script check — a writable path in the checkout chain is a replaceable root script (chmod go-w the offending path, never chown panel) — skipping its update"
     else
-      info "armarium: rebuilding the app (image against constraints.txt, recreate, fresh worker heartbeat; non-gating)"
+      info "armarium: rebuilding the app (deps float within pyproject.toml's ranges, recreate, fresh worker heartbeat; non-gating)"
       # No `UPDATE_DOCTOR` pass-through: unlike servitor's, `deploy/update.sh` always finishes with its own
-      # doctor and has no switch to skip it. Its exit code therefore means three different things, and the
-      # tail says which one happened — 2 is "updated, and the doctor is red", which means the
-      # doctor is working, and printing it as a failed update is how an operator stops believing the line.
+      # doctor and has no switch to skip it. Its exit codes are distinct, and the tail says which one
+      # happened: 0 updated and doctor green; 1 refused, agent runs in flight (nothing touched);
+      # 2 usage/preflight (bad --ref, no docker, unreadable queue — nothing touched) or a build
+      # failure (running stack untouched, though a --ref checkout may already have moved); 3 updated,
+      # doctor WARN only (stack kept); 4 update did not verify, rolled back and the rollback passes
+      # health and heartbeat with the doctor green or WARN only; 5 update did not verify and the
+      # rollback did not verify either (the only code that may leave a broken stack); 6 precondition
+      # doctor FAIL (nothing touched). A rollback to the running or an older sha skips the
+      # precondition — it must not be gated on the failure it is restoring from. Printing 4 as a
+      # failed update is how an operator stops believing the line — it is a reverted update, not a
+      # broken one.
       # ARMARIUM_ENV_FILE is forwarded guarded and defaults to empty: Armarium reads
       # `${ARMARIUM_ENV_FILE:-$REPO/.env}`, so empty means "the checkout's own .env" and a panel that keeps
       # the app's configuration elsewhere passes it through. Never `$ARMARIUM_ENV_FILE` bare — this script
@@ -238,9 +246,13 @@ if [[ "${ARMARIUM_UPDATE:-1}" == "1" ]]; then
       set -e
       case "$armarium_rc" in
         0) ok "armarium: updated" ;;
-        1) warn "armarium update failed (rc=1) — the host stack is updated and healthy. It most likely REFUSED to restart the app because agent runs are in flight (that gate is the feature: a restart mid-chapter loses the run); re-run it later, or `sudo make update` in /opt/armarium-repo" ;;
-        2) warn "armarium restaged and restarted, but its own doctor exited 2 — read its lines above. Ordinary red on a home server: a guest that is switched off, the forwarded egress rule nobody has added, a rotated router key with an un-rebuilt image" ;;
-        *) warn "armarium update exited $armarium_rc — the host stack is updated and healthy; /opt/armarium-repo/deploy/update.sh says what it did" ;;
+        1) warn "armarium update refused (rc=1) — agent runs are in flight, nothing was touched (that gate is the feature: a restart mid-chapter loses the run); re-run it later, or `sudo make update` in /opt/armarium-repo" ;;
+        2) warn "armarium update rejected (rc=2) — usage/preflight error (bad --ref, no docker, unset ARMARIUM_DB, unreadable queue, unwritable .env), nothing touched, or the image did not build (running stack untouched, --ref checkout may have moved); /opt/armarium-repo/deploy/update.sh says what" ;;
+        3) warn "armarium: updated, doctor WARN only (rc=3) — stack kept, read the doctor lines above" ;;
+        4) warn "armarium update did not verify (rc=4): rolled back to the previous sha; health and heartbeat pass and the doctor is green or WARN only — the update is reverted, not half-applied" ;;
+        5) warn "armarium update did not verify (rc=5) and the rollback did not verify either — the stack may be broken: docker compose ps / logs in /opt/armarium-repo" ;;
+        6) warn "armarium update refused (rc=6) — precondition doctor FAIL, nothing was touched; fix the doctor, then re-run" ;;
+        *) warn "armarium update exited $armarium_rc — /opt/armarium-repo/deploy/update.sh says what it did" ;;
       esac
     fi
   fi

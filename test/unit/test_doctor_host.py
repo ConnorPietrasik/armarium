@@ -1097,6 +1097,36 @@ def test_the_doctor_does_not_create_the_database_it_is_only_asked_about(tmp_path
     assert missing is None and db.path == str(db_file)
 
 
+def test_the_doctor_reports_an_unopenable_database_instead_of_crashing(tmp_path):
+    """A read-only database (wrong uid, read-only mount) is a FAIL, not a traceback."""
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses file permissions, so chmod 0444 does not make the database unopenable")
+    from app.db import DB
+    from app.doctor import open_reported_db
+
+    db_file = tmp_path / "armarium.sqlite3"
+    DB.open(str(db_file)).conn.close()
+    db_file.chmod(0o444)
+    try:
+        db, missing = open_reported_db(Config(db_path=str(db_file)))
+    finally:
+        db_file.chmod(0o644)
+    assert missing is not None and missing.state == "fail" and "database_openable" in missing.name
+    assert db.conn.execute("select 1").fetchone()[0] == 1, "the other checks still get a database"
+
+
+def test_the_doctor_reports_a_corrupt_database_instead_of_crashing(tmp_path):
+    """A corrupt header is a FAIL, not a traceback — for any uid, root included."""
+    from app.doctor import open_reported_db
+
+    db_file = tmp_path / "armarium.sqlite3"
+    db_file.write_bytes(b"this is not a sqlite database")
+    db, missing = open_reported_db(Config(db_path=str(db_file)))
+    assert missing is not None and missing.state == "fail" and "database_openable" in missing.name
+    assert db.path == ":memory:", "the other checks still get a database"
+    assert db.conn.execute("select 1").fetchone()[0] == 1
+
+
 def test_the_doctor_does_not_create_the_store_directories_either(tmp_path):
     from app.doctor import check_store
     from app.store import Store

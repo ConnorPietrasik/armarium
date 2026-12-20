@@ -18,13 +18,15 @@ WORKDIR /opt/armarium-repo
 
 COPY . /opt/armarium-repo
 
-# -c constraints.txt is what makes the image reproducible: pyproject.toml says what the app accepts,
-# the pin says what the suite was run against. --only-binary keeps a pin with no cp314 wheel a build
+# pyproject.toml's ranges are the contract: pip resolves the newest release inside each
+# >=x,<MAJOR line at build time, the same float Portcullis and Servitor run — a major is a deliberate
+# edit to pyproject.toml, and deploy/update.sh gates the result on health + doctor and rolls back to
+# the previous sha's image on failure. --only-binary keeps a release with no cp314 wheel a build
 # failure here rather than a compiler quietly present in the running image.
 #
 # No layer is split for dependencies: the editable install needs the source tree to exist, so the
-# pins and the code share a layer. The repo is small and has no build step, so a rebuild is seconds.
-RUN pip install --no-cache-dir --only-binary=:all: -c constraints.txt -e .
+# deps and the code share a layer. The repo is small and has no build step, so a rebuild is seconds.
+RUN pip install --no-cache-dir --only-binary=:all: -e .
 
 # Nothing here is a credential: ARMARIUM_EDGE_KEY, ARMARIUM_SUBMIT_TOKEN and ARMARIUM_LLM_API_KEY
 # arrive by compose env_file, and .dockerignore keeps .env out of the context.

@@ -8,25 +8,19 @@ ENV_LOAD := if [ -f $(ENV_FILE) ]; then while IFS= read -r line; do case "$$line
 
 .PHONY: venv check test test-live lint format openapi guest sync update doctor doctor-local deploy compose image up down ps logs blocklist
 
+# Wipe first: a reused venv keeps whatever satisfies the ranges, so a pyproject edit would
+# otherwise leave the old releases in place and the "float" would never happen.
 $(VENV_STAMP): pyproject.toml
+	rm -rf .venv
 	$(PY_BOOT) -m venv .venv
 	$(PIP) install --upgrade pip
-	$(PIP) install -c constraints.txt -e '.[dev]'
+	$(PIP) install -e '.[dev]'
 	@true > $(VENV_STAMP)
 
 venv: $(VENV_STAMP)
 
 blocklist:
 	./deploy/guest/blocklist.py --guest
-
-lock: venv
-	@{ echo "# The versions this suite passes on, pinned so a deploy cannot drift into a version nobody tested."; \
-	   echo "#"; \
-	   echo "# Refreshed by \`make lock\` on $$(date -u '+%Y-%m-%d %H:%M UTC') from $$(python3 -V)."; \
-	   echo "# Run \`make check test integration lint\` before committing this file."; \
-	   $(PIP) freeze | grep -E '^[A-Za-z0-9]' | grep -viE '^(armarium|pip|setuptools|wheel)([= ]|$)'; \
-	 } > constraints.txt
-	@echo "constraints.txt re-pinned from the current venv: run the four gates, then commit it"
 
 check: venv
 	$(PY) test/check_contract.py

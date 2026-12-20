@@ -305,44 +305,85 @@ def check_role_briefs(rep: Report) -> None:
     rep.ok("role briefs", f"{len(ROLE_OUTPUTS)} roles briefed, every brief real, no role without one")
 
 
-def check_pinned_env(rep: Report) -> None:
-    """The venv the app runs in has to be the venv the suite passed in."""
+def _parse_spec(spec: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """(distribution name, [(operator, version), ...]) for a spec, or None if it is not a clean
+    comma-separated set of bounds. Markers after `;` and extras in `[...]` are ignored — bounds are
+    parsed only from the part before the marker, so a `<` in a marker cannot smuggle a pass."""
+    head = spec.split(";", 1)[0].strip()
+    m = re.match(r"^([A-Za-z0-9._-]+)(?:\[[^\]]*\])?\s*(.*)$", head)
+    if not m or not m.group(2):
+        return None
+    bounds: list[tuple[str, str]] = []
+    for clause in m.group(2).split(","):
+        cm = re.match(r"^(>=|<)\s*(\d+(?:\.\d+)*)$", clause.strip())
+        if not cm:
+            return None
+        bounds.append((cm.group(1), cm.group(2)))
+    return m.group(1), bounds
+
+
+def _version_tuple(version: str) -> tuple[int, ...] | None:
+    """Numeric dotted version as a tuple, or None if any component is not digits."""
+    parts = version.split(".")
+    if not parts or any(not p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _version_at_least(installed: tuple[int, ...], floor: tuple[int, ...]) -> bool:
+    """installed >= floor, zero-padding the shorter side (0.115 == 0.115.0)."""
+    n = max(len(installed), len(floor))
+    return installed + (0,) * (n - len(installed)) >= floor + (0,) * (n - len(floor))
+
+
+def check_dep_ranges(rep: Report) -> None:
+    """Every project/dev dependency floats inside the installed major's line: exactly one `>=`
+    floor that the installed version satisfies and one `<` ceiling that is a bare integer equal
+    to the installed major + 1, and no other bound operators. The build-system floor is checked
+    for presence only — setuptools is not installed in the gate venv, so there is no installed
+    major to read its ceiling against."""
     import tomllib
+    from importlib import metadata
 
     py = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    declared = set()
-    for spec in py["project"]["dependencies"] + py["project"]["optional-dependencies"]["dev"]:
-        declared.add(re.split(r"[<>=!;\[]", spec)[0].strip().lower().replace("_", "-"))
-
-    path = ROOT / "constraints.txt"
-    if not path.is_file():
-        rep.fail("pinned env", "no constraints.txt: `make lock` writes one from the venv the suite passed in")
-        return
-    pinned = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    problems: list[str] = []
+    specs = py["project"]["dependencies"] + py["project"]["optional-dependencies"]["dev"]
+    for spec in specs:
+        parsed = _parse_spec(spec)
+        if parsed is None:
+            problems.append(f"{spec!r} is not exactly one `>=` floor and one `<` ceiling")
             continue
-        m = re.match(r"^([A-Za-z0-9._-]+)(?:\[[^\]]*\])?==([^ ;]+)$", line)
-        if not m:
-            rep.fail("pinned env", f"constraints.txt:{line!r} is not a `name==version` pin")
+        name, bounds = parsed
+        floors = [v for op, v in bounds if op == ">="]
+        ceilings = [v for op, v in bounds if op == "<"]
+        if len(floors) != 1 or len(ceilings) != 1:
+            problems.append(f"{spec!r} must have exactly one `>=` floor and one `<` ceiling")
             continue
-        pinned.add(m.group(1).lower().replace("_", "-"))
-    if missing := sorted(declared - pinned):
-        rep.fail("pinned env", f"declared in pyproject.toml, not pinned: {', '.join(missing)}")
+        if not re.fullmatch(r"\d+", ceilings[0]):
+            problems.append(f"{spec!r} ceiling {ceilings[0]!r} is not a bare integer major")
+            continue
+        try:
+            installed_version = metadata.version(name.replace("_", "-"))
+        except metadata.PackageNotFoundError:
+            problems.append(f"{name} is declared but not installed in the gate venv")
+            continue
+        installed = _version_tuple(installed_version)
+        if installed is None:
+            problems.append(f"{name} installed version {installed_version!r} is not numeric and cannot be checked against {spec!r}")
+            continue
+        if int(ceilings[0]) != installed[0] + 1:
+            problems.append(f"{spec!r} ceiling <{ceilings[0]} is not the next major after installed {name} {installed_version}")
+        floor = _version_tuple(floors[0])
+        if floor is None or not _version_at_least(installed, floor):
+            problems.append(f"{spec!r} floor >={floors[0]} is above installed {name} {installed_version}")
+    for spec in py.get("build-system", {}).get("requires", []):
+        parsed = _parse_spec(spec)
+        if parsed is None or not any(op == ">=" for op, _ in parsed[1]):
+            problems.append(f"build-system {spec!r} has no `>=` floor")
+    if problems:
+        rep.fail("dep ranges", "; ".join(problems))
         return
-
-    # The image is where the app is installed now, so the pin has to be applied there; the venv the
-    # suite passed in is still one of the two places it is applied.
-    appliers = {
-        "Makefile": "-c constraints.txt",
-        "deploy/docker/Dockerfile": "-c constraints.txt",
-    }
-    silent = [f for f, needle in appliers.items() if needle not in (ROOT / f).read_text(encoding="utf-8")]
-    if silent:
-        rep.fail("pinned env", "the pin is not applied where the app is installed: " + ", ".join(silent))
-        return
-    rep.ok("pinned env", f"{len(pinned)} packages pinned, applied by make venv and the image build")
+    rep.ok("dep ranges", f"{len(specs)} dependencies float within the installed major's line")
 
 
 def committed_files() -> set[str]:
@@ -542,7 +583,7 @@ def main() -> int:
     print("contract gates")
     check_syntax(rep)
     check_env_names(rep)
-    check_pinned_env(rep)
+    check_dep_ranges(rep)
     check_no_hardcoded_wiring(rep)
     check_no_site_knowledge(rep)
     check_only_the_guest_executes(rep)

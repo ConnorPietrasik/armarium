@@ -30,7 +30,8 @@ case "$status" in
   *) echo "    doctor: FAIL" >&2 ;;
 esac
 
-PORT="${ARMARIUM_PORT:-0}"
+# 8790 is the compose/app default when ARMARIUM_PORT is unset; an explicit 0 opts out.
+PORT="${ARMARIUM_PORT:-8790}"
 # The UI publishes to loopback only, so the probe comes from loopback: ARMARIUM_BIND is the address
 # the listener binds *inside* the container and is not reachable from here.
 HOST="${ARMARIUM_PROBE_HOST:-127.0.0.1}"

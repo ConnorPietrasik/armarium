@@ -576,7 +576,17 @@ def open_reported_db(cfg: Config) -> tuple[DB, Check | None]:
             "(docker compose up -d armarium-worker) and run this again — the container creates it as its own "
             "uid, and this program deliberately will not create it for him",
         )
-    return DB.open(path), None
+    try:
+        return DB.open(path), None
+    except sqlite3.Error as e:
+        # A database the doctor cannot open (read-only mount, wrong uid, corrupt header) is a
+        # finding, not a traceback: the other checks still get the in-memory stand-in, and this
+        # FAIL is what makes the run red.
+        return DB.open(":memory:"), Check(
+            "database_openable",
+            FAIL,
+            f"{path} exists but cannot be opened: {e}",
+        )
 
 
 def run(
