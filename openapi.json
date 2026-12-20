@@ -5560,7 +5560,7 @@
         "additionalProperties": false,
         "type": "object",
         "title": "QuietWindow",
-        "description": "When a site is dark: an opening hour in `tz`, and a night long enough to be\na night \u2014 `mean_s`/`spread_s`/`open_jitter_s` are half-widths. Every field is\noptional because a stored row carries what an operator wrote and nothing more;\n`PUT /api/settings` refuses a key outside this set."
+        "description": "When a site is dark: an opening hour in `tz`, and a length long enough to shape\nthe day \u2014 `mean_s`/`spread_s`/`open_jitter_s` are half-widths. Every field is\noptional because a stored row carries what an operator wrote and nothing more;\n`PUT /api/settings` refuses a key outside this set."
       },
       "Resumed": {
         "properties": {

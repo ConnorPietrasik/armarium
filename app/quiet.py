@@ -15,23 +15,23 @@ from zoneinfo import ZoneInfo
 
 HOUR = 3600.0
 
-DEFAULT_START = "04:00"
+DEFAULT_START = "09:00"
 DEFAULT_TZ = "America/Los_Angeles"
-DEFAULT_MEAN_S = 7.0 * HOUR
+DEFAULT_MEAN_S = 9.0 * HOUR
 DEFAULT_SPREAD_S = 1.0 * HOUR
 DEFAULT_OPEN_JITTER_S = 1.0 * HOUR
 
-# Bounds on the three drawn numbers. Mean and spread stay under a day so no night outlasts the two
+# Bounds on the three drawn numbers. Mean and spread stay under a day so no window outlasts the two
 # days `span` looks at, and the opening stays within a day of the date it is drawn for.
 _BOUNDS = {"mean_s": (60.0, 11.0 * HOUR), "spread_s": (0.0, 11.0 * HOUR), "open_jitter_s": (0.0, 12.0 * HOUR)}
 
 
 @dataclass(frozen=True)
 class QuietWindow:
-    """When a site is dark: an opening hour in `tz`, and a night long enough to be a night.
+    """When a site is dark: an opening hour in `tz`, and a length long enough to shape the day.
 
-    `spread_s` and `open_jitter_s` are half-widths, so the default night runs six to eight hours
-    opening around 04:00 — an opening at a fixed hour is a schedule, and a schedule is what a scraper
+    `spread_s` and `open_jitter_s` are half-widths, so the default window runs eight to ten hours
+    opening around 09:00 — an opening at a fixed hour is a schedule, and a schedule is what a scraper
     looks like. Both draws are seeded on the host and the date, so nothing is stored.
     """
 
@@ -47,7 +47,7 @@ class QuietWindow:
         """The stored window, or the default for anything missing or out of bounds.
 
         A settings row is operator-typed JSON read on every single ask, so a bad value degrades into
-        a working night rather than raising inside the scrape loop; `rejected` is what tells the
+        a working window rather than raising inside the scrape loop; `rejected` is what tells the
         operator their value was not the one used.
         """
         d = raw if isinstance(raw, dict) else {}
@@ -61,19 +61,19 @@ class QuietWindow:
             open_jitter_s=_seconds(d.get("open_jitter_s"), DEFAULT_OPEN_JITTER_S, "open_jitter_s"),
         )
 
-    # --- the night ---------------------------------------------------------
+    # --- the window --------------------------------------------------------
 
     def span(self, host: str, ts: float) -> tuple[float, float]:
-        """The night in force at `ts`: tonight's once it has opened, otherwise last night's, so a
+        """The window in force at `ts`: today's once it has opened, otherwise yesterday's, so a
         window opening in the evening still has no hole at midnight."""
         today = datetime.fromtimestamp(ts, _zone(self.tz)).date()
         for day in (today, today - timedelta(days=1)):
-            opened, closes = self.night(host, day)
+            opened, closes = self.draw(host, day)
             if opened <= ts:
                 return opened, closes
         return ts, ts
 
-    def night(self, host: str, day: date) -> tuple[float, float]:
+    def draw(self, host: str, day: date) -> tuple[float, float]:
         """(opens, closes) for one local date, drawn from the host and the date and nothing else."""
         rng = random.Random(f"quiet:{host}:{day.isoformat()}")
         hour, minute = _hh_parts(self.start)
@@ -83,7 +83,7 @@ class QuietWindow:
         return opened, opened + length
 
     def dark_until(self, host: str, ts: float) -> float:
-        """When this site's night ends, or 0.0 when the clock is outside it."""
+        """When this site's window ends, or 0.0 when the clock is outside it."""
         if not self.enabled:
             return 0.0
         closes = self.span(host, ts)[1]
@@ -105,7 +105,7 @@ class QuietWindow:
         return datetime.fromtimestamp(ts, _zone(self.tz)).strftime("%H:%M %Z")
 
 
-#: What a caller with no opinion gets: no night at all, so an existing call site keeps its meaning.
+#: What a caller with no opinion gets: no window at all, so an existing call site keeps its meaning.
 OFF = QuietWindow(enabled=False)
 
 _NAMES = {f.name for f in fields(QuietWindow)}
@@ -143,7 +143,7 @@ def rejected(raw: object) -> list[str]:
     quietly handed the default.
 
     `from_settings` has to fall back rather than raise — it runs on every ask — but a fallback the
-    operator cannot see is how a quiet window ends up eight hours off the wrong night.
+    operator cannot see is how a quiet window ends up eight hours off the wrong window.
     """
     if not isinstance(raw, dict):
         return [f"{raw!r} is not a window: it has to be an object"]
@@ -167,7 +167,7 @@ def rejected(raw: object) -> list[str]:
         elif not low <= got <= high:
             bad.append(f"{name} {value!r} is outside {low:g}..{high:g} seconds, so the default is used")
     if _seconds(raw.get("spread_s"), DEFAULT_SPREAD_S, "spread_s") >= _seconds(raw.get("mean_s"), DEFAULT_MEAN_S, "mean_s"):
-        bad.append("spread_s has to be under mean_s, or some nights are drawn with no length at all")
+        bad.append("spread_s has to be under mean_s, or some windows are drawn with no length at all")
     return bad
 
 

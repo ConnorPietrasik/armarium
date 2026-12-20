@@ -58,7 +58,7 @@ def release_site_wait(db: DB, url_or_host: str) -> bool:
 
 
 def site_wait_s(db: DB, host: str, gap_s: int, *, ts: float | None = None, quiet: QuietWindow = OFF) -> float:
-    """Seconds until this site may be asked again. 0 means now: the night and the owed gap, whichever outlasts the other."""
+    """Seconds until this site may be asked again. 0 means now: the quiet window and the owed gap, whichever outlasts the other."""
     gap_s = int(gap_s or 0)
     host = site_host(host)
     if not host:
@@ -81,11 +81,11 @@ def claim_site(db: DB, host: str, gap_s: int, *, job_id: int | None = None, ts: 
     """Take this site's next slot, or say how long it is still owed — one transaction, so two
     workers cannot both see the slot free and both ask.
 
-    `quiet` is said out loud rather than defaulted: a caller that skipped it would spend the night's
-    slot without knowing there was a night.
+    `quiet` is said out loud rather than defaulted: a caller that skipped it would spend the
+    window's slot without knowing there was a window.
 
     This is the ledger's only stamp: one claim is one ask, counted whether or not the request that
-    follows ever leaves the box. A site in its dark period is refused before the write, so the night
+    follows ever leaves the box. A site in its dark period is refused before the write, so the window
     spends neither its slot nor the `last_at` a report reads as a contact.
     """
     host = site_host(host)

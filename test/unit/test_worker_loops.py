@@ -339,8 +339,8 @@ def _window_that_blocks_now() -> dict:
 
 def test_the_providers_run_window_stops_translation_and_not_scraping(db, store, novel, chapter):
     """It is a bound on the model — when the router will serve. A novel site has no opinion about
-    it, and holding the fetch to the router's schedule leaves the scraper idle by day and hammering
-    by night, which is the opposite of what either one wants."""
+    it, and holding the fetch to the router's schedule leaves the scraper idle outside the
+    router's hours and hammering inside them, which is the opposite of what either one wants."""
     _, chapter_id = chapter
     window = _window_that_blocks_now()
     db.set_setting("provider", {"base_url": "https://llm.example/v1", "model": "m", "run_window": window})
@@ -357,12 +357,12 @@ def test_the_providers_run_window_stops_translation_and_not_scraping(db, store, 
 
 def _dark_worker(db, store, *, purpose: str) -> tuple[Worker, QuietWindow, tuple[float, float]]:
     """A worker whose quiet window is the shipped one — the suite pins it off by default — plus the
-    night it is about to be placed inside."""
+    draw it is about to be placed inside."""
     worker = Worker(db=db, store=store, name=f"host:1:2:{purpose}:1", purpose=purpose)
     quiet = QuietWindow()
     db.set_setting("quiet_window", asdict(quiet))
     today = dt.datetime.now(ZoneInfo(quiet.tz)).date()
-    return worker, quiet, quiet.night("shape-b.example", today)
+    return worker, quiet, quiet.draw("shape-b.example", today)
 
 
 def test_a_site_in_its_dark_period_is_sent_back_with_a_reason_it_can_read(db, store, monkeypatch):
@@ -382,11 +382,11 @@ def test_a_site_in_its_dark_period_is_sent_back_with_a_reason_it_can_read(db, st
     assert db.conn.execute("select count(*) n from site_contacts").fetchone()["n"] == 0, "the slot is untouched"
 
     monkeypatch.setattr(repo, "now", lambda: closes + 1)
-    assert worker.pace(job, f"https://{host}/read/1.html") is None, "and the same job runs once the night is over"
+    assert worker.pace(job, f"https://{host}/read/1.html") is None, "and the same job runs once the window closes"
 
 
 def test_the_dark_period_covers_a_walk_that_only_renders_pages(db, store, monkeypatch):
-    """An evidence walk asks the site for pages, so the same night bounds it — and it claims no
+    """An evidence walk asks the site for pages, so the same window bounds it — and it claims no
     pace slot, so the scrape loop is not serialised behind it for the length of the walk."""
     worker, _quiet, (opened, closes) = _dark_worker(db, store, purpose="agent")
     host = "shape-b.example"

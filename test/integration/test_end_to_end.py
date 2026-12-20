@@ -301,7 +301,7 @@ def test_quiet_window(db, store, worker, site, vm, monkeypatch):
     quiet = QuietWindow(start="00:00", tz="UTC", mean_s=6 * 3600.0, spread_s=0.0, open_jitter_s=0.0)
     db.set_setting("quiet_window", asdict(quiet))
     day = (dt.datetime.now(ZoneInfo("UTC")) - dt.timedelta(days=1)).date()
-    opened, closes = quiet.night(repo.site_host(site.url(BOOK)), day)
+    opened, closes = quiet.draw(repo.site_host(site.url(BOOK)), day)
     novel_id = add_novel(db, site)
     asked = int(db.conn.execute("select id from jobs where type = 'scrape' order by id limit 1").fetchone()["id"])
     jobs.enqueue(db, "poll", novel_id=novel_id)
@@ -318,7 +318,7 @@ def test_quiet_window(db, store, worker, site, vm, monkeypatch):
     row = db.conn.execute("select state, not_before, last_error from jobs where id = ?", (asked,)).fetchone()
     assert row["state"] == "ready", "dark is not a failure"
     assert quiet.label(closes) in str(row["last_error"]), row["last_error"]
-    assert db.conn.execute("select count(*) n from site_contacts").fetchone()["n"] == 0, "the night spends no slot"
+    assert db.conn.execute("select count(*) n from site_contacts").fetchone()["n"] == 0, "the window spends no slot"
     assert vm.dispatches == [] and not vm.probes, "nothing left the box"
     assert repo.get_novel(db, novel_id)["state"] != "scraping"
 
@@ -326,4 +326,4 @@ def test_quiet_window(db, store, worker, site, vm, monkeypatch):
     monkeypatch.setattr(jobs, "now", lambda: closes + 3600)
     again = worker.tick(max_jobs=8)
     assert again and all("quiet window" not in line for _, line in again), again
-    assert len(vm.dispatches) == 1, "and once the night is over the same job goes out"
+    assert len(vm.dispatches) == 1, "and once the window closes the same job goes out"

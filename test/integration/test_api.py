@@ -292,8 +292,8 @@ def test_the_quiet_window_is_only_saved_if_it_would_be_used(ui_client, seeded, d
         {"quiet_window": {"start": "4pm"}},
         {"quiet_window": {"enabled": "no"}},
         {"quiet_window": {"mean_s": 30}},
-        {"quiet_window": {"spread_s": 25200}},
-        {"quiet_window": {"mean_s": 25200, "hours": 7}},
+        {"quiet_window": {"spread_s": 32400}},
+        {"quiet_window": {"mean_s": 32400, "hours": 9}},
     ):
         r = ui_client.put("/api/settings", json=bad)
         assert r.status_code == 400, (bad, r.status_code)
@@ -308,7 +308,7 @@ def test_the_queue_says_which_sites_are_dark(ui_client, db, monkeypatch):
     quiet = QuietWindow(start="00:00", tz="UTC", mean_s=6 * 3600.0, spread_s=0.0, open_jitter_s=0.0)
     db.set_setting("quiet_window", asdict(quiet))
     day = dt.datetime.now(ZoneInfo("UTC")).date()
-    opened, closes = quiet.night("shape-b.example", day)
+    opened, closes = quiet.draw("shape-b.example", day)
     monkeypatch.setattr(repo, "now", lambda: (opened + closes) / 2)
     repo.claim_site(db, "shape-b.example", 240, quiet=QuietWindow(enabled=False))
     sites = {s["host"]: s for s in ui_client.get("/api/queue").json()["sites"]}

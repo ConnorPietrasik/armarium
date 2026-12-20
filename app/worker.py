@@ -760,7 +760,7 @@ class Worker:
         host = repo.site_host(url)
         if not host:
             return None
-        # Before the claim, so a site in its night is refused without being told it is owed
+        # Before the claim, so a site in its window is refused without being told it is owed
         # something: the ask never left, and the slot it would have spent is still there for the
         # first loop after the window opens.
         dark = self.quiet_wait(url, quiet)

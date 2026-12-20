@@ -263,7 +263,7 @@ def _draft_and_visit(live: dict) -> dict:
     # The refusal at the end is only observable if the gap outlasts the visit. At the default 240s a
     # live visit takes far longer than that, so the window has always closed by the last assertion.
     db.set_setting("site_request_gap_s", 86400)
-    # And the night is drawn per host per day, so a run that starts inside one parks before its first
+    # And the window is drawn per host per day, so a run that starts inside one parks before its first
     # ask and burns the deadline waiting. A live run tests politeness, not the dark hours.
     db.set_setting("quiet_window", {"enabled": False})
 

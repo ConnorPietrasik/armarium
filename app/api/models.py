@@ -693,8 +693,8 @@ class Queue(WorkerState):
 
 
 class QuietWindow(Payload):
-    """When a site is dark: an opening hour in `tz`, and a night long enough to be
-    a night — `mean_s`/`spread_s`/`open_jitter_s` are half-widths. Every field is
+    """When a site is dark: an opening hour in `tz`, and a length long enough to shape
+    the day — `mean_s`/`spread_s`/`open_jitter_s` are half-widths. Every field is
     optional because a stored row carries what an operator wrote and nothing more;
     `PUT /api/settings` refuses a key outside this set."""
 
