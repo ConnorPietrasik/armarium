@@ -202,6 +202,14 @@ a model on either path would drop an unenumerated key or turn an odd
 reading into a 500. The machine submit listener is not in the document;
 its contracts are `app/ingest.py` and `app/agent_result.py`.
 
+## Use
+
+Armarium fetches, stores, and translates whatever URL the operator gives it,
+on the operator's own instance; the project hosts and distributes no novel
+content. The operator is responsible for the source site's terms and for
+having the right or permission to copy and translate the work: a site
+allowing scraping does not grant copyright permission.
+
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
