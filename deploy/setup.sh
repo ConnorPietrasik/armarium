@@ -238,8 +238,8 @@ if command -v virsh >/dev/null; then
   BRIDGE="$(printf '%s\n' "$NET_XML" | sed -n "s:.*<bridge name=[\"']\([^\"']*\)[\"'].*:\1:p" | sed -n 1p)"
   HOST_IP=""; GUEST_NET=""
   if [ -n "$BRIDGE" ]; then
-    HOST_IP="$(ip -o -4 addr show dev "$BRIDGE" 2>/dev/null | awk 'NR==1{split($4,a,"/"); print a[1]}')"
-    GUEST_NET="$(ip -o -4 route show dev "$BRIDGE" 2>/dev/null | awk '$1 ~ /\// && $2 == "proto" {print $1; exit}')"
+    HOST_IP="$(ip -o -4 addr show dev "$BRIDGE" 2>/dev/null | awk 'NR==1{split($4,a,"/"); print a[1]}' || true)"
+    GUEST_NET="$(ip -o -4 route show dev "$BRIDGE" 2>/dev/null | awk '$1 ~ /\// && $2 == "proto" {print $1; exit}' || true)"
   fi
   if [ -n "$HOST_IP" ] && [ -n "$GUEST_NET" ]; then
     NET_WHY=""
