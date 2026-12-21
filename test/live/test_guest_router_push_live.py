@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 import time
 
 import pytest
 
 from app import scrape_contract
-from app.db import DB
 from app.env import Config
 from app.vm_client import VMClient
 from test.live.live_provider import VM_READ_S
@@ -42,11 +43,21 @@ def test_a_burst_of_router_push_ends_on_the_router_that_was_pushed_last(tmp_path
 
     if not os.path.exists(cfg.db_path):
         pytest.skip(f"{cfg.db_path} does not exist: the provider settings live there, and this test must not create it")
-    db = DB.open(cfg.db_path)
+    # Read-only, like live_provider: this test only reads the provider row, and a read-write
+    # open (WAL pragma) fails for anyone but the uid that owns the store.
+    try:
+        con = sqlite3.connect(f"file:{cfg.db_path}?mode=ro", uri=True)
+        try:
+            row = con.execute("select value_json from settings where key = 'provider'").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        pytest.skip(f"cannot read the provider row from {cfg.db_path}: {e}")
+    provider = json.loads(row[0]) if row else {}
     from app.agent_dispatch import router_exception
 
     try:
-        host, addrs, port = router_exception(dict(db.setting("provider") or {}))
+        host, addrs, port = router_exception(dict(provider or {}))
     except Exception as e:
         pytest.skip(f"the app has no router configured to restore afterwards: {e}")
     real = scrape_contract.router_sha256(host, addrs, port)
