@@ -1,13 +1,17 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "armarium"
 version = "0.1.0"
 description = "Self-hosted novel scraping and translation site (scraping quarantined in a VM)"
+authors = [
+    { name = "Connor Pietrasik", email = "connorgpietrasik@gmail.com" },
+]
 requires-python = ">=3.14"
-license = { text = "MIT" }
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.30,<1",

@@ -94,3 +94,7 @@ Without setting ARMARIUM_EDGE_KEY, it will refuse to listen on anything but loop
 The shapes live in `app/api/models.py` (what a route answers) and `app/api/bodies.py` (what it takes), and both describe the payloads the producers build by hand — a `dict(row)` over the sqlite tables, `purge.space`, a listing — without ever running on one: a route documents with `responses` and never `response_model`, and a body rides in `openapi_extra` and never in a parameter, so a model can neither drop a key nor turn a producer slip into a 500. The tests are where the two halves meet: `test/unit/test_openapi.py` holds every route to describing its body and every refusal to naming one, and `test/integration/test_api_models.py` validates the bodies real routes answer against the model the committed document names for them.
 
 The machine submit listener is not in the document. That port is the scraper VM's — never routed, a machine token in both directions — and its payload contracts are `app/ingest.py` and `app/agent_result.py`.
+
+## License
+
+GPL-3.0-or-later. See `LICENSE`.
