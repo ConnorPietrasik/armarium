@@ -1,51 +1,79 @@
-Armarium is a self-hosted scraper for Chinese web novels. It uses LLMs to translate them. Python/FastAPI/SQLite, with a FastAPI app for scraping and other user actions and a worker running a per-chapter translation pipeline (a `pi` agent translates → deterministic byte checks → a second agent reviews → a third edits → repeat until clean → `final`, then the librarian files the names the chapter introduced).
+# Armarium — the library (cast files)
 
-Repo layout:
+Armarium is a self-hosted scraper for Chinese web novels. It uses LLMs to
+translate them. Python/FastAPI/SQLite, with a FastAPI app for scraping and
+other user actions and a worker running a per-chapter translation
+pipeline: a `pi` agent translates → deterministic byte checks → a second
+agent reviews → a third edits → repeat until clean → `final`, then the
+librarian files the names the chapter introduced.
+
+Repo layout (the parts that touch the library):
 
 ```
 app/
-    main.py
-    db.py repo.py store.py
-    env.py
-    fetch.py pacing.py jobs.py
-    llm.py
+    main.py                      # --role ui|submit|worker
+    db.py repo.py store.py       # SQLite (index + queue), object store
+    env.py                       # config from .env
+    fetch.py pacing.py quiet.py jobs.py
+    llm.py                       # OpenAI-compatible provider client
     ingest.py vm_client.py doctor.py worker.py
     scrape_contract.py
-    api/{security,submit,ui}.py
-    guest/agent.py
+    api/{security,submit,ui,contract,bodies,models}.py
+    guest/{agent,browser,cdp}.py # runs inside the scraper VM
     text/{encoding,normalize,html_extract,split,numerals}.py
     pipeline/anomaly.py
     library/{entries,layout,index,ledger,rename,reconcile}.py
-    agent_loop.py agent_result.py translate_contract.py
+    agent_loop.py agent_dispatch.py agent_result.py translate_contract.py
+    agent_config.py
     adapter_loop.py adapter_result.py adapters_runtime.py guest_evidence.py
-adapters/{base,registry}.py        # no site adapter is ever committed; agent-config/roles/*.md are the briefs
-static/
+    purge.py
+adapters/{base,registry}.py      # contract + loader; no site adapter is ever committed
+adapters/examples/               # three reference shapes, tested against generated pages
+agent-config/roles/*.md          # the role briefs (prompt contracts)
+static/                          # vanilla-JS SPA, no build step
 test/{unit,integration,mocks,mocks_test,live}
-    check_contract.py
-deploy/guest/               # the scraper VM image build
-test/mocks/synthetic_site.py # the sample pages are generated; no site capture is committed
+    check_contract.py            # gates: role briefs, reference adapters, guest-only execution
+deploy/guest/                    # the scraper VM image build
+deploy/portcullis/               # Traefik/Authelia merge procedure
+test/mocks/synthetic_site.py     # generated sample pages; no site capture is committed
 ```
 
-Decision: plain files on disk not git
+## Decision: plain files on disk, not git
 
-Library layout:
+Library layout, one directory per novel:
 
 ```
 cast/          one file per person, term, place or technique
   <slug>.md
 synopsis/
-  NNNN.md      one rolling synopsis per chapter
+  NNNN.md      one rolling synopsis per chapter (named by chapter number)
 style.md       per novel register rules and translation preferences
 open-questions.md   the ambiguity ledger a human should read
 ```
 
-The format of a cast entry as built:
+## The format of a cast entry
 
-- Frontmatter (`key: value` lines) carries the machine fields, written in this order: `term`, `kind`, `target`, `literal`, `aliases`, `gender`, `role`, `locked`, `first_seen`, `last_seen`, `mentions`. Unknown keys are carried through untouched so a human’s note survives a librarian pass.
-- The body is prose in `##` sections: `## who`, `## voice`, `## ties` belong to the agents; `## note` belongs to a human; as does the preamble (any text before the first heading) and as does any heading nobody recognises
-- `kind` is `person`, `place`, `org`, `technique`, `item`, `term` or `other` (default `term`). A clan, a mountain, a sword technique, a pill and a shop are all entries exactly like a person is. The distinction is not cosmetic: a non-person has no gender anywhere - not in the index line, not in a check, not in a finding.
-- In the index line, the pronoun is only rendered for entries of `kind: person`.
-- `literal` records what the name actually means - 天材阁 is pinned as “Tiancai Pavilion” and literally “Heavenly Material”. Translating a name outright is often a better choice (“Heavenly Treasure Pavilion” reads better than a transliteration). So the choice is up to the operator, per name, and `literal` is what makes the cost of that choice visible instead of lost. It is serialised quoted because a value that contains a colon would otherwise break `key: value`
+- Frontmatter (`key: value` lines) carries the machine fields, written
+  in this order: `term`, `kind`, `target`, `literal`, `aliases`,
+  `gender`, `role`, `locked`, `first_seen`, `last_seen`, `mentions`.
+  Unknown keys are carried through untouched in `extra`, so a human's
+  note survives a librarian pass.
+- The body is prose in `##` sections: `## who`, `## voice`, `## ties`
+  belong to the agents; `## note` belongs to a human, as does the
+  preamble (any text before the first heading) and any heading nobody
+  recognises. `set_slot(..., agent=True)` refuses everything else.
+- `kind` is `person`, `place`, `org`, `technique`, `item`, `term`, or
+  `other` (default `term`). A clan, a mountain, a sword technique, a
+  pill and a shop are all entries exactly like a person is. `gender` is
+  stored on any entry, but it is only acted on while `kind` is
+  `person`: the index line renders a pronoun only for persons.
+- `literal` records what the name actually means — 天材阁 is pinned as
+  "Tiancai Pavilion" and literally "Heavenly Material". Translating a
+  name outright is often a better choice ("Heavenly Treasure Pavilion"
+  reads better than a transliteration). So the choice is up to the
+  operator, per name, and `literal` is what makes the cost of that
+  choice visible instead of lost. It is serialised quoted because a
+  value that contains a colon would otherwise break `key: value`.
 - Example entry:
 
 ```
@@ -56,69 +84,149 @@ target: Tiancai Pavilion
 aliases: []
 literal: "Heavenly Material"
 role: shop
-locked: [gender, target]
+locked: [target]
+first_seen: 3
+last_seen: 12
+mentions: 4
 ---
 
 ## who
 a shop the protagonist visits
 
 ## note
-The operator chose the literal form over the transliteration Tiancai Pavilion
+The operator pinned the transliteration; the literal meaning is kept
+in `literal` for the reader.
 ```
 
-- `locked:` names FIELDS, not the file. Lockable are `target`, `literal`, `aliases`, `gender`, `role` and `kind`. `locked: true` is the default pair of `gender` and `target`.
-- Agents edit prose by REPLACING a section, within a budget of 80 words per section and 200 words for the entry.
-- The naming *pattern* lives in `style.md`, which is seeded with it: the proper element transliterated, the generic translated (青云宗 → Qingyun Sect, 落霞谷 → Luoxia Valley), never the proper element translated: one sect gets one English name for the whole book. Techniques and pills: translated when they are a phrase, transliterated when they are a title, one way per novel. A locked `target` pins one instance; the pattern is what makes a name seen for the first time come out shaped like the ones already decided
-- Name uniqueness: 青云宗 and 青云门 are one sect written two ways. A new entry, or a new alias, whose name another entry already owns is refused and the error names the file to edit - the name belongs there as an alias.
-- Mention counts and first/last seen are stored in `library_index` and not in the file.
+- `locked:` names FIELDS, not the file. Lockable are `target`,
+  `literal`, `aliases`, `gender`, `role` and `kind`. `locked: true`
+  means the default pair, `gender` and `target`. Agents cannot change a
+  locked field or `locked:` itself (`entries.patch` refuses unless the
+  caller is a human, i.e. the UI); only a human edits `locked:`.
+- Word counts are advisory, not enforced: 80 words per section and 200
+  for the entry are read by the UI to say a card is long. An agent's
+  write is not capped.
+- The naming *pattern* lives in `style.md`, which is seeded with it:
+  the proper element transliterated, the generic translated (青云宗 →
+  Qingyun Sect, 落霞谷 → Luoxia Valley), never the proper element
+  translated — one sect gets one English name for the whole book.
+  Techniques and pills: translated when they are a phrase,
+  transliterated when they are a title, one way per novel. A locked
+  `target` pins one instance; the pattern is what makes a name seen for
+  the first time come out shaped like the ones already decided.
+- Name uniqueness: 青云宗 and 青云门 are one sect written two ways. A
+  new entry, or a new alias, whose name another entry already owns is
+  refused and the error names the file to edit — the name belongs
+  there as an alias (`library_index.claims`).
+- `first_seen`, `last_seen` and `mentions` are carried in the file's
+  frontmatter, but per-chapter mention counting (`index.bump`) updates
+  `library_index` only, never the file. A rebuild (`sync`) merges the
+  file's counters with the row's (`min`/`max`), so index-only counts
+  survive a rebuild; the row is a cache of the files, not a second
+  source of decisions.
 
-The reader’s other form of a name
+## The reader's other form of a name
 
-`GET /api/translations/{id}/names` returns the pinned names that occur in that candidate’s text (longest first so a nested name still wins).
+`GET /api/translations/{id}/names` returns the pinned names that occur
+in that candidate's text (longest first, so a nested name still wins).
 
-In the reading view those names are marked up. Hovering gives the source term, the literal meaning and the role. There’s a checkbox to switch the whole chapter to the literal form (where it exists).
+In the reading view those names are marked up. Hovering gives the
+source term, the literal meaning and the role. There's a checkbox to
+switch the whole chapter to the literal form (where it exists). The
+library tab has an add-name form, so that if the system keeps
+mistranslating a name it can be pinned by whoever notices it.
 
-The library tab also gained an add-name form, so that if the system keeps mistranslating a name it can be pinned by whoever notices it.
+## Decision: pi runs (agents), driven headlessly, in the scraper VM
 
-Decision: pi runs (agents), driven headlessly
+The app dispatches a job to the guest over the private bridge with the
+same bearer token as scrape jobs. The dispatch payload carries the job
+id, role, chapter/revision, the whole job directory as a file map, the
+names and their decided targets and locks, the provider settings
+(without the key), the role's tool list, what it must write back
+(`ROLE_OUTPUTS`), the brief's path in the guest image, the submit
+address, and a timeout. The guest runs `pi` in a work directory on
+tmpfs and posts back the files it wrote, pi's JSONL event log, and
+token usage. The app ingests that into SQLite and the object store;
+ownership does not change — the app remains the only writer (the
+submit listener's `/machine/translate`, next to `/machine/scrape`).
 
-**Where the agents run: the scraper VM**
+The job directory for one chapter:
 
-The app dispatches a translate job to the guest over the private edge bridge with the same bearer token as scrape jobs. The payload carries all the input to the run: the chapter text, the previous two chapters, index.md, the role brief, the relevant subset of the library as files, the role’s model. The guest runs pi in a work directory on tmpfs. And posts back draft.md / findings.md / the edits, the librarian’s file changes, token usage, the JSONL event log and the list of files it read. The app ingests that into SQLite and the object store; ownership does not change, the app remains the only writer (submit listener on the internal port gains a translation endpoint next to `/machine/scrape`).
+* `chapter.md`: the whole source chapter, cleaned
+* `index.md`: for every name that actually occurs in this chapter, one
+  line — `term → target (lit. "...")`, a pronoun for persons (a kind
+  label for other non-`term` kinds), role when set, first-seen/mention
+  counts when `first_seen` is set, and a pointer to its cast file when
+  it has a slug. A few hundred tokens, not the whole library
+* `style.md`: the novel's register rules and naming pattern
+* `prev-1.md`, `prev-2.md`: the previous two chapters, each as source
+  then `---` then its accepted translation (only chapters in
+  `final`/`stalled`/`candidate` state)
+* `draft.md` / `findings.md`: for reviewer, fixer, and librarian runs,
+  the current draft and the open findings
+* `library/cast/*.md`: only the entries whose names occur in this
+  chapter — a novel with 3000 names costs the same per chapter as one
+  with 30
+* `brief.md`: the task note for this run (what the role is being asked,
+  what the previous refusal said, …); the role's instructions
+  themselves are `agent-config/roles/<role>.md`, read by the guest as
+  the system prompt
+* `job.json`: metadata (role, expects, provider, digest)
 
-New dir for each agent run:
+## Structured output by writing files
 
-* `chapter.md`: the whole source chapter cleaned
-* `prev-1.md`: the previous chapter (whole)
-* `prev-2.md`: the chapter before that (whole)
-* `index.md`: for every name that actually occurs in this chapter (the names are known from the SQLite table above) one line per name: term, target, gender, one line role. A few hundred tokens, not the whole library
-* `brief.md`: the role instructions, where the files are and what to write
+* translator: write `draft.md`, same number of paragraphs as
+  `chapter.md`, same order. `> note:` / `> new:` / `> unclear:` lines
+  at the end are directives, stripped before the draft is stored. A
+  character meant to stay Chinese goes in guillemets with its gloss:
+  `«口 → mouth»`.
+* reviewer: write `findings.md` — one bullet per finding,
+  `- [blocking|cosmetic] <kind> ¶<paragraph>: <detail>`. Nothing else:
+  do not rewrite prose.
+* fixer: edit `draft.md` in place (the `edit` tool, not `write`).
+* librarian: write changed copies under `out/library/`, keeping the
+  same relative paths. `style.md` and `open-questions.md` are
+  append-only; synopsis files are written by chapter number.
 
-Agent then reads `cast/*.md`, `synopsis/*.md` as needed using grep and read. If a novel has 3000 names it’s the same cost per chapter as with 30 names.
+## Deterministic post-checks
 
-The per-language role instructions became `agent-config/roles/*.md` — one brief per role, shipped read-only into the guest image.
+Two checks, run before a result's contents are read as prose.
 
-Structured output by writing files
+`translate_contract.read_back` (the shape gate, on every result):
 
-* translator: write `draft.md`, same number of paragraphs as `chapter.md`, same order. One blank line between paragraphs. No comments. Annotations as `[[...]]` footnotes at the end
-* reviewer: write `findings.md`, markdown list `- [blocking] (wrong_gender, para 12) note...`
-* fixer: edit `draft.md` in place (has permission for `edit` but not to rewrite the whole file)
-* librarian: propose new `cast/*.md` cards and lines for `open-questions.md`
+1. Files the role was not asked to write are ignored (noted, not
+   refused); asked-for files must be present and non-empty.
+2. The title is settled first, then every decided name must appear
+   in the draft with the spelling of `target` — greppable, no model
+   involved.
+3. No prompt markers leaked; a decided name inside a `«… → …»` kept
+   span is a refusal.
 
-Deterministic post-checks already done in Python code are the teeth:
+`translate_contract.compare(source, draft)` — same paragraph count,
+no CJK outside kept spans, length ratio not below 0.25 — runs inside
+`settle_title` during `read_back`, and again on the fixer's output
+(`agent_result`, keeping the untranslated/spelling residue). A draft
+refused only for untranslated text or spelling goes straight to the
+fixer as checker findings; a shape refusal re-dispatches the
+translator.
 
-1. `draft.md` has same number of paragraphs as `chapter.md` in the same order
-2. Any name the agent read must appear in the draft with the spelling of `target` (greppable)
-3. No untranslated CJK remains
-4. No markers leaked
+These are the teeth. The reviewer is for what a check cannot see.
 
-Roles and order per chapter
+## Roles and order per chapter
 
-1. translator (may read library files)
-2. deterministic checks
-3. reviewer (may read library files) writes `findings.md`
+1. translator (may read the cast files shipped for this chapter)
+2. deterministic checks; a draft refused only for untranslated text or
+   spelling goes straight to the fixer as checker findings, a shape
+   refusal re-dispatches the translator
+3. reviewer writes `findings.md`
 4. fixer edits `draft.md`, sees `findings.md`
-5. re-review, up to existing maximum (`fix_rounds`)
-6. librarian once per chapter (updates library: merges new names/aliases/terms, deduplicates, marks conflicts for human)
+5. re-review, up to the novel's `fix_rounds` (default 4)
+6. librarian once per chapter, only when the chapter is `final`
+   (updates the library: merges new names/aliases/terms, deduplicates,
+   marks conflicts for a human)
 
-No role has a read budget. The cast files for the names a chapter actually uses ship in its job directory, so a role that wants them does not have to go looking..
+Independently, the translator's `> new:` lines are turned into
+unlocked cast entries (or open questions, when unparseable) by
+`library/ledger.py` as soon as the draft is accepted — so a name
+decided in chapter 5 is already on the shelf for chapter 6, before
+the librarian has seen either.
