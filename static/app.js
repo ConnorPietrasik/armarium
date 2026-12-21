@@ -735,8 +735,11 @@ async function ops() {
     timeout_s: h("input", { value: prov.timeout_s ?? 1800, size: 6, type: "number" }),
     role_models: ["translator", "reviewer", "fixer", "librarian", "adapter_drafter", "adapter_reviewer"].map((r) =>
       h("input", { value: (prov.roles || {})[r]?.model || "", size: 16,
-                   placeholder: prov.model || "same as model", "data-role": r })),
+                   placeholder: "same as model", "data-role": r })),
   };
+  // Labelled row: an unlabelled run of inputs is indistinguishable from any other.
+  const role_model_fields = [];
+  for (const el of f.role_models) role_model_fields.push(h("span", {}, el.dataset.role), el);
 
   const roleModels = (f) => {
     const out = {};
@@ -781,7 +784,7 @@ async function ops() {
         h("div", {}, "key env"), f.api_key_env,
         h("div", {}, "max output"), f.max_output,
         h("div", {}, "timeout s (0 = none)"), f.timeout_s,
-        h("div", {}, "role models"), h("div", { class: "row" }, f.role_models),
+        h("div", {}, "role models"), h("div", { class: "row" }, role_model_fields),
         h("div", {}, "fix rounds"), f.fix_rounds,
         h("div", {}, "site gap s"), f.site_gap,
         h("div", {}, "pages per visit"), f.scrape_batch,
