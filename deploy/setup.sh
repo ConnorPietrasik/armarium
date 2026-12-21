@@ -396,7 +396,9 @@ if command -v virsh >/dev/null; then
     run install -m 0644 "$REPO/deploy/guest/armarium-vm-boot.service" /etc/systemd/system/
     run systemctl daemon-reload
     run systemctl enable armarium-vm-boot
-    run systemctl start armarium-vm-boot
+    # First run has no domain yet: the image is built below and register.sh starts it. A start
+    # failure here is expected then, and must not abort the rest of the setup.
+    run systemctl start armarium-vm-boot || echo "  NOTE armarium-vm-boot did not start (no domain yet?): register.sh starts the guest once the image is built"
   fi
   # The containers dispatch to the guest from inside themselves, and libvirt's firewall for the NAT
   # network refuses a new connection to that segment unless it left by OUTPUT: without this the host's
