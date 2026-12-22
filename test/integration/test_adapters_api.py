@@ -124,6 +124,16 @@ def test_quarantine_takes_it_out_of_service(two_versions, ui_client):
     assert ui_client.post("/api/adapters/nosuchsite/quarantine", json={}).status_code == 404
 
 
+def test_quarantine_by_site_at_version_takes_it_out_of_service(two_versions, ui_client):
+    """The guest reports `site@version`; a quarantine asked for in that form must change the
+    row, not just report success — the lookup found it, so the update has to too."""
+    r = ui_client.post(f"/api/adapters/{SITE}@1.1.0/quarantine", json={"reason": "mis-parsed the table of contents"})
+    assert r.status_code == 200, r.text
+    assert r.json()["changed"] == 1
+    assert repo.adapter_row(two_versions, SITE)["state"] == "quarantined"
+    assert repo.active_adapter(two_versions, SITE) is None
+
+
 def test_a_new_version_puts_a_quarantined_site_back_in_service(two_versions, store, ui_client):
     """Quarantine stops the site; the way back is an adapter, not a rollback."""
     ui_client.post(f"/api/adapters/{SITE}/quarantine", json={"reason": "wrong button"})

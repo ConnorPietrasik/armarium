@@ -14,6 +14,11 @@ from app.quiet import OFF, QuietWindow
 # --- novels ---------------------------------------------------------------
 
 
+def site_id_of(adapter: object) -> str | None:
+    """The site part of an adapter name: the guest reports `site@version`, the tables key on `site`."""
+    return str(adapter or "").partition("@")[0].strip() or None
+
+
 def create_novel(
     db: DB,
     url: str,
@@ -31,7 +36,7 @@ def create_novel(
     db.write(
         "insert or ignore into novels(url, title, author, state, created_at, source_lang, target_lang, "
         "fix_rounds, adapter_id) values(?,?,?,?,?,?,?,?,?)",
-        (url, title, author, state, now(), source_lang, target_lang, fix_rounds, adapter_id),
+        (url, title, author, state, now(), source_lang, target_lang, fix_rounds, site_id_of(adapter_id)),
     )
     row = db.conn.execute("select id from novels where url = ?", (url,)).fetchone()
     return int(row["id"])
@@ -258,7 +263,7 @@ def upsert_chapter(
         return int(row["id"]), False
     return db.insert(
         "insert into chapters(novel_id, number, kind, title, url, state, adapter_id) values(?,?,?,?,?,'discovered',?)",
-        (novel_id, number, kind, title, url, adapter_id),
+        (novel_id, number, kind, title, url, site_id_of(adapter_id)),
     ), True
 
 
@@ -602,6 +607,9 @@ def adapter_rows(db: DB) -> list[sqlite3.Row]:
 
 
 def active_adapter(db: DB, site_id: str) -> sqlite3.Row | None:
+    site_id = site_id_of(site_id)
+    if site_id is None:
+        return None
     return db.conn.execute(
         "select * from adapters where site_id = ? and state = 'active' order by created_at desc limit 1",
         (site_id,),
@@ -609,11 +617,17 @@ def active_adapter(db: DB, site_id: str) -> sqlite3.Row | None:
 
 
 def set_adapter_state(db: DB, site_id: str, state: str) -> int:
+    site_id = site_id_of(site_id)
+    if site_id is None:
+        return 0
     return db.changed("update adapters set state = ? where site_id = ? and state = 'active'", (state, site_id))
 
 
 def adapter_row(db: DB, site_id: str) -> sqlite3.Row | None:
     """The site's one adapter: the version in service, or the one taken out of service."""
+    site_id = site_id_of(site_id)
+    if site_id is None:
+        return None
     return db.conn.execute("select * from adapters where site_id = ?", (site_id,)).fetchone()
 
 
@@ -655,6 +669,9 @@ def adapter_path_held(db: DB, path: str) -> bool:
 
 def novels_on_adapter(db: DB, site_id: str) -> int:
     """How many novels are recorded against this site."""
+    site_id = site_id_of(site_id)
+    if site_id is None:
+        return 0
     row = db.conn.execute("select count(*) from novels where adapter_id = ?", (site_id,)).fetchone()
     return int(row[0] or 0)
 
@@ -675,6 +692,9 @@ def record_adapter(
 
     Returns the row id and the store object the replaced row pointed at, if there was one.
     """
+    site_id = site_id_of(site_id)
+    if site_id is None:
+        raise ValueError("adapter needs a site id")
     with db.write_transaction():
         held = adapter_row(db, site_id)
         replaced = str(held["diff_path"] or "") if held else ""
@@ -700,7 +720,7 @@ def record_adapter(
 
 def set_novel_adapter(db: DB, novel_id: int, site_id: str) -> None:
     """Record which adapter owns this novel, on the novel."""
-    db.write("update novels set adapter_id = ? where id = ?", (site_id, novel_id))
+    db.write("update novels set adapter_id = ? where id = ?", (site_id_of(site_id), novel_id))
 
 
 # --- misc ----------------------------------------------------------------

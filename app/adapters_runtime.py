@@ -125,6 +125,7 @@ def quarantine(db: DB, site_id: str, reason: str) -> dict[str, Any]:
     The guest is never told to forget it: it keeps the copy it was last pushed, so the table is what
     stops the work. The source stays in the store — reading it, and reinstalling it, is the way back.
     """
+    site_id = repo.site_id_of(site_id) or site_id
     row = repo.adapter_row(db, site_id)
     changed = repo.set_adapter_state(db, site_id, "quarantined")
     db.event(

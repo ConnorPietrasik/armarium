@@ -715,9 +715,30 @@ class Worker:
         if novel["complete"]:
             self.db.event("poll", f"{novel['title']}: 已完结, not re-polled", job.novel_id)
             return {"ok": True, "status": "skipped (completed)"}
+        if str(novel["state"]) in jobs.POLL_HELD_STATES:
+            # Queued before the state changed: `poll_due` would not queue it now, so finish it
+            # rather than probe a novel that is being drafted, held, or waiting on a person.
+            self.db.event("poll", f"{novel['title']}: poll skipped ({novel['state']})", job.novel_id)
+            return {"ok": True, "status": f"skipped ({novel['state']})"}
+        # One adapter for both gates: the job's named adapter when it carries one, else the
+        # novel's. Checking the novel here and the job below would let a payload adapter that
+        # is out of service wait forever instead of finishing.
+        site_id = self.adapter_for(job, novel)
+        if site_id:
+            row = repo.adapter_row(self.db, site_id)
+            if row is None:
+                self.db.event("poll", f"{novel['title']}: poll skipped (no adapter {site_id})", job.novel_id)
+                return {"ok": True, "status": f"skipped (no adapter {site_id})"}
+            if str(row["state"]) != "active":
+                self.db.event("poll", f"{novel['title']}: poll skipped (adapter {row['state']})", job.novel_id)
+                return {"ok": True, "status": f"skipped (adapter {row['state']})"}
         if self.vm is None:
             return {"ok": False, "wait_s": RETRY_S, "reason": "no scraper VM configured"}
         url = self.scrape_url(job, novel)
+        not_ready = self.guest_is_ready_for(site_id, url)
+        if not_ready:
+            self.db.event("poll", f"poll waits: {not_ready}", job.novel_id)
+            return {"ok": False, "wait_s": RETRY_S, "reason": not_ready}
         paced = self.pace(job, url)
         if paced:
             return paced
@@ -782,10 +803,11 @@ class Worker:
         site_id = job.payload.get("adapter") or job.payload.get("adapter_id")
         if not site_id and novel is not None:
             site_id = novel["adapter_id"]
-        return str(site_id) if site_id else None
+        return repo.site_id_of(site_id)
 
     def guest_is_ready_for(self, site_id: str | None, url: str = "") -> str | None:
         """Why this scrape cannot run on the box yet, or None if it can."""
+        site_id = repo.site_id_of(site_id)
         if site_id:
             row = repo.adapter_row(self.db, site_id)
             if row is not None and str(row["state"]) != "active":

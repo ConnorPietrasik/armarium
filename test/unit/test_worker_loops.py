@@ -413,6 +413,107 @@ def test_a_novel_with_a_poll_already_queued_is_not_due_again(db, novel):
     assert [r["id"] for r in jobs.poll_due(db)] == [novel], "and once it is gone it is due again"
 
 
+def test_a_novel_still_being_given_an_adapter_is_not_polled(db, novel):
+    """Held states are not due: `drafting` has no adapter to probe with yet, and `last_poll` is
+    null, so without this gate the scrape loop re-queued a doomed poll on every pass until the
+    agent loop finished. `probing` is not held: it passes to the adapter gate, which skips it
+    only if its named adapter is not yet in service."""
+    for state in jobs.POLL_HELD_STATES:
+        db.write("update novels set state = ?, last_poll = null where id = ?", (state, novel))
+        assert jobs.poll_due(db) == [], state
+    db.write("update novels set state = 'probing', last_poll = null where id = ?", (novel,))
+    assert [r["id"] for r in jobs.poll_due(db)] == [novel]
+
+
+def test_a_novel_whose_named_adapter_is_not_in_service_is_not_polled(db, novel):
+    """The adapter clause is the enqueue half of the handler's skip: a named adapter with no row
+    yet, or one taken out of service, must not be queued, or the skip re-queues on every pass."""
+    db.write("update novels set state = 'up-to-date', last_poll = null, adapter_id = 'shape_a' where id = ?", (novel,))
+    assert jobs.poll_due(db) == [], "no adapter row yet"
+    repo.record_adapter(db, "shape_a", "1.0.0", state="quarantined")
+    assert jobs.poll_due(db) == [], "quarantined"
+    repo.record_adapter(db, "shape_a", "1.0.0")
+    assert [r["id"] for r in jobs.poll_due(db)] == [novel], "active again"
+    # The guest reports `site@version`; a row stored in that form still names the same site.
+    db.write("update novels set adapter_id = 'shape_a@1.0.0' where id = ?", (novel,))
+    assert [r["id"] for r in jobs.poll_due(db)] == [novel], "version-qualified adapter_id"
+    repo.record_adapter(db, "shape_a", "1.0.0", state="quarantined")
+    assert jobs.poll_due(db) == [], "version-qualified, quarantined"
+    db.write("update novels set adapter_id = null where id = ?", (novel,))
+    assert [r["id"] for r in jobs.poll_due(db)] == [novel], "no adapter_id: the guest matches by host"
+
+
+def test_a_poll_queued_before_the_adapter_exists_is_skipped_not_probed(db, store, novel):
+    """Every held state and every unusable adapter is finished, not probed, and said so — a poll
+    queued before the state changed must not reach the guest or stamp `last_poll`."""
+    worker = Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape")
+    cases = [
+        ("drafting", None, "skipped (drafting)"),
+        ("failed", None, "skipped (failed)"),
+        ("paused", None, "skipped (paused)"),
+        ("blocked", None, "skipped (blocked)"),
+        ("queued", "missing", "skipped (no adapter shape_a)"),
+        ("queued", "quarantined", "skipped (adapter quarantined)"),
+    ]
+    for state, adapter, said in cases:
+        db.write("delete from jobs")
+        db.write("delete from events")
+        db.write("delete from adapters where site_id = 'shape_a'")
+        adapter_id = "shape_a" if adapter else None
+        db.write(
+            "update novels set state = ?, last_poll = null, adapter_id = ? where id = ?",
+            (state, adapter_id, novel),
+        )
+        if adapter == "quarantined":
+            repo.record_adapter(db, "shape_a", "1.0.0", state="quarantined")
+        jobs.enqueue(db, "poll", novel_id=novel)
+        out = worker.tick(max_jobs=1)
+        assert out and said in out[0][1], (state, adapter, out)
+        assert repo.get_novel(db, novel)["last_poll"] is None, (state, adapter)
+        assert jobs.counts(db).get("done") == 1 and "ready" not in jobs.counts(db), (state, adapter)
+        assert any("poll skipped" in str(e["message"]) for e in db.recent_events(20, novel_id=novel)), (state, adapter)
+
+
+def test_a_poll_uses_the_payload_adapter_and_tolerates_version_suffixes(db, store, novel):
+    """The adapter gate and the readiness gate read the same adapter: a payload adapter out of
+    service finishes the poll instead of waiting, and a `site@version` novel adapter names the
+    plain site's row."""
+    worker = Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape")
+    repo.record_adapter(db, "shape_a", "1.0.0")
+    db.write(
+        "update novels set state = 'queued', last_poll = null, adapter_id = 'shape_a@1.0.0' where id = ?",
+        (novel,),
+    )
+    jobs.enqueue(db, "poll", novel_id=novel)
+    out = worker.tick(max_jobs=1)
+    assert out and "no scraper VM" in out[0][1], (out, "version-qualified adapter_id is in service")
+
+    db.write("delete from jobs")
+    repo.record_adapter(db, "shape_b", "1.0.0", state="quarantined")
+    jobs.enqueue(db, "poll", novel_id=novel, payload={"adapter": "shape_b"})
+    out = worker.tick(max_jobs=1)
+    assert out and "skipped (adapter quarantined)" in out[0][1], (out, "payload adapter, not the novel's")
+    assert jobs.counts(db).get("done") == 1 and "ready" not in jobs.counts(db)
+
+
+def test_a_probing_novel_is_not_held_from_polling(db, store, novel):
+    """`probing` is not a held state: the adapter gate alone decides. With no named adapter the
+    poll waits for a VM; with a named adapter not yet in service it is finished as skipped."""
+    worker = Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape")
+    db.write("update novels set state = 'probing', last_poll = null, adapter_id = null where id = ?", (novel,))
+    jobs.enqueue(db, "poll", novel_id=novel)
+    out = worker.tick(max_jobs=1)
+    assert out and "no scraper VM" in out[0][1], out
+    assert jobs.counts(db).get("ready") == 1, "waiting for a VM, not finished"
+
+    db.write("delete from jobs")
+    db.write("update novels set adapter_id = 'shape_a' where id = ?", (novel,))
+    jobs.enqueue(db, "poll", novel_id=novel)
+    out = worker.tick(max_jobs=1)
+    assert out and "skipped (no adapter shape_a)" in out[0][1], out
+    assert jobs.counts(db).get("done") == 1, "adapter gate, not held state"
+
+
 def test_a_scrape_loop_queues_the_polls_that_are_due_and_an_agent_loop_does_not(db, store, novel):
     """Nothing else creates a poll, and an agent loop has nowhere to run one."""
     _polled_ago(db, novel, jobs.POLL_INTERVAL_S + jobs.POLL_JITTER_S + 1)

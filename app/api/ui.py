@@ -318,7 +318,7 @@ def create_ui_app(
         url = str(payload.get("url") or "").strip()
         if not url:
             return JSONResponse({"error": "url required"}, status_code=422)
-        adapter_id = str(payload.get("adapter_id") or "").strip() or None
+        adapter_id = repo.site_id_of(payload.get("adapter_id"))
         host = (urlparse(url).hostname or "").strip().lower()
         if adapter_id is not None:
             named = repo.adapter_row(db, adapter_id)

@@ -313,9 +313,15 @@ def test_the_isolated_check_says_exactly_what_the_in_process_one_says(evidence_a
 
 def test_a_draft_that_loops_is_answered_in_both_modes(evidence_a):
     """The bound is the other half of why this is safe to run at all, so it has to survive isolation."""
+    # Time-based, not iteration-count-based: the isolated child's bound is
+    # `max(5.0, timeout_s - 15.0)`, so with `timeout_s=2.0` it is 5 s, not 2 s, and a fixed
+    # 120M-element build finishes inside it on a fast host. Ten seconds exceeds both bounds.
+    # (`datetime` is allowlisted for adapters; `time` and `__import__` are not.)
     looping = SHAPE_A_SOURCE.replace(
+        "from __future__ import annotations", "from __future__ import annotations\n\nfrom datetime import datetime", 1
+    ).replace(
         "    def matches(self, url: str) -> bool:",
-        "    def matches(self, url: str) -> bool:\n        _spin = [i * 3 for i in range(120_000_000)]\n        del _spin\n",
+        "    def matches(self, url: str) -> bool:\n        _until = datetime.now().timestamp() + 10.0\n        while datetime.now().timestamp() < _until:\n            pass\n",
         1,
     )
     for isolated in (True, False):

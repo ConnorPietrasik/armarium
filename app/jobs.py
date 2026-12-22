@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from app.db import DB, now
+from app.repo import site_id_of
 
 TYPES = (
     "scrape",
@@ -297,6 +298,12 @@ POLL_INTERVAL_S = 7 * 24 * 3600
 # Each novel gets its own share of two days either side, fixed for the life of the row. Without it a
 # first pass probes every novel it has at once, and every novel of one serial comes due together.
 POLL_JITTER_S = 2 * 24 * 3600
+# States a poll must not run for: `drafting` has no adapter row yet, `failed` waits on a person
+# (resume moves it back), and `paused`/`blocked` are a person's stop. `probing` is not here: it
+# passes to the adapter gate, which skips it only if its named adapter is not yet in service.
+# `handle_poll` holds the same states, so a poll queued before the state changed is
+# skipped there instead of probed.
+POLL_HELD_STATES = ("paused", "blocked", "drafting", "failed")
 
 
 def poll_offset(novel_id: int) -> float:
@@ -316,16 +323,30 @@ def poll_due(db: DB, *, interval: int = POLL_INTERVAL_S, ts: float | None = None
     """Novels whose next poll is due and that do not already have one queued or in flight.
 
     A novel the site marks 完结 is never here: it is scraped once in bulk and never polled again.
+    Neither is a held state (`POLL_HELD_STATES`), nor a novel whose named adapter has no row yet
+    or is out of service: polling either would only fail on the guest's "no adapter matches" and,
+    since a failed probe never stamps `last_poll`, re-queue itself on every pass. A novel with
+    no `adapter_id` is still due: the guest matches it by host. The named adapter is matched by
+    site, so a `site@version` stored by the guest still counts.
     """
     now = ts if ts is not None else time.time()
+    held = ",".join("?" for _ in POLL_HELD_STATES)
     rows = db.conn.execute(
-        "select * from novels where complete = 0 and archived = 0 "
-        "and state not in ('paused', 'blocked') "
+        f"select * from novels where complete = 0 and archived = 0 and state not in ({held}) "
         # Widened by the jitter: an early poll is due before `interval` has passed.
         "and (last_poll is null or last_poll < ?) "
         "and not exists (select 1 from jobs j where j.novel_id = novels.id and j.type = 'poll' "
         "                and j.state in ('ready', 'claimed')) "
         "order by coalesce(last_poll, created_at)",
-        (now - max(0, interval - POLL_JITTER_S),),
+        (*POLL_HELD_STATES, now - max(0, interval - POLL_JITTER_S)),
     ).fetchall()
-    return sorted((r for r in rows if now >= poll_at(r, interval=interval)), key=lambda r: poll_at(r, interval=interval))
+    active = {r["site_id"] for r in db.conn.execute("select site_id from adapters where state = 'active'")}
+
+    def _in_service(r: sqlite3.Row) -> bool:
+        site_id = site_id_of(r["adapter_id"])
+        return site_id is None or site_id in active
+
+    return sorted(
+        (r for r in rows if now >= poll_at(r, interval=interval) and _in_service(r)),
+        key=lambda r: poll_at(r, interval=interval),
+    )

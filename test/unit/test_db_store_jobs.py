@@ -61,6 +61,35 @@ def test_readding_a_url_returns_that_novel_and_not_another_tables_rowid(db, nove
     assert db.conn.execute("select count(*) n from novels").fetchone()["n"] == 2
 
 
+def test_adapter_names_are_stored_and_looked_up_by_site(db):
+    """The guest reports `site@version`; the tables key on `site`, so the version never lands
+    in `adapter_id` and a version-qualified lookup still finds the row."""
+    nid = repo.create_novel(db, "https://shape-a.example/read/1/", adapter_id="shape_a@1.0.0")
+    assert repo.get_novel(db, nid)["adapter_id"] == "shape_a"
+    repo.record_adapter(db, "shape_a", "1.0.0")
+    assert repo.adapter_row(db, "shape_a@1.0.0")["site_id"] == "shape_a"
+    assert repo.adapter_row(db, "@1.0.0") is None
+
+
+def test_adapter_writes_take_site_at_version_and_stay_findable(db):
+    """The write side keys on `site` too: a `site@version` handed to `record_adapter` or
+    `set_adapter_state` must not leave a row no lookup can find, or a quarantine that changed
+    nothing while reporting success."""
+    repo.record_adapter(db, "shape_a@1.0.0", "1.0.0")
+    assert [r["site_id"] for r in repo.adapter_rows(db)] == ["shape_a"]
+    assert repo.active_adapter(db, "shape_a@1.0.0")["adapter_version"] == "1.0.0"
+    assert repo.set_adapter_state(db, "shape_a@1.0.0", "quarantined") == 1
+    assert repo.active_adapter(db, "shape_a") is None
+    assert repo.adapter_row(db, "shape_a")["state"] == "quarantined"
+    repo.create_novel(db, "https://shape-a.example/read/1/", adapter_id="shape_a@1.0.0")
+    assert repo.novels_on_adapter(db, "shape_a@1.0.0") == 1
+    assert repo.active_adapter(db, "@1.0.0") is None
+    assert repo.set_adapter_state(db, "@1.0.0", "quarantined") == 0
+    assert repo.novels_on_adapter(db, "@1.0.0") == 0
+    with pytest.raises(ValueError):
+        repo.record_adapter(db, "@1.0.0", "1.0.0")
+
+
 def test_the_badge_counts_what_arrived_since_the_novel_was_looked_at(db, novel):
     repo.upsert_chapter(db, novel, number=1, title="a")
     repo.upsert_chapter(db, novel, number=2, title="b")

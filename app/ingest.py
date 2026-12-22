@@ -237,7 +237,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             novel_id=novel_id,
             payload={
                 "url": novel["url"],
-                "adapter": novel["adapter_id"] or (payload.adapter or "").partition("@")[0] or None,
+                "adapter": repo.site_id_of(novel["adapter_id"] or payload.adapter),
                 "mode": "chapters",
                 "chapters": missing,
             },

@@ -262,13 +262,24 @@ def beat_slots(db_path: Path) -> set[str]:
 
 
 def wait_beats(db_path: Path, wanted: set[str], deadline: float = 40.0) -> set[str]:
+    # The file exists the moment the worker connects, before `init()` has created the schema:
+    # reading `settings` in that window is "no such table", which is "not ready", not a
+    # failure. (On a slow host the first read usually lands after init, which hid this.)
+    def _ready() -> set[str]:
+        if not db_path.exists():
+            return set()
+        try:
+            return beat_slots(db_path)
+        except sqlite3.OperationalError:
+            return set()
+
     end = time.monotonic() + deadline
     while time.monotonic() < end:
-        seen = beat_slots(db_path) if db_path.exists() else set()
+        seen = _ready()
         if wanted <= seen:
             return seen
         time.sleep(0.2)
-    raise AssertionError(f"{sorted(wanted)} never beat; saw {sorted(beat_slots(db_path))}")
+    raise AssertionError(f"{sorted(wanted)} never beat; saw {sorted(_ready())}")
 
 
 def test_the_worker_runs_the_loops_it_was_configured(tmp_path):
