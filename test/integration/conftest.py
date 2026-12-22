@@ -23,29 +23,75 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def _port_occupied(port: int, host: str = "127.0.0.1") -> bool:
+    try:
+        with socket.socket() as probe:
+            # Match the servers' bind semantics, so a TIME_WAIT does not read as occupied.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((host, port))
+            return False
+    except OSError:
+        return True
+
+
 class Listener:
     """A real uvicorn server on a loopback port."""
 
-    def __init__(self, app, host: str = "127.0.0.1") -> None:
-        self.port = free_port()
-        self.server = uvicorn.Server(uvicorn.Config(app, host=host, port=self.port, log_level="error"))
-        self.thread = threading.Thread(target=self.server.run, daemon=True)
+    def __init__(self, app, host: str = "127.0.0.1", start_timeout: float = 10.0, stop_timeout: float = 10.0) -> None:
+        self.app = app
+        self.host = host
+        self.start_timeout = start_timeout
+        self.stop_timeout = stop_timeout
+        self.port: int | None = None
+        self.server: uvicorn.Server | None = None
+        self.thread: threading.Thread | None = None
 
-    def __enter__(self) -> Listener:
+    def _start(self) -> bool:
+        """One attempt on a fresh port. Returns False only when the port was taken, which is
+        the one death worth retrying on: uvicorn exits the thread on a taken port instead of
+        raising here, and the port is still occupied afterwards. Any other death (lifespan,
+        import, config) happens before uvicorn binds, so the port is free and the cause is
+        reported, not retried."""
+        self.port = free_port()
+        self.server = uvicorn.Server(uvicorn.Config(self.app, host=self.host, port=self.port, log_level="error"))
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
         self.thread.start()
-        deadline = time.time() + 10
-        while time.time() < deadline:
+        deadline = time.monotonic() + self.start_timeout
+        while time.monotonic() < deadline:
             if self.server.started:
-                return self
+                return True
+            if not self.thread.is_alive():
+                if _port_occupied(self.port, self.host):
+                    return False
+                raise RuntimeError("test server exited before starting")
             time.sleep(0.02)
+        # __exit__ never runs when __enter__ raises, so stop it here or the daemon
+        # thread keeps serving on a port the failed test no longer owns.
+        if not self._stop():
+            raise RuntimeError("test server did not stop after start timeout")
         raise RuntimeError("test server did not start")
 
-    def __exit__(self, *exc) -> None:
+    def __enter__(self) -> Listener:
+        for _ in range(5):
+            if self._start():
+                return self
+        raise RuntimeError("test server did not bind")
+
+    def _stop(self) -> bool:
+        """Ask the server to exit and wait for it. True when the thread is dead."""
+        if self.server is None or self.thread is None:
+            return True
         self.server.should_exit = True
-        self.thread.join(timeout=10)
+        self.thread.join(timeout=self.stop_timeout)
+        return not self.thread.is_alive()
+
+    def __exit__(self, *exc) -> None:
+        if not self._stop() and not exc[0]:
+            raise RuntimeError("test server did not stop")
 
     @property
     def base_url(self) -> str:
+        assert self.port is not None
         return f"http://127.0.0.1:{self.port}"
 
 

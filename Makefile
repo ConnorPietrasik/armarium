@@ -33,11 +33,13 @@ check: venv
 openapi: venv
 	$(PY) test/export_openapi.py
 
+## -n auto: the suites are process-local (tmp_path DBs, ephemeral ports, per-worker globals), so
+## they split across cores; test-live stays serial, it drives one real guest and one real router.
 test: venv check
-	$(PY) -m pytest test/unit test/mocks_test -v
+	$(PY) -m pytest test/unit test/mocks_test -v -n auto
 
 integration: venv check
-	$(PY) -m pytest test/integration -v
+	$(PY) -m pytest test/integration -v -n auto
 
 test-live: venv
 	$(ENV_LOAD); ARMARIUM_LIVE=1 $(PY) -m pytest test/live -v -s

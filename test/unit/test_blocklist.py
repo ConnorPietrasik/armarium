@@ -6,6 +6,7 @@ import importlib.util
 import json
 import socket
 import threading
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -73,7 +74,7 @@ def _serve(proxy, blocklist):
     """The proxy on a loopback port with *blocklist* loaded, and the bytes it sent back."""
     proxy.Proxy.blocklist = blocklist
     srv = proxy.Server(("127.0.0.1", 0), proxy.Proxy)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=partial(srv.serve_forever, poll_interval=0.01), daemon=True).start()
     return srv
 
 

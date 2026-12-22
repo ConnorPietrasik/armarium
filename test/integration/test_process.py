@@ -8,8 +8,10 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -52,15 +54,166 @@ def env_for(tmp_path: Path, port: int, submit_port: int | None = None, **over: s
     return env
 
 
-def spawn(tmp_path: Path, role: str, port: int, submit_port: int | None = None, *, extra=(), **over: str) -> subprocess.Popen:
-    return subprocess.Popen(
-        [sys.executable, "-m", "app.main", "--role", role, *extra],
-        cwd=str(tmp_path),
-        env=env_for(tmp_path, port, submit_port, **over),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+def _port_occupied(port: int) -> bool:
+    try:
+        with socket.socket() as probe:
+            # Match the servers' bind semantics, so a TIME_WAIT does not read as occupied.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", port))
+            return False
+    except OSError:
+        return True
+
+
+def _answered(role: str, port: int, token: str) -> bool:
+    """One probe that only this role's listener answers: /healthz for ui, the token-gated
+    machine healthz for submit, a bare connection for anything else."""
+    try:
+        if role == "ui":
+            return httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=0.5).status_code == 200
+        if role == "submit":
+            r = httpx.get(
+                f"http://127.0.0.1:{port}/machine/healthz",
+                headers={"authorization": f"Bearer {token}"},
+                timeout=0.5,
+            )
+            return r.status_code == 200
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except httpx.HTTPError, OSError:
+        return False
+
+
+def _listening(proc: subprocess.Popen, port: int) -> bool | None:
+    """Does `proc` itself hold a LISTEN socket on `port`? None when /proc cannot say."""
+    try:
+        inodes = set()
+        for fd in Path(f"/proc/{proc.pid}/fd").iterdir():
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inodes.add(target[8:-1])
+        if not inodes:
+            return False
+        for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                lines = Path(name).read_text(encoding="utf-8").splitlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                fields = line.split()
+                if len(fields) >= 10 and fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == port and fields[9] in inodes:
+                    return True
+        return False
+    except OSError, ValueError, IndexError:
+        return None
+
+
+def _bound(
+    proc: subprocess.Popen, role: str, port: int, *, token: str = "process-token", deadline: float = 15.0, confirm: float = 1.0
+) -> bool:
+    """False only when `proc` died before its own listener answered. A live but slow process
+    answers True and the caller's own wait reports it.
+
+    An answer is not trusted until the child itself holds a LISTEN socket on the port:
+    a neighbour can answer while this process is still starting and about to die on
+    bind, and no survival window can tell the two apart. Where /proc cannot say, fall
+    back to requiring the process to stay alive `confirm` seconds past the first answer."""
+    end = time.monotonic() + deadline
+    while time.monotonic() < end:
+        if proc.poll() is not None:
+            return False
+        if _answered(role, port, token):
+            listening = _listening(proc, port)
+            if listening is True:
+                return True
+            if listening is False:
+                time.sleep(0.05)
+                continue
+            confirm_end = time.monotonic() + confirm
+            while time.monotonic() < confirm_end:
+                if proc.poll() is not None:
+                    return False
+                time.sleep(0.05)
+            return proc.poll() is None
+        time.sleep(0.05)
+    return proc.poll() is None
+
+
+def _discard(proc: subprocess.Popen) -> None:
+    """Reap a dead attempt and close its pipes, so a retry does not leak either."""
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+
+
+def spawn(
+    tmp_path: Path,
+    role: str,
+    port: int | None = None,
+    submit_port: int | None = None,
+    *,
+    extra=(),
+    retry_bind: bool = True,
+    **over: str,
+) -> tuple[subprocess.Popen, int, int]:
+    """A role process, probed until its listener answers (workers have no listener and are
+    returned at once). Ports left as None are allocated; ports given are honoured.
+
+    A listener that dies before answering got a neighbour's port only if the port is
+    still occupied afterwards: then, when the port was auto-allocated and `retry_bind`
+    is on, it is given a fresh port and another attempt. A death on a free port is a
+    verdict on the role (a refusal, a bad config), and is returned as it is. The last
+    attempt is returned whatever it did, so a real failure still fails."""
+    port_auto, submit_auto = port is None, submit_port is None
+    if port_auto and submit_auto:
+        port, submit_port = two_ports()
+    else:
+        if port_auto:
+            port = free_port()
+            while submit_port is not None and port == submit_port:
+                port = free_port()
+        if submit_auto:
+            submit_port = free_port()
+            while submit_port == port:
+                submit_port = free_port()
+    attempt = 0
+    while True:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "app.main", "--role", role, *extra],
+            cwd=str(tmp_path),
+            env=env_for(tmp_path, port, submit_port, **over),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if role == "worker":
+            return proc, port, submit_port
+        checked = port if role == "ui" else submit_port
+        if _bound(proc, role, checked, token=over.get("ARMARIUM_SUBMIT_TOKEN") or "process-token"):
+            return proc, port, submit_port
+        checked_auto = port_auto if role == "ui" else submit_auto
+        if not (retry_bind and checked_auto and attempt < 3 and _port_occupied(checked)):
+            return proc, port, submit_port
+        _discard(proc)
+        attempt += 1
+        if port_auto and submit_auto:
+            port, submit_port = two_ports()
+        elif port_auto:
+            port = free_port()
+            while port == submit_port:
+                port = free_port()
+        elif submit_auto:
+            submit_port = free_port()
+            while submit_port == port:
+                submit_port = free_port()
 
 
 def drain(proc: subprocess.Popen) -> str:
@@ -123,9 +276,8 @@ def clean(code: int, out: str) -> None:
 
 def test_ui_and_submit_are_two_listeners_on_two_ports(tmp_path):
     """One process per port: nothing but a loop lives beside the loops."""
-    port, submit = two_ports()
-    ui = spawn(tmp_path, "ui", port)
-    machine = spawn(tmp_path, "submit", port, submit)
+    ui, port, _ = spawn(tmp_path, "ui")
+    machine, _, submit = spawn(tmp_path, "submit")
     try:
         wait_http(f"http://127.0.0.1:{port}/healthz", ui)
         body = wait_machine(f"http://127.0.0.1:{submit}/machine/healthz", machine, "process-token")
@@ -149,8 +301,7 @@ def test_ui_and_submit_are_two_listeners_on_two_ports(tmp_path):
 
 def test_dev_mode_still_answers_and_is_loopback_only(tmp_path):
     """No edge key: the guard is off, which is only ever allowed on a loopback bind."""
-    port = free_port()
-    proc = spawn(tmp_path, "ui", port)
+    proc, port, _ = spawn(tmp_path, "ui")
     try:
         wait_http(f"http://127.0.0.1:{port}/healthz", proc)
         assert httpx.get(f"http://127.0.0.1:{port}/api/queue", timeout=5).status_code == 200
@@ -160,8 +311,7 @@ def test_dev_mode_still_answers_and_is_loopback_only(tmp_path):
 
 def test_refuses_a_public_bind_without_the_edge_key(tmp_path):
     """`it worked in dev` must never mean `it worked unkeyed`."""
-    port = free_port()
-    proc = spawn(tmp_path, "ui", port, ARMARIUM_BIND="0.0.0.0")
+    proc, _, _ = spawn(tmp_path, "ui", ARMARIUM_BIND="0.0.0.0", retry_bind=False)
     code = proc.wait(timeout=30)
     out = drain(proc)
     assert code != 0 and "loopback" in out.lower(), out
@@ -169,15 +319,13 @@ def test_refuses_a_public_bind_without_the_edge_key(tmp_path):
 
 def test_refuses_a_wildcard_bind_when_a_guest_is_configured(tmp_path):
     """The guest is told to submit to the address this process binds, and `0.0.0.0` cannot travel."""
-    port, submit = two_ports()
-    proc = spawn(
+    proc, _, _ = spawn(
         tmp_path,
         "ui",
-        port,
-        submit,
         ARMARIUM_BIND="0.0.0.0",
         ARMARIUM_EDGE_KEY="process-edge-key",
         ARMARIUM_VM_IP="192.168.122.91",
+        retry_bind=False,
     )
     code = proc.wait(timeout=30)
     out = drain(proc)
@@ -205,8 +353,7 @@ def test_refuses_to_start_without_db_and_store(tmp_path):
 
 
 def test_worker_finishes_the_job_in_hand_then_leaves(tmp_path):
-    port = free_port()
-    proc = spawn(tmp_path, "worker", port)
+    proc, _, _ = spawn(tmp_path, "worker")
     try:
         end = time.monotonic() + 30
         while not (tmp_path / "armarium.sqlite3").exists() and time.monotonic() < end:
@@ -225,14 +372,13 @@ def test_worker_finishes_the_job_in_hand_then_leaves(tmp_path):
 
 def test_the_panel_sees_the_loops_of_another_process(tmp_path):
     """The loops are their own process, and the panel still says whether they are running."""
-    port, submit = two_ports()
-    ui = spawn(tmp_path, "ui", port, submit)
+    ui, port, submit = spawn(tmp_path, "ui")
     try:
         wait_http(f"http://127.0.0.1:{port}/healthz", ui)
         assert httpx.get(f"http://127.0.0.1:{port}/api/queue", timeout=5).json()["worker_age_s"] is None, (
             "a panel with no loops beside it must not claim one is beating"
         )
-        worker = spawn(tmp_path, "worker", port, submit)
+        worker, _, _ = spawn(tmp_path, "worker")
         try:
             # Every loop's beat is written by its own thread: waiting for the first one alone would
             # compare a count that is still on its way.
@@ -285,20 +431,17 @@ def wait_beats(db_path: Path, wanted: set[str], deadline: float = 40.0) -> set[s
 def test_the_worker_runs_the_loops_it_was_configured(tmp_path):
     """`ARMARIUM_SCRAPE_LOOPS`/`ARMARIUM_AGENT_LOOPS` are the loops that exist, and `--purpose` is
     the half of them this process takes. Nothing else about the process says so."""
-    port, submit = two_ports()
     db_path = tmp_path / "armarium.sqlite3"
-    both = spawn(tmp_path, "worker", port, submit, ARMARIUM_SCRAPE_LOOPS="1", ARMARIUM_AGENT_LOOPS="2")
+    both, _, _ = spawn(tmp_path, "worker", ARMARIUM_SCRAPE_LOOPS="1", ARMARIUM_AGENT_LOOPS="2")
     try:
         seen = wait_beats(db_path, {"scrape:1", "agent:1", "agent:2"})
         assert seen == {"scrape:1", "agent:1", "agent:2"}, seen
     finally:
         clean(*stop(both))
 
-    only = spawn(
+    only, _, _ = spawn(
         tmp_path,
         "worker",
-        port,
-        submit,
         extra=["--purpose", "agent"],
         ARMARIUM_SCRAPE_LOOPS="1",
         ARMARIUM_AGENT_LOOPS="1",
@@ -349,12 +492,111 @@ def wait_worker_heartbeat(url: str, proc: subprocess.Popen, deadline: float = 40
     raise AssertionError(f"{url} never reported a worker heartbeat")
 
 
+def test_spawn_preserves_an_explicit_port(tmp_path):
+    wanted = free_port()
+    proc, port, _ = spawn(tmp_path, "ui", wanted)
+    try:
+        assert port == wanted
+        wait_http(f"http://127.0.0.1:{port}/healthz", proc)
+    finally:
+        clean(*stop(proc))
+
+
+def test_spawn_never_allocates_the_explicit_submit_port(tmp_path, monkeypatch):
+    """With only `submit_port` given, the auto-allocated `port` must not land on it:
+    the initial allocation dedupes the way the retry path already did. A worker has no
+    listener, so the stubbed `free_port` sequence is enough to pin the branch."""
+    submit_port = free_port()
+    # Distinct from `submit_port` by construction: a hard-coded fallback could itself be
+    # the port `free_port()` just handed out, and the de-dup loop would never move on.
+    other_port = submit_port + 1 if submit_port < 65535 else submit_port - 1
+    calls = {"n": 0}
+
+    def colliding_then_free():
+        calls["n"] += 1
+        return submit_port if calls["n"] == 1 else other_port
+
+    monkeypatch.setattr(sys.modules[__name__], "free_port", colliding_then_free)
+    proc, port, got_submit = spawn(tmp_path, "worker", submit_port=submit_port)
+    try:
+        assert got_submit == submit_port
+        assert port == other_port and calls["n"] == 2, "the auto port landed on the explicit submit port"
+    finally:
+        clean(*stop(proc))
+
+
+def test_spawn_retries_when_a_neighbour_takes_the_auto_port(tmp_path, monkeypatch):
+    """The first auto-allocated submit port is held by a neighbour: the child dies on bind,
+    and spawn must give it a fresh port rather than report the neighbour's answer."""
+    hog_port = free_port()
+    real_two_ports = two_ports
+    calls = {"n": 0}
+
+    def first_taken_then_free():
+        calls["n"] += 1
+        return (free_port(), hog_port) if calls["n"] == 1 else real_two_ports()
+
+    monkeypatch.setattr(sys.modules[__name__], "two_ports", first_taken_then_free)
+    with socket.socket() as hog:
+        hog.bind(("127.0.0.1", hog_port))
+        hog.listen()
+        proc, _, submit = spawn(tmp_path, "submit")
+        try:
+            assert submit != hog_port and calls["n"] == 2, "spawn never retried on a taken port"
+            body = wait_machine(f"http://127.0.0.1:{submit}/machine/healthz", proc, "process-token")
+            assert body["ok"] is True
+        finally:
+            clean(*stop(proc))
+
+
+def test_spawn_retries_when_a_neighbour_answers_on_the_auto_port(tmp_path, monkeypatch):
+    """A neighbour that answers like the real listener: spawn must wait for the child's
+    own bind (or its death on bind), not accept the neighbour's answer."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Neighbour(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"ok": true, "queue": 0}'
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            del a
+
+    hog = ThreadingHTTPServer(("127.0.0.1", 0), Neighbour)
+    hog.daemon_threads = True
+    threading.Thread(target=partial(hog.serve_forever, poll_interval=0.01), daemon=True).start()
+    hog_port = hog.server_address[1]
+    real_two_ports = two_ports
+    calls = {"n": 0}
+
+    def first_taken_then_free():
+        calls["n"] += 1
+        return (free_port(), hog_port) if calls["n"] == 1 else real_two_ports()
+
+    monkeypatch.setattr(sys.modules[__name__], "two_ports", first_taken_then_free)
+    try:
+        proc, _, submit = spawn(tmp_path, "submit")
+        try:
+            assert submit != hog_port and calls["n"] == 2, "spawn accepted the neighbour's answer"
+            body = wait_machine(f"http://127.0.0.1:{submit}/machine/healthz", proc, "process-token")
+            assert body["ok"] is True
+        finally:
+            clean(*stop(proc))
+    finally:
+        hog.shutdown()
+        hog.server_close()
+
+
 def test_a_listener_that_cannot_bind_takes_the_process_down(tmp_path):
     port, submit = two_ports()
     with socket.socket() as hog:
         hog.bind(("127.0.0.1", submit))
         hog.listen()
-        proc = spawn(tmp_path, "submit", port, submit)
+        proc, _, _ = spawn(tmp_path, "submit", port, submit, retry_bind=False)
         code = proc.wait(timeout=40)
         out = drain(proc)
     assert code != 0, out
@@ -391,14 +633,12 @@ def test_a_slow_vm_call_does_not_stop_the_ui(tmp_path):
 
         do_GET = do_POST
 
-    vm_port = free_port()
-    vm = ThreadingHTTPServer(("127.0.0.2", vm_port), SlowVM)
+    vm = ThreadingHTTPServer(("127.0.0.2", 0), SlowVM)
     vm.daemon_threads = True
-    threading.Thread(target=vm.serve_forever, daemon=True).start()
+    threading.Thread(target=partial(vm.serve_forever, poll_interval=0.01), daemon=True).start()
+    vm_port = vm.server_address[1]
 
-    submit = free_port()
-    ui_port = free_port()
-    proc = spawn(tmp_path, "ui", ui_port, submit, ARMARIUM_VM_IP="127.0.0.2", ARMARIUM_GUEST_PORT=str(vm_port))
+    proc, ui_port, submit = spawn(tmp_path, "ui", ARMARIUM_VM_IP="127.0.0.2", ARMARIUM_GUEST_PORT=str(vm_port))
     try:
         wait_http(f"http://127.0.0.1:{ui_port}/healthz", proc)
         slow = threading.Thread(
@@ -436,8 +676,7 @@ def test_a_slow_vm_call_does_not_stop_the_ui(tmp_path):
 )
 def test_a_purpose_beside_the_listeners_is_refused(tmp_path, role, extra):
     """`--purpose` says which half of the queue *this worker* takes, and only a worker has one."""
-    port, submit = two_ports()
-    proc = spawn(tmp_path, role, port, submit, extra=extra)
+    proc, _, _ = spawn(tmp_path, role, extra=extra, retry_bind=False)
     out, err = proc.communicate(timeout=40)
     assert proc.returncode != 0, out + err
     assert "--purpose" in out + err, out + err

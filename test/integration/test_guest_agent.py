@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -29,7 +30,7 @@ def agent(site, tmp_path) -> Guest:
     guest = Guest(token="vm-token", proxy=None, state_dir=tmp_path / "guest-state", sleep=waits.append)
     guest.waits = waits
     server = guest_agent._Server(("127.0.0.1", 0), guest)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=partial(server.serve_forever, poll_interval=0.01), daemon=True).start()
     guest.port = server.server_address[1]
     yield guest
     server.shutdown()
@@ -307,7 +308,7 @@ def test_a_probe_that_needs_a_browser_the_box_lacks_is_a_503_not_a_dead_connecti
 def _standalone_guest(tmp_path, **over):
     guest = Guest(token="vm-token", proxy=None, state_dir=tmp_path / "state", **over)
     server = guest_agent._Server(("127.0.0.1", 0), guest)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=partial(server.serve_forever, poll_interval=0.01), daemon=True).start()
     guest.port = server.server_address[1]
     return guest, server
 

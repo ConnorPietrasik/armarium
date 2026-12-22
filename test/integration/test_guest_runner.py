@@ -8,6 +8,7 @@ import shutil
 import stat
 import threading
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -91,7 +92,7 @@ def guest(tmp_path, pi, config, recorded) -> Guest:
         pi_env_extra=FakePiEnv(),
     )
     server = guest_agent._Server(("127.0.0.1", 0), g)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=partial(server.serve_forever, poll_interval=0.01), daemon=True).start()
     g.port = server.server_address[1]
     g.apply_router("router.example.test", ["203.0.113.9"], 443, note="test")
     yield g

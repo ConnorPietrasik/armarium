@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import httpx
@@ -13,7 +14,7 @@ from app.llm import Provider
 from app.scrape_contract import collect_evidence
 from test.mocks.llm_server import DEFAULT_ANSWER, MOCK_KEY, MockRouter
 from test.mocks.site_server import BOOK_ID, DOWNLOAD_HOSTS, MockSite, SplitSite
-from test.mocks.synthetic_site import chapter_titles, pilot_like, split_like
+from test.mocks.synthetic_site import SYNTH_TITLE, chapter_titles, pilot_like, split_like
 from test.mocks.vm_stub import MockVM
 
 CHAPTER_URL = f"/read/{BOOK_ID}/2.html"
@@ -39,6 +40,25 @@ def fetch_url(site: MockSite, url: str, *, referer: str | None = None):
 
 
 # --- mock site ---------------------------------------------------------------
+
+
+def test_a_tweaked_site_does_not_leak_into_the_next_call():
+    """The generators are cached, so a handed-out site must be a copy the caller can
+    only change for itself: fields are frozen and `paths` is a fresh dict."""
+    first = pilot_like(book_id=BOOK_ID, chapters=3)
+    expected_paths = dict(first.paths)
+    assert expected_paths, "the fixture generated no pages to protect"
+    with pytest.raises(FrozenInstanceError):
+        first.title = "tweaked"
+    assert first.title == SYNTH_TITLE, "the frozen assignment took effect anyway"
+    first.paths.clear()
+    again = pilot_like(book_id=BOOK_ID, chapters=3)
+    assert again is not first and again.paths is not first.paths, "the cached site was handed out directly"
+    assert again.title == SYNTH_TITLE, "the tweak reached the cached site"
+    assert again.paths == expected_paths, "clearing the first site's paths emptied the cached one"
+    again.paths.clear()
+    third = pilot_like(book_id=BOOK_ID, chapters=3)
+    assert third.paths == expected_paths, "clearing a second copy reached the cache too"
 
 
 def test_the_split_site_serves_only_what_the_generator_wrote():

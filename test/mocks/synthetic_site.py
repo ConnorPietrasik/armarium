@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cache
 
 POOL = list(
     "文学研究生活世界时间人们问题自然信息方法部分结果基本特征水平方向机会作用形式内容结构发展关系制度感觉表现理论过程系统能力条件要求影响现象观念态度"
@@ -43,7 +44,7 @@ def chapter_paragraphs(chapter: int, count: int, seed: str) -> list[str]:
     return [paragraph(f"{seed}|{chapter}|{i}") for i in range(count)]
 
 
-@dataclass
+@dataclass(frozen=True)
 class SyntheticSite:
     """The bytes a site would serve, before anybody hosts them."""
 
@@ -83,6 +84,16 @@ INDEX_HEADERS = (
 
 
 def pilot_like(
+    *, book_id: str = "27965", host: str = "shape-a.example", chapters: int = 61, paras_per_chapter: int = 60, seed: str = "shape-a"
+) -> SyntheticSite:
+    # Generation is deterministic, so build once and hand out a copy: the dataclass is frozen and
+    # `paths` is a fresh dict, so a fixture that wants to tweak its site cannot leak into the next test.
+    cached = _pilot_like(book_id=book_id, host=host, chapters=chapters, paras_per_chapter=paras_per_chapter, seed=seed)
+    return replace(cached, paths=dict(cached.paths))
+
+
+@cache
+def _pilot_like(
     *,
     book_id: str = "27965",
     host: str = "shape-a.example",
@@ -178,6 +189,14 @@ def bid_of(book_id: str) -> str:
 
 
 def paginated_like(
+    *, book_id: str = "19_b/bkbsP", host: str = "shape-b.example", pages: int = 12, paras_per_page: int = 14, seed: str = "shape-b"
+) -> SyntheticSite:
+    cached = _paginated_like(book_id=book_id, host=host, pages=pages, paras_per_page=paras_per_page, seed=seed)
+    return replace(cached, paths=dict(cached.paths))
+
+
+@cache
+def _paginated_like(
     *,
     book_id: str = "19_b/bkbsP",
     host: str = "shape-b.example",
@@ -243,6 +262,20 @@ def paginated_like(
 
 
 def split_like(
+    *,
+    book_id: str = "4820913",
+    sid: str = "7714",
+    host: str = "shape-c.example",
+    chapters: int = 8,
+    seed: str = "shape-c",
+    unmarked: tuple[int, ...] = (7,),
+) -> SyntheticSite:
+    cached = _split_like(book_id=book_id, sid=sid, host=host, chapters=chapters, seed=seed, unmarked=unmarked)
+    return replace(cached, paths=dict(cached.paths))
+
+
+@cache
+def _split_like(
     *,
     book_id: str = "4820913",
     sid: str = "7714",
