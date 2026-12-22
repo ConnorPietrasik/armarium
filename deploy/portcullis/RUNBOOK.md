@@ -75,7 +75,7 @@ the list above:
   `build.context` and the interpolation `.env` relative to the project directory, which defaults to
   the directory holding the file. Under `deploy/` all three would need `../../`, and `.env` for
   interpolation is not overridable by flag.
-- The image carries the checkout and installs editable, because `app/api/ui.py` resolves `static/`
+- The image carries the checkout and puts it on `sys.path` via a `.pth` (deps are installed from `pyproject.toml` first, in their own layer), because `app/api/ui.py` resolves `static/`
   and `app/agent_config.py` resolves `agent-config/roles.json` from the source tree. A plain
   `pip install .` loses both silently.
 - Both host firewall rules for the app are gone. Docker DNATs a published port in `nat/PREROUTING`,

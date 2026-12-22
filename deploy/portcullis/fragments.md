@@ -211,19 +211,19 @@ if [[ "${ARMARIUM_UPDATE:-1}" == "1" ]]; then
     # detached auto-update tick hangs the run with no terminal to answer it in.
     sudo -v
     # Every root-executed script in the checkout passes managed_script_check, or the tail skips loudly:
-    # a writable path in the chain makes the root script replaceable. Armarium's list is its four deploy
+    # a writable path in the chain makes the root script replaceable. Armarium's list is its five deploy
     # scripts — update.sh, and the siblings it calls or that share its env contract.
     managed_ok=1
-    for s in update.sh sync.sh doctor.sh guest/build.sh; do
+    for s in update.sh deps_bucket.sh sync.sh doctor.sh guest/build.sh; do
       if ! managed_script_check "/opt/armarium-repo/deploy/$s"; then
         managed_ok=0
         break
       fi
     done
     if (( ! managed_ok )); then
-      warn "armarium: a managed script in /opt/armarium-repo/deploy (update/sync/doctor/guest-build.sh) failed the managed-script check — a writable path in the checkout chain is a replaceable root script (chmod go-w the offending path, never chown panel) — skipping its update"
+      warn "armarium: a managed script in /opt/armarium-repo/deploy (update/deps_bucket/sync/doctor/guest-build.sh) failed the managed-script check — a writable path in the checkout chain is a replaceable root script (chmod go-w the offending path, never chown panel) — skipping its update"
     else
-      info "armarium: rebuilding the app (deps float within pyproject.toml's ranges, recreate, fresh worker heartbeat; non-gating)"
+      info "armarium: rebuilding the app (deps re-resolve only on a pyproject edit or the ARMARIUM_DEPS_MAX_AGE_DAYS bucket rollover, recreate, fresh worker heartbeat; non-gating)"
       # No `UPDATE_DOCTOR` pass-through: unlike servitor's, `deploy/update.sh` always finishes with its own
       # doctor and has no switch to skip it. Its exit codes are distinct, and the tail says which one
       # happened: 0 updated and doctor green; 1 refused, agent runs in flight (nothing touched);

@@ -3,6 +3,14 @@ PIP := .venv/bin/pip
 VENV_STAMP := .venv/.stamp
 PY_BOOT := python3
 
+# Deps age floor (Servitor's IMAGE_MAX_AGE_DAYS shape): the deps layer re-resolves at most once
+# per this many days. `image` resolves ARMARIUM_DEPS_MAX_AGE_DAYS — command line > .env > shell
+# environment > 7 — and `update` forwards a command-line value to deploy/update.sh as
+# --deps-max-age; both pass the current epoch bucket (deploy/deps_bucket.sh, the one place
+# the value is validated and the bucket computed) as a build arg. `make -e` does not change
+# this: it only overrides makefile assignments, of which there are none for this variable, so
+# $(origin) reports "environment" either way and .env still beats the shell.
+
 ENV_FILE := $(if $(ARMARIUM_ENV_FILE),$(ARMARIUM_ENV_FILE),.env)
 ENV_LOAD := if [ -f $(ENV_FILE) ]; then while IFS= read -r line; do case "$$line" in [A-Za-z_]*) n=$${line%%=*}; v=$$(printf '%s' "$$line" | cut -s -d= -f2-); export "$$n=$$v" ;; esac; done < $(ENV_FILE); fi
 
@@ -66,7 +74,7 @@ sync:
 	@echo "nothing new is pushed unless the guest disagrees; 'make sync DRY=1' reports the difference only"
 
 update:
-	$(ENV_LOAD); ./deploy/update.sh $(if $(REF),--ref $(REF),)$(if $(DRY),--dry-run,)
+	$(ENV_LOAD); ./deploy/update.sh $(if $(REF),--ref $(REF),) $(if $(DRY),--dry-run,) $(if $(filter command line,$(origin ARMARIUM_DEPS_MAX_AGE_DAYS)),--deps-max-age $(ARMARIUM_DEPS_MAX_AGE_DAYS),)
 
 doctor:
 	@echo "the doctor is the deploy gate: green before a restart, and after every sync"
@@ -91,6 +99,14 @@ compose:
 	  echo "  generated ARMARIUM_EDGE_KEY: the container binds 0.0.0.0 and the app refuses a wildcard bind without it"; }
 
 image: compose
+	@case "$(origin ARMARIUM_DEPS_MAX_AGE_DAYS)" in \
+	  "command line") max_age="$(ARMARIUM_DEPS_MAX_AGE_DAYS)" ;; \
+	  *) $(ENV_LOAD); max_age="$${ARMARIUM_DEPS_MAX_AGE_DAYS:-7}" ;; \
+	esac; \
+	max_age=$${max_age%\"}; max_age=$${max_age#\"}; max_age=$${max_age%\'}; max_age=$${max_age#\'}; \
+	bucket=$$(./deploy/deps_bucket.sh "$$max_age") || exit 2; \
+	export ARMARIUM_DEPS_BUCKET="$$bucket"; \
+	echo "deps bucket $$ARMARIUM_DEPS_BUCKET (re-resolves every $$max_age days)"; \
 	docker compose build
 
 # Always builds first: the image is local-only (no registry), so an unbuilt tag cannot be pulled.

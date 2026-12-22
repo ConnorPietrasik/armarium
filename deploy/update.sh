@@ -17,15 +17,30 @@ fi
 # The host venv is still needed: this script reads the queue out of the database directly, and the
 # doctor it ends with runs from this checkout.
 PY="${PYTHON:-$REPO/.venv/bin/python}"
-DRY=0; REF=""; STACK_TOUCHED=0
+DRY=0; REF=""; STACK_TOUCHED=0; DEPS_MAX_AGE_ARG=""
 while [ $# -gt 0 ]; do case "$1" in
   --ref)
     if [ $# -lt 2 ] || [ -z "$2" ]; then echo "--ref needs a revision (try --ref <sha>)" >&2; exit 2; fi
     REF="$2"; shift 2;;
+  --deps-max-age)
+    if [ $# -lt 2 ] || [ -z "$2" ]; then echo "--deps-max-age needs a value (try --deps-max-age <positive integer>)" >&2; exit 2; fi
+    DEPS_MAX_AGE_ARG="$2"; shift 2;;
   --dry-run) DRY=1; shift;;
   --unit) echo "--unit is gone: the app is three compose services now, and 'docker compose up -d' recreates" \
     "whichever changed. Roll back with --ref <previous sha>." >&2; exit 2;;
-  *) echo "unknown argument: $1 (try --ref, --dry-run)" >&2; exit 2;; esac; done
+  *) echo "unknown argument: $1 (try --ref, --dry-run, --deps-max-age)" >&2; exit 2;; esac; done
+if [ "$DRY" = "0" ]; then
+  # Deps age floor (Servitor's IMAGE_MAX_AGE_DAYS, default 7): computed immediately after
+  # argument parsing, before the DB / in-flight / docker / --ref preflights, the precondition
+  # doctor and any git checkout, so a bad value is reported as itself and the helper still
+  # exists when --ref moves to a sha that predates it. Exported before the first build so a
+  # rollback rebuild gets the same bucket. --deps-max-age beats .env/shell; otherwise .env
+  # (loaded above) beats shell, then 7.
+  if [ -n "$DEPS_MAX_AGE_ARG" ]; then ARMARIUM_DEPS_MAX_AGE_DAYS="$DEPS_MAX_AGE_ARG"; else ARMARIUM_DEPS_MAX_AGE_DAYS="${ARMARIUM_DEPS_MAX_AGE_DAYS:-7}"; fi
+  if ! ARMARIUM_DEPS_BUCKET="$("$REPO/deploy/deps_bucket.sh" "$ARMARIUM_DEPS_MAX_AGE_DAYS")"; then exit 2; fi
+  export ARMARIUM_DEPS_BUCKET
+  echo "  deps bucket $ARMARIUM_DEPS_BUCKET (deps re-resolve every $ARMARIUM_DEPS_MAX_AGE_DAYS days, or on a pyproject edit)"
+fi
 [ -n "${ARMARIUM_DB:-}" ] || { echo "ARMARIUM_DB unset: refusing to update a box whose state this is not" >&2; exit 2; }
 [ -f "$ARMARIUM_DB" ] || { echo "$ARMARIUM_DB does not exist: the stack has never run here. Start it" \
   "(docker compose up -d armarium-worker) — it creates its own database, and this script must not do it as root" >&2; exit 2; }
@@ -241,7 +256,7 @@ echo "  checkout: $(git_at) ($(git_where))$DIRTY from $(git_remote)"
 # describes the code just checked out, and an operator who re-runs this with --ref lands on the old
 # image without editing anything.
 export ARMARIUM_IMAGE_TAG="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo dev)"
-say "docker compose build (deps float within pyproject.toml's declared ranges — see deploy/docker/Dockerfile)"
+say "docker compose build (deps float within pyproject.toml's ranges when the bucket rolls over or pyproject changes — see deploy/docker/Dockerfile)"
 if [ "$DRY" = "0" ]; then
   preserve_previous_image || { echo "could not preserve the previous image for rollback: aborting before the build" >&2; exit 2; }
   docker compose build || fail_update
@@ -259,7 +274,7 @@ if [ "$DRY" = "0" ]; then
   say "and that the queue loop reported a heartbeat"
   heartbeat_ok || fail_update
   echo "  worker heartbeat is fresh"
-  echo "  update done: $(git_at) ($(git_where)) is running, deps floated within pyproject.toml's ranges"
+  echo "  update done: $(git_at) ($(git_where)) is running (deps re-resolved if the bucket rolled over or pyproject changed)"
 fi
 say "doctor"
 if [ "$DRY" = "1" ]; then

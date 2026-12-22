@@ -11,12 +11,14 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent.parent
 UPDATE = REPO / "deploy" / "update.sh"
+DEPS_BUCKET = REPO / "deploy" / "deps_bucket.sh"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -44,9 +46,13 @@ case "$n" in 1) exit 0 ;; 2) exit 2 ;; *) exit 1 ;; esac
     raise ValueError(style)
 
 
-def _commit(repo: Path, *, message: str, doctor: str) -> str:
+def _commit(repo: Path, *, message: str, doctor: str, deps_bucket: bool = True) -> str:
     (repo / "deploy").mkdir(parents=True, exist_ok=True)
     shutil.copy(UPDATE, repo / "deploy" / "update.sh")
+    if deps_bucket:
+        shutil.copy(DEPS_BUCKET, repo / "deploy" / "deps_bucket.sh")
+    elif (repo / "deploy" / "deps_bucket.sh").exists():
+        (repo / "deploy" / "deps_bucket.sh").unlink()
     doctor_path = repo / "deploy" / "doctor.sh"
     doctor_path.write_text(doctor, encoding="utf-8")
     doctor_path.chmod(0o755)
@@ -61,6 +67,7 @@ def host(tmp_path: Path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     docker_log = tmp_path / "docker.log"
+    bucket_log = tmp_path / "deps-bucket.log"
     curl_log = tmp_path / "curl.log"
     docker_behaviour = tmp_path / "docker.behaviour"
     doctor_count = tmp_path / "doctor.count"
@@ -69,6 +76,7 @@ def host(tmp_path: Path):
     (bin_dir / "docker").write_text(
         f"""#!/usr/bin/env bash
 printf '%s\\n' "$*" >> {docker_log}
+if [ "$1" = compose ] && [ "$2" = build ]; then printf '%s\\n' "${{ARMARIUM_DEPS_BUCKET:-}}" >> {bucket_log}; fi
 if [ "$1" = compose ] && [ "$2" = build ] && [ "$(cat {docker_behaviour})" = build_fail ]; then
   exit 1
 fi
@@ -107,8 +115,10 @@ case "$input" in *agent_runs*) echo 0 ;; *) exit 0 ;; esac
         dirty: bool = False,
         queue_fails: bool = False,
         env_readonly: bool = False,
+        deps_max_age_env: str | None = None,
+        v1_deps_bucket: bool = True,
     ) -> dict:
-        v1 = _commit(repo, message="v1", doctor=_doctor_stub(v1_doctor, doctor_count))
+        v1 = _commit(repo, message="v1", doctor=_doctor_stub(v1_doctor, doctor_count), deps_bucket=v1_deps_bucket)
         v2 = _commit(repo, message="v2", doctor=_doctor_stub(v2_doctor, doctor_count))
         if dirty:
             (repo / "f").write_text("dirty\n", encoding="utf-8")
@@ -118,6 +128,8 @@ case "$input" in *agent_runs*) echo 0 ;; *) exit 0 ;; esac
             env += f"ARMARIUM_IMAGE_TAG={v1}\n"
         if with_port:
             env += "ARMARIUM_PORT=8790\n"
+        if deps_max_age_env is not None:
+            env += f"ARMARIUM_DEPS_MAX_AGE_DAYS={deps_max_age_env}\n"
         (repo / ".env").write_text(env, encoding="utf-8")
         if env_readonly:
             (repo / ".env").chmod(0o444)
@@ -127,16 +139,16 @@ case "$input" in *agent_runs*) echo 0 ;; *) exit 0 ;; esac
                 encoding="utf-8",
             )
         docker_behaviour.write_text("build_fail" if build_fails else "ok", encoding="utf-8")
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHON": str(bin_dir / "fakepy")}
+        # An ambient deps-age value would mask the .env/default behaviour under test.
+        env.pop("ARMARIUM_DEPS_MAX_AGE_DAYS", None)
+        env.pop("ARMARIUM_DEPS_BUCKET", None)
         proc = subprocess.run(
             ["bash", str(repo / "deploy" / "update.sh"), *args],
             capture_output=True,
             text=True,
             check=False,
-            env={
-                **os.environ,
-                "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                "PYTHON": str(bin_dir / "fakepy"),
-            },
+            env=env,
         )
         return {
             "proc": proc,
@@ -145,6 +157,7 @@ case "$input" in *agent_runs*) echo 0 ;; *) exit 0 ;; esac
             "v2": v2,
             "head": _git(repo, "rev-parse", "--short", "HEAD"),
             "docker": docker_log.read_text(encoding="utf-8").splitlines() if docker_log.is_file() else [],
+            "buckets": bucket_log.read_text(encoding="utf-8").splitlines() if bucket_log.is_file() else [],
             "curl": curl_log.read_text(encoding="utf-8").splitlines() if curl_log.is_file() else [],
             "doctor_calls": int(doctor_count.read_text(encoding="utf-8")) if doctor_count.is_file() else 0,
         }
@@ -260,4 +273,101 @@ def test_ref_to_an_unknown_revision_is_exit_2(host):
     out = host(v1_doctor="ok", v2_doctor="ok", args=("--ref", "nope"))
     assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
     assert out["head"] == out["v2"]
+    assert not out["docker"]
+
+
+def _bucket(days: int) -> int:
+    return int(time.time()) // (days * 86400)
+
+
+def test_deps_max_age_flag_beats_env_for_the_build_bucket(host):
+    """--deps-max-age (the `make update` command-line channel) wins over .env."""
+    before = _bucket(14)
+    out = host(
+        v1_doctor="ok",
+        v2_doctor="ok",
+        args=("--deps-max-age", "14"),
+        deps_max_age_env="7",
+    )
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["buckets"] and int(out["buckets"][0]) in {before, _bucket(14)}
+    assert int(out["buckets"][0]) != _bucket(7)
+
+
+def test_deps_max_age_defaults_to_env_for_the_build_bucket(host):
+    """A non-default .env value must win over the hardcoded 7, or this test proves nothing."""
+    before = _bucket(14)
+    out = host(v1_doctor="ok", v2_doctor="ok", deps_max_age_env="14")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["buckets"] and int(out["buckets"][0]) in {before, _bucket(14)}
+    assert int(out["buckets"][0]) != _bucket(7)
+
+
+def test_deps_max_age_without_a_value_is_exit_2(host):
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--deps-max-age",))
+    assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
+    assert "--deps-max-age needs a value" in out["proc"].stderr
+    assert not out["docker"]
+
+
+def test_invalid_deps_max_age_is_exit_2_before_any_build(host):
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--deps-max-age", "+7"))
+    assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
+    assert "must be a positive integer" in out["proc"].stderr
+    assert not out["docker"]
+    assert out["head"] == out["v2"]
+    assert out["doctor_calls"] == 0, "the deps age is validated before the precondition doctor runs"
+
+
+def test_invalid_deps_max_age_is_not_masked_by_a_failing_precondition(host):
+    """A bad --deps-max-age is exit 2, not the precondition doctor's exit 6."""
+    out = host(v1_doctor="fail", v2_doctor="ok", args=("--deps-max-age", "bogus"))
+    assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
+    assert "must be a positive integer" in out["proc"].stderr
+    assert out["doctor_calls"] == 0
+    assert not out["docker"]
+
+
+def test_invalid_deps_max_age_is_not_masked_by_an_unreadable_queue(host):
+    """The deps age is validated before the DB/in-flight preflight, not after it."""
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--deps-max-age", "bogus"), queue_fails=True)
+    assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
+    assert "must be a positive integer" in out["proc"].stderr
+    assert "cannot read agent_runs" not in out["proc"].stderr
+    assert out["doctor_calls"] == 0
+    assert not out["docker"]
+
+
+def test_invalid_deps_max_age_is_not_masked_by_a_bad_ref(host):
+    """A bad --ref must not hide a bad --deps-max-age (nor the other way round)."""
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--ref", "no-such-sha", "--deps-max-age", "bogus"))
+    assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
+    assert "must be a positive integer" in out["proc"].stderr
+    assert "is not a commit" not in out["proc"].stderr
+    assert not out["docker"]
+
+
+def test_ref_to_a_sha_without_deps_bucket_still_builds(host):
+    """The bucket is computed from the executing checkout, before the --ref checkout, so a
+    rollback to a sha that predates deps_bucket.sh still builds."""
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--ref", "HEAD~1"), v1_deps_bucket=False)
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["head"] == out["v1"]
+    assert out["buckets"], "no build ran"
+    assert int(out["buckets"][0]) in {_bucket(7), int(time.time()) // (7 * 86400)}
+
+
+def test_unknown_argument_is_not_masked_by_a_bad_deps_age(host):
+    """Argument errors are reported as themselves, not as a deps-age error."""
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--bogus",), deps_max_age_env="bogus")
+    assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
+    assert "unknown argument: --bogus" in out["proc"].stderr
+    assert "must be a positive integer" not in out["proc"].stderr
+    assert not out["docker"]
+
+
+def test_dry_run_does_not_validate_the_deps_age(host):
+    """--dry-run builds nothing, so a bad ARMARIUM_DEPS_MAX_AGE_DAYS cannot fail it."""
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--dry-run",), deps_max_age_env="bogus")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
     assert not out["docker"]

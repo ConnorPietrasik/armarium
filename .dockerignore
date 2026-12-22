@@ -1,6 +1,6 @@
 # The build context is the repository root, so this file lives at the root: that is the only place
 # docker reads it from, and the image needs app/, adapters/, static/ and agent-config/ (see
-# deploy/docker/Dockerfile — the checkout ships in the image and is installed editable).
+# deploy/docker/Dockerfile — the checkout ships in the image, on a .pth, after a deps-only layer).
 #
 # The two that matter most:
 #   deploy/guest/images  gigabytes of qcow2/vmlinuz/initramfs. They are build output of `make guest`

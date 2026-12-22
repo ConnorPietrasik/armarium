@@ -84,6 +84,13 @@ services:
     build:
       context: .
       dockerfile: deploy/docker/Dockerfile
+      args:
+        # Deps age floor: Makefile / deploy/update.sh set this to the current
+        # ARMARIUM_DEPS_MAX_AGE_DAYS bucket; a new bucket busts the deps layer (and the code
+        # layers after it, which fetch nothing). Unset reaches the Dockerfile, which refuses the
+        # build — so a direct `docker compose build` fails loudly instead of keying the deps
+        # layer to an empty bucket; build via `make image` or `deploy/update.sh`.
+        ARMARIUM_DEPS_BUCKET: ${ARMARIUM_DEPS_BUCKET:-}
     ports:
       # Loopback only. Traefik reaches this container over `edge` by name and needs no published
       # port; this one exists for the host-side doctor's edge probe, deploy/update.sh's /healthz
