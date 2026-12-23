@@ -13,7 +13,6 @@ from app.text.numerals import parse_chapter_title
 WORD_FLOOR_RATIO = 0.35
 WORD_CEIL_RATIO = 3.0
 MIN_WORDS = 60
-NAME_COVERAGE_FLOOR = 0.15
 WATERMARK_SPIKE_RATIO = 3.0
 
 PARK = "park"
@@ -97,22 +96,6 @@ def check_identity(expected: dict, got: dict) -> list[Anomaly]:
     return out
 
 
-def check_name_coverage(text: str, terms: Sequence[str]) -> list[Anomaly]:
-    names = [t for t in terms if t]
-    if len(names) < 6:
-        return []
-    present = sum(1 for t in names if t in text)
-    ratio = present / len(names)
-    if ratio < NAME_COVERAGE_FLOOR:
-        return [
-            Anomaly(
-                "name_set_diverged",
-                f"only {present}/{len(names)} known names appear ({ratio:.0%}) — different novel or wrong chapter?",
-            )
-        ]
-    return []
-
-
 def check_watermarks(text: str, baseline: float) -> list[Anomaly]:
     hits = len(watermark_hits(text))
     if baseline and hits > max(4, baseline * WATERMARK_SPIKE_RATIO):
@@ -128,14 +111,12 @@ def check_chapter(
     chapter_id: int,
     history: Sequence[int] = (),
     others: list[tuple[int, str]] | None = None,
-    known_names: Sequence[str] = (),
     watermark_baseline: float = 0.0,
 ) -> list[Anomaly]:
     return [
         *check_word_count(word_count, history),
         *check_markers(text),
         *check_duplicates(content_hash, chapter_id, others or []),
-        *check_name_coverage(text, known_names),
         *check_watermarks(text, watermark_baseline),
     ]
 

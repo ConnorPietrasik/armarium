@@ -423,7 +423,7 @@ metadata.
 `app/pipeline/anomaly.py` checks what a fetch came back as: word-count
 drift against history, injected markers, duplicate content hashes,
 out-of-order chapter numbers, identity mismatch against the probed
-novel, name coverage, and watermark density. When something looks off
+novel, and watermark density. When something looks off
 the chapter is parked (`rejected`) and the novel flagged, for a human.
 
 ## Accuracy over readability — contract

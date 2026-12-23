@@ -9,19 +9,9 @@ from typing import Any
 
 from app import jobs, metadata, repo
 from app.db import DB
-from app.library import index as lib_index
 from app.pipeline import anomaly
 from app.store import Store
 from app.text.normalize import word_count
-
-
-def known_names(db: DB, novel_id: int) -> list[str]:
-    """Every name the library already owns for this novel, terms and aliases together."""
-    names: list[str] = []
-    for row in lib_index.rows(db, novel_id):
-        names.append(str(row.get("term") or "").strip())
-        names += [a.strip() for a in str(row.get("aliases_json") or "").split(",") if a.strip()]
-    return [n for n in names if n]
 
 
 class IngestError(ValueError):
@@ -187,7 +177,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             chapter_id=chapter_id,
             history=history,
             others=others,
-            known_names=known_names(db, novel_id),
         )
         if found:
             anomaly.park(db, chapter_id, novel_id, found)

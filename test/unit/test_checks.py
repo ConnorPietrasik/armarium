@@ -93,11 +93,29 @@ def test_clear_forgets_only_what_anomaly_wrote(db):
     assert "missing_numbers" in logged, "and it is still in the log the UI reads"
 
 
-def test_diverging_name_set_flags_a_wrong_chapter():
-    names = [f"名字{i}" for i in range(10)]
-    assert anomaly.check_name_coverage("完全无关的内容", names)[0].kind == "name_set_diverged"
-    assert anomaly.check_name_coverage("名字0 名字1 名字2 名字3 名字4", names) == []
-    assert anomaly.check_name_coverage("什么都没有", ["甲", "乙"]) == [], "too early to judge"
+def test_ingest_does_not_park_a_chapter_that_mentions_only_some_known_names(db, store, novel):
+    # The cast is cumulative; a chapter features whoever is in it, not the whole cast.
+    from app import jobs, repo
+    from app.ingest import ScrapePayload
+    from app.ingest import apply as ingest_apply
+    from app.library import index as lib_index
+    from app.library.entries import Entry
+
+    for i in range(10):
+        entry = Entry(term=f"名字{i}")
+        lib_index.sync(db, novel, entry, digest="0" * 64, path=entry.slug + ".md")
+    # Only 名字0 appears: 1 of 10 known names, below the old coverage floor.
+    text = "名字0走进山里，看见一条小河，坐在石头上休息。" * 12
+    out = ingest_apply(
+        db,
+        store,
+        ScrapePayload(novel_id=novel, chapters=[{"number": 1, "title": "第1章", "url": "u1", "text": text}]),
+    )
+    assert out["parked"] == 0 and out["anomalies"] == []
+    chapter_id = repo.chapters_in_order(db, novel)[0]["id"]
+    assert repo.get_chapter(db, chapter_id)["state"] == "extracted"
+    assert any(j["type"] == "translate" and j["chapter_id"] == chapter_id for j in jobs.queue(db, 10))
+    assert repo.get_novel(db, novel)["error"] is None
 
 
 def test_watermark_spike_says_the_cleaning_rules_are_stale():
