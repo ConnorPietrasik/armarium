@@ -7,7 +7,7 @@ import binascii
 from dataclasses import dataclass, field
 from typing import Any
 
-from app import jobs, repo
+from app import jobs, metadata, repo
 from app.db import DB
 from app.library import index as lib_index
 from app.pipeline import anomaly
@@ -205,22 +205,6 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
     if payload.pacing:
         db.event("pacing", f"{payload.pacing}", novel_id=novel_id)
 
-    counts = jobs.counts(db)
-    pending = counts.get("ready", 0) + counts.get("running", 0)
-    rows = db.conn.execute("select state, count(*) n from chapters where novel_id = ? group by state", (novel_id,)).fetchall()
-    by_state = {str(r["state"]): int(r["n"]) for r in rows}
-    total = sum(by_state.values())
-    done = by_state.get("final", 0) + by_state.get("rejected", 0)
-    state = "up-to-date" if total and pending == 0 and done == total else "translating"
-    repo.set_novel_state(
-        db,
-        novel_id,
-        state,
-        progress=f"{total} chapters stored, {done} done, {pending} queued" + (f", {parked} parked" if parked else ""),
-    )
-    if not anomalies_seen:
-        anomaly.clear(db, novel_id)
-
     db.write("update novels set last_poll = ? where id = ?", (repo.now(), novel_id))
     db.event(
         "scrape",
@@ -258,6 +242,36 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
             novel_id=novel_id,
         )
 
+    metadata.enqueue_metadata(db, novel_id)
+
+    # State is read only once every enqueue above has landed: a novel with a
+    # metadata job (or a follow-up scrape) still waiting is not up-to-date.
+    # Pending is this novel's own ready jobs, plus claimed jobs of other
+    # types — another novel's queue is not this novel's business, and a
+    # claimed translate/metadata job is still in flight. A claimed scrape or
+    # poll is excluded: it is the dispatch that produced this submission, so
+    # its result is already in the chapters and follow-ups above, and counting
+    # it would keep every live ingest from ever reaching up-to-date.
+    counts = jobs.counts(db)
+    pending = int(
+        db.conn.execute(
+            "select count(*) n from jobs where novel_id = ? and (state = 'ready' or (state = 'claimed' and type not in ('scrape', 'poll')))",
+            (novel_id,),
+        ).fetchone()["n"]
+    )
+    rows = db.conn.execute("select state, count(*) n from chapters where novel_id = ? group by state", (novel_id,)).fetchall()
+    by_state = {str(r["state"]): int(r["n"]) for r in rows}
+    total = sum(by_state.values())
+    done = by_state.get("final", 0) + by_state.get("rejected", 0)
+    state = "up-to-date" if total and pending == 0 and done == total else "translating"
+    repo.set_novel_state(
+        db,
+        novel_id,
+        state,
+        progress=f"{total} chapters stored, {done} done, {pending} queued" + (f", {parked} parked" if parked else ""),
+    )
+    if not anomalies_seen:
+        anomaly.clear(db, novel_id)
     return {
         "novel_id": novel_id,
         "chapters_new": created,
@@ -266,7 +280,7 @@ def apply(db: DB, store: Store, payload: ScrapePayload) -> dict:
         "parked": parked,
         "anomalies": anomalies_seen,
         "bulk_sha256": bulk_digest,
-        "queue": jobs.counts(db),
+        "queue": counts,
     }
 
 

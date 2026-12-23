@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import sqlite3
 import threading
 import time
 from zoneinfo import ZoneInfo
@@ -359,6 +360,30 @@ def test_a_write_from_another_thread_waits_rather_than_joining_the_transaction(d
     assert after == 1, "waiting for the lock is not allowed to lose the write"
 
 
+def test_a_nested_transaction_is_a_savepoint(db):
+    with db.write_transaction():
+        db.event("outer", "kept")
+        try:
+            with db.write_transaction():
+                db.event("inner", "rolled back")
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        db.event("after", "kept")
+    types = [r["type"] for r in db.conn.execute("select type from events order by id")]
+    assert types == ["outer", "after"], "an inner failure rolls back the inner writes only"
+    with db.write_transaction(), db.write_transaction():
+        db.event("inner", "committed")
+    assert db.conn.execute("select count(*) c from events where type = 'inner'").fetchone()["c"] == 1
+
+
+def test_a_failed_begin_leaves_no_transaction_bookkeeping(db):
+    db.close()
+    with pytest.raises(sqlite3.ProgrammingError), db.transaction():
+        pass
+    assert db.txn_owner is None and db.txn_depth == 0, "a failed BEGIN must not leave the thread believing it owns a transaction"
+
+
 def test_the_site_ledger_counts_asks_and_says_what_is_due(db):
     """The pace bound is a number in a setting; this is the arithmetic that turns it into a wait."""
     assert repo.site_host("https://User@shape-b.example:443/gl/19_b/bkbsP.html?x=1") == "shape-b.example"
@@ -510,7 +535,7 @@ def test_the_sweep_retires_the_asks_and_nothing_the_chapters_owed(db):
     a chapter ends up translated a second time — ninety days of age is no reason to forget them.
     """
     at = repo.now() - 90 * 86400
-    for type_ in ("poll", "scrape"):
+    for type_ in ("poll", "scrape", "metadata"):
         _job_at(db, type_, "done", at=at)
     for type_ in ("translate", "library", "review", "fix", "adapter_draft", "adapter_review"):
         _job_at(db, type_, "done", at=at)
@@ -524,15 +549,15 @@ def test_the_sweep_retires_the_asks_and_nothing_the_chapters_owed(db):
 
     counts = db.prune_history(ts=repo.now())
 
-    assert counts == {"events": 0, "jobs": 2}, counts
+    # The three ask types go in every terminal state; live work (ready/claimed)
+    # and the shelf-sized types stay, however old.
+    assert counts == {"events": 0, "jobs": 5}, counts
     assert [(r["type"], r["state"]) for r in db.conn.execute("select type, state from jobs order by type, state")] == [
         ("adapter_draft", "done"),
         ("adapter_review", "done"),
         ("fix", "done"),
         ("library", "done"),
         ("poll", "claimed"),
-        ("poll", "failed"),
-        ("poll", "parked"),
         ("poll", "ready"),
         ("review", "done"),
         ("translate", "done"),
@@ -540,6 +565,18 @@ def test_the_sweep_retires_the_asks_and_nothing_the_chapters_owed(db):
     assert {r["job_id"] for r in db.conn.execute("select job_id from agent_runs")} == {"came-back", "still-working"}, (
         "the run row is the only index into the evidence the guest left, and `_review_number` counts these"
     )
+
+
+def test_the_sweep_keeps_an_archived_hold(db):
+    """An archive park is a reversible hold, not a dead row: un-archiving requeues exactly it."""
+    at = repo.now() - 90 * 86400
+    db.write(
+        "insert into jobs(type, payload_json, state, last_error, created_at, finished_at) values('poll','{}','parked',?, ?, ?)",
+        ("archived: novel 1 is archived: un-archive it to run this", at, at),
+    )
+    _job_at(db, "poll", "parked", at=at)
+    assert db.prune_history(ts=repo.now())["jobs"] == 1, "only the plain parked ask goes"
+    assert db.conn.execute("select last_error from jobs").fetchone()[0].startswith("archived:")
 
 
 def test_the_cap_reaches_only_the_types_the_sweep_owns(db):

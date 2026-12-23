@@ -57,7 +57,7 @@ def test_scrape_then_translate_reaches_final(db, store, worker, site, router):
 
     done = worker.tick(max_jobs=1)
     assert done and "61" in done[0][1]
-    assert jobs.counts(db)["ready"] == 61
+    assert jobs.counts(db)["ready"] == 62, "61 chapter translations plus one metadata job"
 
     worker.tick(max_jobs=6)
     chapters = repo.chapters_in_order(db, novel_id)
@@ -134,7 +134,8 @@ def test_a_paywall_cut_bulk_is_parked_not_translated(db, store, worker, site, ro
     worker.tick(max_jobs=1)
     states = [c["state"] for c in repo.chapters_in_order(db, novel_id)]
     assert "rejected" in states
-    assert jobs.counts(db).get("ready", 0) < len(states), "parked chapters queue nothing"
+    queued = [j for j in jobs.queue(db, 200) if j["state"] == "ready" and j["type"] == "translate"]
+    assert len(queued) < len(states), "parked chapters queue nothing (the one extra ready job is metadata)"
     novel = repo.get_novel(db, novel_id)
     assert "anomaly" in (novel["error"] or "")
 
@@ -157,7 +158,7 @@ def test_resume_after_a_block_requeues_the_parked_work(db, store, worker, site, 
     vm.faults["fail_scrape"] = None
     assert jobs.requeue_failed(db, novel_id=novel_id) == 1
     worker.tick(max_jobs=1)
-    assert jobs.counts(db)["ready"] == 61
+    assert jobs.counts(db)["ready"] == 62, "61 chapter translations plus one metadata job"
     assert repo.get_novel(db, novel_id)["state"] == "translating", "a successful dispatch clears the block"
 
 
@@ -220,7 +221,9 @@ def test_a_restart_resumes_where_it_stopped(db, store, worker, site):
     assert len(first_done) == 2
 
     again = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, purpose="agent")
-    again.tick(max_jobs=4)
+    # Five, not four: the agent half claims the metadata job first (it is quick),
+    # so four more ticks are needed for the same chapter progress as before.
+    again.tick(max_jobs=5)
     second_done = [c["id"] for c in repo.chapters_in_order(db, novel_id) if c["state"] == "final"]
     assert set(first_done) < set(second_done)
     assert again.tick(max_jobs=1) == [] or True

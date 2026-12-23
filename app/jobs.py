@@ -19,10 +19,14 @@ TYPES = (
     "fix",
     "library",
     "poll",
+    "metadata",
     "adapter_draft",
     "adapter_review",
 )
 READING_PRIORITY = 0
+# Metadata is quick — one model call per chunk, no guest run — so it goes before
+# ordinary chapter work, but behind the chapter the reader is on.
+METADATA_PRIORITY = 1
 DEFAULT_PRIORITY = 5
 AHEAD_OF_READER = 3
 ARCHIVED_PREFIX = "archived:"
@@ -115,6 +119,14 @@ def claim(
     if window and window_blocks(window, ts if ts is not None else now()):
         return None
     where = "j.state = 'ready' and (j.not_before is null or j.not_before <= ?)"
+    # A metadata follow-up queued behind a claimed run is not claimable until
+    # that run finishes: two loops must not translate the same novel at once.
+    where += (
+        " and not (j.type = 'metadata' and exists ("
+        "select 1 from jobs sibling where sibling.type = 'metadata' "
+        "and sibling.novel_id = j.novel_id and sibling.chapter_id is null "
+        "and sibling.state = 'claimed' and sibling.id <> j.id))"
+    )
     args: list = [now() if ts is None else ts]
     if types:
         where += " and type in (" + ",".join("?" for _ in types) + ")"
@@ -273,15 +285,37 @@ def _hm(s: str) -> int:
     return int(h) * 60 + int(m)
 
 
+def is_hm(value) -> bool:
+    """A real `HH:MM` clock time: the only shape a run-window bound may take."""
+    if not isinstance(value, str):
+        return False
+    parts = value.split(":")
+    if len(parts) != 2:
+        return False
+    try:
+        h, m = int(parts[0]), int(parts[1])
+    except ValueError:
+        return False
+    return 0 <= h <= 23 and 0 <= m <= 59
+
+
 def window_blocks(window: dict, ts: float) -> bool:
     """True when the clock is outside [start, end) — a window that crosses midnight works.
 
     The provider's, for agent work only: it says when the router will serve, and a novel site has no
-    opinion about it. Scraping is bounded by `app.quiet.QuietWindow` instead.
+    opinion about it. Scraping is bounded by `app.quiet.QuietWindow` instead. A window that is
+    present but malformed blocks rather than raising or dispatching outside it: the settings are
+    the operator's to fix, and deferring is what a bad bound is for.
     """
+    if not isinstance(window, dict):
+        return True
     start, end = window.get("start"), window.get("end")
-    if not start or not end:
+    if not start and not end:
         return False
+    if not start or not end:
+        return True
+    if not is_hm(start) or not is_hm(end):
+        return True
     lt = datetime.fromtimestamp(ts)
     minutes = lt.hour * 60 + lt.minute
     lo, hi = _hm(start), _hm(end)

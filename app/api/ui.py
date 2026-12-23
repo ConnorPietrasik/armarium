@@ -16,7 +16,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from adapters.registry import sha256
-from app import adapter_loop, adapters_runtime, jobs, purge, repo, scrape_contract
+from app import adapter_loop, adapters_runtime, jobs, metadata, purge, repo, scrape_contract
 from app import worker as worker_mod
 from app.api.bodies import (
     ArchiveBody,
@@ -286,15 +286,21 @@ def create_ui_app(
         """The shelf: every novel, newest first, each with its progress counts and the badge the reader reads."""
         want = str(archived or "").strip().lower() in ("1", "true", "yes", "only")
         rows = db.conn.execute("select * from novels where archived = ? order by id desc", (1 if want else 0,)).fetchall()
-        return [
-            {
-                **dict(r),
-                "progress": repo.novel_progress(db, int(r["id"])),
-                "new_chapters": repo.new_chapters(db, int(r["id"])),
-                "alert": anomaly.classify(r["error"]),
-            }
-            for r in rows
-        ]
+        out = []
+        for r in rows:
+            translated = metadata.stored_novel_metadata(db, r)
+            out.append(
+                {
+                    **dict(r),
+                    "title_en": translated.get("title"),
+                    "author_en": translated.get("author"),
+                    "synopsis_en": translated.get("synopsis"),
+                    "progress": repo.novel_progress(db, int(r["id"])),
+                    "new_chapters": repo.new_chapters(db, int(r["id"])),
+                    "alert": anomaly.classify(r["error"]),
+                }
+            )
+        return out
 
     @app.get("/api/novels/{novel_id}", **responds(Novel, refuses=(404,)))
     async def novel(novel_id: int):
@@ -302,9 +308,15 @@ def create_ui_app(
         row = repo.get_novel(db, novel_id)
         if row is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
-        chapters = [dict(c) for c in repo.chapters_in_order(db, novel_id)]
+        translated = metadata.stored_novel_metadata(db, row)
+        chapters_in_order = repo.chapters_in_order(db, novel_id)
+        chapter_titles = metadata.stored_chapter_metadata(db, novel_id, chapters_in_order)
+        chapters = [{**dict(c), "title_en": chapter_titles.get(int(c["id"]))} for c in chapters_in_order]
         return {
             **dict(row),
+            "title_en": translated.get("title"),
+            "author_en": translated.get("author"),
+            "synopsis_en": translated.get("synopsis"),
             "progress": repo.novel_progress(db, novel_id),
             "alert": anomaly.classify(row["error"]),
             "chapters": chapters,
@@ -383,6 +395,7 @@ def create_ui_app(
                     url=c.get("url"),
                     kind=c.get("kind") or "chapter",
                 )
+            metadata.enqueue_metadata(db, novel_id)
             if had_chapters:
                 db.event("scrape", f"{url}: already has chapters, so no bulk scrape was queued", novel_id)
             else:
@@ -478,7 +491,10 @@ def create_ui_app(
         if row is None:
             return JSONResponse({"error": "no such chapter"}, status_code=404)
         rev = repo.get_revision(db, int(row["current_revision"])) if row["current_revision"] else None
-        out = dict(row) | {"revision": dict(rev) if rev else None}
+        out = dict(row) | {
+            "revision": dict(rev) if rev else None,
+            "title_en": metadata.stored_chapter_title(db, int(row["novel_id"]), row),
+        }
         tid = row["current_translation"]
         if tid:
             t = repo.get_translation(db, int(tid))
@@ -629,6 +645,18 @@ def create_ui_app(
         n = jobs.requeue_failed(db, novel_id=novel_id)
         db.event("resume", f"re-queued {n} job(s)", novel_id=novel_id)
         return {"ok": True, "requeued": n}
+
+    @app.post("/api/novels/{novel_id}/metadata/redo", **responds(Ok, refuses=(404, 409)))
+    async def redo_metadata(novel_id: int):
+        """Force a metadata retranslation: every field, stored translations ignored."""
+        novel = repo.get_novel(db, novel_id)
+        if novel is None:
+            return JSONResponse({"error": "no such novel"}, status_code=404)
+        if novel["archived"]:
+            return JSONResponse({"error": "novel is archived: un-archive it to run work for it"}, status_code=409)
+        metadata.enqueue_metadata(db, novel_id, force=True)
+        db.event("metadata", "metadata retranslation queued by the operator", novel_id)
+        return {"ok": True}
 
     @app.post(
         "/api/novels/{novel_id}/archive",

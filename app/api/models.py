@@ -140,6 +140,8 @@ class ChapterRow(Payload):
     number: int | None
     kind: str
     title: str | None
+    #: translated title, or null until the metadata job has run
+    title_en: str | None
     state: str
     failure_reason: str | None
     current_translation: int | None
@@ -169,6 +171,10 @@ class NovelRow(Payload):
     title: str | None
     author: str | None
     synopsis: str | None
+    #: translated title/author/synopsis, or null until the metadata job has run
+    title_en: str | None
+    author_en: str | None
+    synopsis_en: str | None
     #: the site's own words — 已完结 / 连载中
     status: str | None
     #: derived: a completed novel is scraped once and never polled again
@@ -178,6 +184,8 @@ class NovelRow(Payload):
     progress: Progress
     created_at: float
     last_poll: float | None
+    #: bitmask of source fields a poll probe has recorded — title 1, author 2, synopsis 4 (ingest stamps `last_poll` too)
+    poll_meta_recorded: int
     error: str | None
     source_lang: str
     target_lang: str
@@ -392,6 +400,8 @@ class Chapter(Payload):
     number: int | None
     kind: str
     title: str | None
+    #: translated title, or null until the metadata job has run
+    title_en: str | None
     state: str
     failure_reason: str | None
     current_translation: int | None
@@ -651,7 +661,7 @@ class CastRenamed(Payload):
 
 class Job(Payload):
     """One queued job. `type`: scrape, translate, review, fix, library, poll,
-    adapter_draft, adapter_review. `state`: ready, claimed, done, failed, parked.
+    metadata, adapter_draft, adapter_review. `state`: ready, claimed, done, failed, parked.
     `priority` is lower-first and 0 is the novel being read right now; `payload`
     is the JSON column parsed; `chapter_number`/`chapter_state` are the joined
     chapter."""

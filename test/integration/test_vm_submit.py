@@ -67,8 +67,10 @@ def test_scrape_submission_lands_as_chapters_and_queued_work(db, store, vm, vm_c
     assert [c["number"] for c in chapters[:5]] == [1, 2, 3, 4, 5]
     assert all(c["current_revision"] for c in chapters)
     assert all(c["state"] == "extracted" for c in chapters)
-    assert jobs.counts(db)["ready"] == 61, "translation work is queued, in reading order"
-    assert [j["chapter_id"] for j in jobs.queue(db, 3)] == [c["id"] for c in chapters[:3]]
+    assert jobs.counts(db)["ready"] == 62, "61 chapter translations plus one metadata job"
+    first = jobs.queue(db, 3)
+    assert first[0]["type"] == "metadata" and first[0]["chapter_id"] is None, "metadata goes first: it is quick"
+    assert [j["chapter_id"] for j in first[1:]] == [c["id"] for c in chapters[:2]], "then the chapters, in reading order"
 
     rev = repo.get_revision(db, int(chapters[0]["current_revision"]))
     assert rev["raw_html_path"] and rev["extracted_text_path"]
@@ -76,7 +78,7 @@ def test_scrape_submission_lands_as_chapters_and_queued_work(db, store, vm, vm_c
     assert len(store.read_bytes(rev["raw_html_path"], gzipped=True)) > 10_000
     novel = repo.get_novel(db, novel_id)
     assert novel["state"] == "translating", "the scrape is done, the pipeline is in flight"
-    assert novel["progress"] == "61 chapters stored, 0 done, 61 queued"
+    assert novel["progress"] == "61 chapters stored, 0 done, 62 queued", "the metadata job counts too"
     assert novel["last_poll"]
 
 

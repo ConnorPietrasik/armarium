@@ -1351,6 +1351,89 @@
         }
       }
     },
+    "/api/novels/{novel_id}/metadata/redo": {
+      "post": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "Force a metadata retranslation: every field, stored translations ignored.",
+        "description": "Force a metadata retranslation: every field, stored translations ignored.",
+        "operationId": "redo_metadata_api_novels__novel_id__metadata_redo_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ok"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The state refuses this act: a site whose adapter is out of service, a novel still on the shelf, an edit that would rename a decided name, a name another entry already owns.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/novels/{novel_id}/archive": {
       "post": {
         "tags": [
@@ -3623,6 +3706,17 @@
             ],
             "title": "Title"
           },
+          "title_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title En"
+          },
           "state": {
             "type": "string",
             "title": "State"
@@ -3757,6 +3851,7 @@
           "number",
           "kind",
           "title",
+          "title_en",
           "state",
           "failure_reason",
           "current_translation",
@@ -3884,6 +3979,17 @@
             ],
             "title": "Title"
           },
+          "title_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title En"
+          },
           "state": {
             "type": "string",
             "title": "State"
@@ -3974,6 +4080,7 @@
           "number",
           "kind",
           "title",
+          "title_en",
           "state",
           "failure_reason",
           "current_translation",
@@ -4470,7 +4577,7 @@
           "payload"
         ],
         "title": "Job",
-        "description": "One queued job. `type`: scrape, translate, review, fix, library, poll,\nadapter_draft, adapter_review. `state`: ready, claimed, done, failed, parked.\n`priority` is lower-first and 0 is the novel being read right now; `payload`\nis the JSON column parsed; `chapter_number`/`chapter_state` are the joined\nchapter."
+        "description": "One queued job. `type`: scrape, translate, review, fix, library, poll,\nmetadata, adapter_draft, adapter_review. `state`: ready, claimed, done, failed, parked.\n`priority` is lower-first and 0 is the novel being read right now; `payload`\nis the JSON column parsed; `chapter_number`/`chapter_state` are the joined\nchapter."
       },
       "Names": {
         "properties": {
@@ -4581,6 +4688,39 @@
             ],
             "title": "Synopsis"
           },
+          "title_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title En"
+          },
+          "author_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author En"
+          },
+          "synopsis_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Synopsis En"
+          },
           "status": {
             "anyOf": [
               {
@@ -4617,6 +4757,10 @@
               }
             ],
             "title": "Last Poll"
+          },
+          "poll_meta_recorded": {
+            "type": "integer",
+            "title": "Poll Meta Recorded"
           },
           "error": {
             "anyOf": [
@@ -4780,12 +4924,16 @@
           "title",
           "author",
           "synopsis",
+          "title_en",
+          "author_en",
+          "synopsis_en",
           "status",
           "complete",
           "state",
           "progress",
           "created_at",
           "last_poll",
+          "poll_meta_recorded",
           "error",
           "source_lang",
           "target_lang",
@@ -4897,6 +5045,39 @@
             ],
             "title": "Synopsis"
           },
+          "title_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title En"
+          },
+          "author_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Author En"
+          },
+          "synopsis_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Synopsis En"
+          },
           "status": {
             "anyOf": [
               {
@@ -4933,6 +5114,10 @@
               }
             ],
             "title": "Last Poll"
+          },
+          "poll_meta_recorded": {
+            "type": "integer",
+            "title": "Poll Meta Recorded"
           },
           "error": {
             "anyOf": [
@@ -5075,12 +5260,16 @@
           "title",
           "author",
           "synopsis",
+          "title_en",
+          "author_en",
+          "synopsis_en",
           "status",
           "complete",
           "state",
           "progress",
           "created_at",
           "last_poll",
+          "poll_meta_recorded",
           "error",
           "source_lang",
           "target_lang",

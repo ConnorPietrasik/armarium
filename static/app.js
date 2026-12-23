@@ -122,10 +122,10 @@ async function library() {
       "show archived (an archived novel is off the shelf: not polled, no work runs for it, still readable)"),
     h("div", { class: "grid", style: "margin-top:14px" },
       novels.map((n) => h("a", { class: "card novel", href: `#/novel/${n.id}` },
-        h("div", { class: "tile" }, (n.title || "?").slice(0, 1)),
+        h("div", { class: "tile" }, (n.title_en || n.title || "?").slice(0, 1)),
         h("div", { style: "min-width:0;flex:1" },
-          h("h3", {}, n.title || n.url),
-          h("div", { class: "who" }, n.author || "unknown author", " · ", n.status || "—",
+          h("h3", {}, n.title_en || n.title || n.url),
+          h("div", { class: "who" }, n.author_en || n.author || "unknown author", " · ", n.status || "—",
             n.complete ? " · 已完结" : ""),
           h("div", { style: "display:flex;gap:6px;align-items:center;margin-bottom:6px" },
             chip(n.state),
@@ -198,7 +198,7 @@ async function novel(id, tab = "chapters") {
 
   const node = h("section", {},
     h("div", { style: "display:flex;gap:12px;align-items:baseline;flex-wrap:wrap" },
-      h("h1", {}, n.title || n.url), chip(n.state),
+      h("h1", {}, n.title_en || n.title || n.url), chip(n.state),
       h("div", { class: "spacer" }),
       h("button", {
         class: "mini",
@@ -207,6 +207,16 @@ async function novel(id, tab = "chapters") {
           alert(`re-queued ${r.requeued} job(s)`); show(tab);
         },
       }, "Re-queue failed work"),
+      !n.archived ? h("button", {
+        class: "mini",
+        title: "retranslate the title, author, synopsis and chapter titles, even when unchanged",
+        onclick: async () => {
+          try {
+            await api(`/api/novels/${id}/metadata/redo`, { method: "POST" });
+            alert("metadata retranslation queued");
+          } catch (err) { alert(err.message); }
+        },
+      }, "Redo metadata") : null,
       h("button", {
         class: "mini",
         onclick: async () => {
@@ -219,11 +229,11 @@ async function novel(id, tab = "chapters") {
         class: "mini danger",
         onclick: () => purgeNovel(id, n.title || n.url),
       }, "Delete from disk") : null),
-    h("div", { class: "muted" }, n.author, " · ", n.status, " · ", h("a", { href: n.url }, "source")),
+    h("div", { class: "muted" }, n.author_en || n.author, " · ", n.status, " · ", h("a", { href: n.url }, "source")),
     n.archived ? h("p", { class: "chip" }, "archived — off the shelf: not polled, no work runs for it, still readable") : null,
     n.error ? h("p", { class: n.alert === "flag" ? "warn" : "err" }, n.error) : null,
     h("div", { style: "margin:10px 0;max-width:520px" }, progress(n)),
-    n.synopsis ? h("p", { class: "muted", style: "max-width:70ch" }, n.synopsis) : null,
+    (n.synopsis_en || n.synopsis) ? h("p", { class: "muted", style: "max-width:70ch" }, n.synopsis_en || n.synopsis) : null,
     h("div", { class: "kv", style: "margin:12px 0" },
       h("div", {}, "chapters"), h("div", {}, `${chapters.length}` + (n.chapters.length > chapters.length ? " (+front matter)" : "")),
       h("div", {}, "bulk TXT"), h("div", {}, n.bulk_sha256 ? `${n.bulk_bytes} bytes, sha256 ${n.bulk_sha256.slice(0, 16)}…` : "not stored"),
@@ -243,7 +253,7 @@ async function tabBody(which, n, chapters) {
     if (!chapters.length) return h("p", { class: "muted" }, "no chapters recorded — the scrape has not come back yet");
     return h("div", { class: "chapters" },
       chapters.map((c) => h("a", { href: `#/read/${c.id}` },
-        h("span", { class: "t" }, `${c.number ?? "?"}. ${c.title || "untitled"}`), chip(c.state),
+        h("span", { class: "t" }, `${c.number ?? "?"}. ${c.title_en || c.title || "untitled"}`), chip(c.state),
         c.failure_reason ? h("span", { class: `why ${c.state}` }, c.failure_reason) : null)));
   }
 
@@ -310,7 +320,7 @@ async function tabBody(which, n, chapters) {
       stalled.length ? h("table", {},
         h("tr", {}, ["#", "title", "state", ""].map((t) => h("th", {}, t))),
         stalled.map((c) => h("tr", {},
-          h("td", { class: "num" }, c.number ?? "—"), h("td", {}, c.title || ""), chip(c.state),
+          h("td", { class: "num" }, c.number ?? "—"), h("td", {}, c.title_en || c.title || ""), chip(c.state),
           h("td", {}, h("a", { class: "mini", href: `#/read/${c.id}` }, "open")))))
         : h("p", { class: "muted" }, "none"),
       h("h2", {}, `parked or failed jobs (${mine.length})`),
@@ -527,7 +537,7 @@ async function reader(chapterId) {
   });
 
   const prose = h("div", { class: "prose" },
-    h("h2", {}, (c.number ? `${c.number}. ` : "") + (c.title || "untitled")),
+    h("h2", {}, (c.number ? `${c.number}. ` : "") + (c.title_en || c.title || "untitled")),
     names.length
       ? h("div", { class: "row muted small" }, literalBox,
           ` show literal names (${names.length} pinned name(s) in this chapter — hover one for the ` +
@@ -595,7 +605,7 @@ async function reader(chapterId) {
 
   return h("section", {},
     h("div", { class: "reader-bar" },
-      h("a", { href: `#/novel/${c.novel_id}/chapters` }, n.title || "novel"),
+      h("a", { href: `#/novel/${c.novel_id}/chapters` }, n.title_en || n.title || "novel"),
       h("span", { class: "muted" }, "·"),
       mine > 0 ? h("a", { href: `#/read/${sibs[mine - 1].id}` }, "← prev") : h("span", { class: "muted" }, "← prev"),
       mine >= 0 && mine < sibs.length - 1

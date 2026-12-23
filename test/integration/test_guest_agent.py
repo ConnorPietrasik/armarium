@@ -149,7 +149,7 @@ def test_bulk_scrape_from_the_guest_lands_as_chapters_and_queued_work(db, store,
     chapters = repo.chapters_in_order(db, novel_id)
     assert [c["number"] for c in chapters[:3]] == [1, 2, 3]
     assert all(c["current_revision"] and c["state"] == "extracted" for c in chapters)
-    assert jobs.counts(db)["ready"] == 61
+    assert jobs.counts(db)["ready"] == 62, "61 chapter translations plus one metadata job"
     rev = repo.get_revision(db, int(chapters[0]["current_revision"]))
     assert rev["raw_html_path"] and rev["extracted_text_path"], "raw bytes beside the text"
     assert novel_id, "and the app never contacted the site itself"

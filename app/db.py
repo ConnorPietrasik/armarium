@@ -23,6 +23,7 @@ create table if not exists novels (
   progress text,                                -- human-readable stage summary
   created_at real not null,
   last_poll real,
+  poll_meta_recorded integer not null default 0,  -- bitmask of source fields a poll probe has recorded (title 1, author 2, synopsis 4); ingest stamps last_poll too, so that column cannot say this
   error text,
   source_lang text not null default 'zh',
   target_lang text not null default 'en',
@@ -218,6 +219,35 @@ create index if not exists agent_runs_chapter on agent_runs (chapter_id, role, d
 -- submit listener means an HTTP 500 where the answer should have been "no such job". `id` is the
 -- rowid and therefore already unique; this index is what lets sqlite believe it.
 create unique index if not exists jobs_id on jobs (id);
+
+-- Translated novel/chapter metadata, beside the source rows it translates. `chapter_id` 0 is the
+-- novel itself. A stored row is done, whatever the source now says: a source edit is redone by
+-- the operator (the redo button), not detected.
+-- `chapter_id` cannot be a plain foreign key: the 0 sentinel has no chapters row. The
+-- triggers below enforce the same rule a FK would (a nonzero chapter_id must be a chapter
+-- of this novel, and deleting a chapter clears its rows), for every writer.
+create table if not exists metadata_translations (
+  novel_id integer not null references novels(id) on delete cascade,
+  chapter_id integer not null default 0,         -- 0 = the novel itself; the novel cascade clears these
+  field text not null,                       -- title|author|synopsis (novel), title (chapter)
+  target_text text not null,
+  primary key (novel_id, chapter_id, field)
+);
+create trigger if not exists metadata_translations_chapter_exists_ins
+  before insert on metadata_translations
+  when new.chapter_id <> 0 and not exists (
+    select 1 from chapters where id = new.chapter_id and novel_id = new.novel_id
+  )
+  begin select raise(abort, 'metadata_translations: no such chapter for this novel'); end;
+create trigger if not exists metadata_translations_chapter_exists_upd
+  before update of novel_id, chapter_id on metadata_translations
+  when new.chapter_id <> 0 and not exists (
+    select 1 from chapters where id = new.chapter_id and novel_id = new.novel_id
+  )
+  begin select raise(abort, 'metadata_translations: no such chapter for this novel'); end;
+create trigger if not exists metadata_translations_chapter_delete
+  after delete on chapters
+  begin delete from metadata_translations where chapter_id = old.id; end;
 """
 
 DEFAULT_SETTINGS: dict[str, object] = {
@@ -261,10 +291,10 @@ DEFAULT_SETTINGS: dict[str, object] = {
 # on a box that will not stop writing, and 200k rows is a few tens of MB rather than a library.
 RETAIN_FLOOR_S = 30 * 24 * 3600.0
 RETAIN_CAP_ROWS = 200_000
-# The two job types that grow with time instead of with the shelf: one row per ask, for as long as
-# the book stays up. The other six are the size of the library and are read by a decision — see
+# The three job types that grow with time instead of with the shelf: one row per ask, for as long
+# as the book stays up. The other six are the size of the library and are read by a decision — see
 # `prune_history`.
-PRUNE_JOB_TYPES = ("poll", "scrape")
+PRUNE_JOB_TYPES = ("poll", "scrape", "metadata")
 
 
 def now() -> float:
@@ -277,6 +307,7 @@ class DB:
     conn: sqlite3.Connection
     lock: threading.RLock = field(default_factory=threading.RLock)
     txn_owner: int | None = None
+    txn_depth: int = 0
 
     @property
     def in_txn(self) -> bool:
@@ -323,6 +354,11 @@ class DB:
     def init(self) -> None:
         # executescript() commits on its own, so it cannot go inside transaction()
         self.conn.executescript(SCHEMA)
+        # The check must be inside the immediate transaction: the ui, submit and worker
+        # processes open a legacy file in the same second, and only one may add the column.
+        with self.transaction("immediate"):
+            if "poll_meta_recorded" not in {r[1] for r in self.conn.execute("pragma table_info(novels)")}:
+                self.conn.execute("alter table novels add column poll_meta_recorded integer not null default 0")
         with self.transaction("immediate"):
             for k, v in DEFAULT_SETTINGS.items():
                 self.conn.execute(
@@ -345,8 +381,30 @@ class DB:
     @contextmanager
     def transaction(self, mode: str = "deferred"):
         with self.lock:
-            was, self.txn_owner = self.txn_owner, threading.get_ident()
+            if self.txn_owner == threading.get_ident():
+                # Nested on the owning thread: a savepoint, not a second BEGIN.
+                # The outer transaction's lock governs; the inner one rolls back alone.
+                # The depth only moves once the savepoint exists, so a failed
+                # SAVEPOINT leaves the bookkeeping as it was.
+                name = f"armarium_sp_{self.txn_depth}"
+                self.conn.execute(f"SAVEPOINT {name}")
+                self.txn_depth += 1
+                try:
+                    yield
+                except BaseException:
+                    self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                    self.conn.execute(f"RELEASE SAVEPOINT {name}")
+                    raise
+                else:
+                    self.conn.execute(f"RELEASE SAVEPOINT {name}")
+                finally:
+                    self.txn_depth -= 1
+                return
+            # The owner/depth are only claimed once BEGIN has landed: a failed
+            # BEGIN must not leave this thread believing it owns a transaction.
             self.conn.execute(f"begin {mode}")
+            was, self.txn_owner = self.txn_owner, threading.get_ident()
+            self.txn_depth = 1
             try:
                 yield
             except BaseException:
@@ -355,6 +413,7 @@ class DB:
             else:
                 self.conn.execute("commit")
             finally:
+                self.txn_depth = 0
                 self.txn_owner = was
 
     def close(self) -> None:
@@ -428,7 +487,8 @@ class DB:
         """Retire what grows with time rather than with the library, and say how many rows went.
 
         The event log, and the finished asks to a site: a poll is enqueued every interval for as long
-        as the book is on the shelf, and a site that keeps failing writes an event per try. Whichever
+        as the book is on the shelf, a metadata job on every ingest, and a site that keeps
+        failing writes an event per try. Whichever
         bound is crossed retires the row, and the cap is the harder of the two — a row past the cap
         goes even when it is young.
 
@@ -437,13 +497,17 @@ class DB:
         decisions are read off them. `agent_result` counts `translate` rows to bound shape retries
         and `library` rows to send the librarian once per chapter, and `_review_number` counts done
         reviewer runs — retiring one of those is how a chapter ends up translated a second time. Live
-        work stays, and so do `parked` (owed to a human) and `failed` (what an operator requeues).
+        work stays (`ready`/`claimed`); every terminal state of the three ask types goes when it is
+        old or past the cap, `done` and `parked` and `failed` alike — a parked or failed ask a month
+        old is a dead row, and keeping it only makes `_enqueue_metadata` treat a superseded failure
+        as the newest record. The one hold that is not dead is an archive's: `park_ready_for_novel`
+        parks with an `archived:` reason and un-archiving reverses exactly that, so those stay.
         """
         floor = RETAIN_FLOOR_S if floor_s is None else floor_s
         cap = RETAIN_CAP_ROWS if cap_rows is None else cap_rows
         cutoff = (now() if ts is None else ts) - floor
         marks = ",".join("?" * len(PRUNE_JOB_TYPES))
-        done = f"state = 'done' and type in ({marks})"
+        terminal = f"state in ('done', 'parked', 'failed') and type in ({marks}) and not (state = 'parked' and coalesce(last_error, '') like 'archived:%')"
         with self.write_transaction():
             return {
                 "events": self.changed(
@@ -451,8 +515,8 @@ class DB:
                     (cutoff, max(0, int(cap))),
                 ),
                 "jobs": self.changed(
-                    f"delete from jobs where {done} and (finished_at < ? "
-                    f"or id not in (select id from jobs where {done} order by id desc limit ?))",
+                    f"delete from jobs where {terminal} and (finished_at < ? "
+                    f"or id not in (select id from jobs where {terminal} order by id desc limit ?))",
                     (*PRUNE_JOB_TYPES, cutoff, *PRUNE_JOB_TYPES, max(0, int(cap))),
                 ),
             }

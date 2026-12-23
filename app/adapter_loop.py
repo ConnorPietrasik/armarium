@@ -12,7 +12,7 @@ from typing import Any
 
 from adapters.base import host_of
 from adapters.registry import sha256 as adapter_sha256
-from app import adapters_runtime, repo, scrape_contract
+from app import adapters_runtime, metadata, repo, scrape_contract
 from app.db import DB
 from app.store import Store
 from app.translate_contract import Job
@@ -962,6 +962,7 @@ def probe_and_queue(db: DB, vm: VMClient | None, *, novel_id: int, url: str, sit
             url=c.get("url"),
             kind=c.get("kind") or "chapter",
         )
+    metadata.enqueue_metadata(db, novel_id=novel_id)
     jobs_enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "mode": "bulk", "adapter": site_id})
     repo.set_novel_state(db, novel_id, "queued", progress=f"adapter {site_id} drafted and probed")
     db.event(

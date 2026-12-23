@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import socket
+import sqlite3
 import threading
 import time
 import traceback
@@ -20,6 +21,7 @@ from app import (
     agent_dispatch,
     agent_loop,
     jobs,
+    metadata,
     repo,
     translate_contract,
 )
@@ -37,11 +39,19 @@ log_none: Callable[[str], None] = lambda _m: None  # noqa: E731
 # as one loop means a scrape holds a translation for the length of the visit, so they are
 # separate purposes that can be separate processes, or two loops in one.
 SCRAPE_TYPES = ("scrape", "poll")
-AGENT_TYPES = ("translate", "review", "fix", "library", "adapter_draft", "adapter_review")
+AGENT_TYPES = ("translate", "review", "fix", "library", "metadata", "adapter_draft", "adapter_review")
 PURPOSES: dict[str, tuple[str, ...]] = {
     "scrape": SCRAPE_TYPES,
     "agent": AGENT_TYPES,
 }
+
+# A run window that blocks at every minute: what an unusable provider window defers to, so a
+# bad setting holds agent work instead of crashing the loop or dispatching outside the hours.
+RUN_WINDOW_BLOCKED = {"start": "00:00", "end": "00:00"}
+
+# `novels.poll_meta_recorded` as a bitmask: which source fields a poll probe has recorded.
+# Per field, not one flag for all three, so a probe that misses a field leaves it for a later one.
+POLL_META_BITS = {"title": 1, "author": 2, "synopsis": 4}
 
 RETRY_S = 60.0
 
@@ -303,7 +313,27 @@ class Worker:
         would stop fetching on the router's schedule. What stops fetching is `quiet_window`, which
         is a property of the sites and not of the translation.
         """
-        return None if self.purpose != "agent" else self.provider().run_window
+        if self.purpose != "agent":
+            return None
+        try:
+            window = self.provider().run_window
+        except (ValueError, TypeError, AttributeError, KeyError, sqlite3.Error) as e:
+            # Unusable provider settings (or a database that will not answer)
+            # must not crash the loop before the handler can park/wait the
+            # job with the reason named; the handler reads the same settings
+            # and fails the same way, so nothing dispatches on a bad config.
+            self.log(f"run window: provider config unusable: {e}")
+            return None
+        if window is None:
+            return None
+        # Both bounds absent is no window at all, as `window_blocks` reads it:
+        # only a window with one bound missing or a bad bound defers work.
+        if isinstance(window, dict) and not window.get("start") and not window.get("end"):
+            return None
+        if not isinstance(window, dict) or not jobs.is_hm(window.get("start")) or not jobs.is_hm(window.get("end")):
+            self.log(f"run window: malformed provider window: {window!r}")
+            return RUN_WINDOW_BLOCKED
+        return window
 
     @property
     def quiet_window(self) -> QuietWindow:
@@ -548,6 +578,8 @@ class Worker:
             finally:
                 if host:
                     self.sites.release(host)
+        if job.type == "metadata":
+            return self.handle_metadata(job)
         if job.type in ("adapter_draft", "adapter_review"):
             return self.handle_adapter(job)
         if job.chapter_id is None or job.novel_id is None:
@@ -577,6 +609,34 @@ class Worker:
             if value:
                 settings[key] = int(value)
         return settings
+
+    def handle_metadata(self, job: Job) -> dict:
+        """Translate one novel's metadata with the translator model, in this process."""
+        if job.novel_id is None:
+            return {"ok": False, "reason": "metadata job has no novel"}
+        try:
+            client = self.llm()
+        except sqlite3.Error as e:
+            return {"ok": False, "wait_s": RETRY_S, "reason": f"metadata database: {e}"}
+        except (ValueError, TypeError, AttributeError, KeyError) as e:
+            # Unusable provider settings are the operator's to fix, not a
+            # transient fault: park with the reason named, not a crash log.
+            return {"ok": False, "park": True, "reason": f"metadata provider config: {e}"}
+        try:
+            try:
+                return metadata.run(self.db, self.store, client, int(job.novel_id), force=bool(job.payload.get("force")))
+            finally:
+                client.close()
+        except LLModelError as e:
+            if e.retryable:
+                return {"ok": False, "wait_s": RETRY_S, "reason": f"metadata: {e.reason}"}
+            return {"ok": False, "park": True, "reason": f"metadata: {e.reason}"}
+        except metadata.MetadataError as e:
+            return {"ok": False, "park": True, "reason": f"metadata: {e}"}
+        except sqlite3.Error as e:
+            return {"ok": False, "wait_s": RETRY_S, "reason": f"metadata database: {e}"}
+        except OSError as e:
+            return {"ok": False, "wait_s": RETRY_S, "reason": f"metadata library: {e}"}
 
     def handle_agent(self, job: Job) -> dict:
         """Dispatch one chapter-role to the agent runner in the guest."""
@@ -748,11 +808,44 @@ class Worker:
             self.db.event("poll", f"probe failed: {e.reason}", job.novel_id)
             return {"ok": False, "reason": f"poll probe: {e.reason}"}
         # Stamped only once the site was actually asked: a probe that never landed must not spend
-        # this novel's whole poll window.
+        # this novel's whole poll window. Which source fields a poll probe has recorded is
+        # `poll_meta_recorded` (a bitmask over POLL_META_BITS), not `last_poll`: ingest stamps
+        # `last_poll` too, so a novel scraped before its first poll would never have its fields
+        # recorded. Each field is recorded once, when a probe first yields it — a status-only
+        # probe records nothing, and a probe that misses a field leaves it for a later one.
+        recorded = int(novel["poll_meta_recorded"] or 0)
         self.db.write("update novels set last_poll = ? where id = ?", (repo.now(), job.novel_id))
-        now_complete = repo.is_completed(probe.get("status"), probe.get("complete"))
+        # Blank is not a yield: `coalesce` only protects against None, so an
+        # empty status or field would overwrite what is stored and spend its bit.
+        raw_status = probe.get("status")
+        status = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else None
+        now_complete = repo.is_completed(status, probe.get("complete"))
+        # A poll's job is new chapters, and metadata is not one of them: stored
+        # translations are done, and new chapter titles arrive via the ingest the
+        # dispatch causes. A changed synopsis waits for the operator's redo. The
+        # source fields are recorded per field, first yield wins — a later probe
+        # that fails to extract one must not wipe what an earlier one found, and
+        # one that finds a field earlier probes missed still records it. Completion
+        # is the exception: a book that finishes between polls still has to be
+        # marked, or it would be polled for ever.
+        fresh = {
+            field: probe.get(field).strip()
+            for field in POLL_META_BITS
+            if isinstance(probe.get(field), str) and probe.get(field).strip() and not recorded & POLL_META_BITS[field]
+        }
+        if fresh:
+            repo.set_novel_meta(self.db, int(job.novel_id), status=status, **fresh)
+            self.db.write(
+                "update novels set poll_meta_recorded = ? where id = ?",
+                (recorded | sum(POLL_META_BITS[field] for field in fresh), job.novel_id),
+            )
         if now_complete:
-            repo.set_novel_meta(self.db, int(job.novel_id), status=probe.get("status"), complete=True)
+            repo.set_novel_meta(
+                self.db,
+                int(job.novel_id),
+                status=status,
+                complete=True,
+            )
         have = db_max_number(self.db, int(job.novel_id))
         new = [
             int(c["number"])

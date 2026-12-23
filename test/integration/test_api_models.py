@@ -255,15 +255,22 @@ def test_a_shelf_row_is_a_row_plus_the_two_numbers(db, store):
     counts and the badge the route adds. A column renamed in the schema is a red suite,
     not a client reading `undefined`."""
     novel_id = repo.create_novel(db, "https://shape-a.example/read/1/", title="例书")
+    # A stored translation the route would surface; the expected values below are
+    # literals, not read back through the helper the route uses.
+    repo.set_metadata_translation(db, novel_id, 0, "title", target_text="Example Book")
     body = models.NovelRow.model_validate(
         {
             **dict(repo.get_novel(db, novel_id)),
+            "title_en": "Example Book",
+            "author_en": None,
+            "synopsis_en": None,
             "progress": repo.novel_progress(db, novel_id),
             "new_chapters": repo.new_chapters(db, novel_id),
             "alert": None,
         }
     )
     assert (body.id, body.title, body.progress.total) == (novel_id, "例书", 0)
+    assert (body.title_en, body.author_en, body.synopsis_en) == ("Example Book", None, None)
 
 
 def test_a_queued_job_is_a_job_plus_the_joined_chapter(db, store, seeded):

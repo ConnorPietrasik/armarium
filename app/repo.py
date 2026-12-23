@@ -275,6 +275,33 @@ def get_chapter(db: DB, chapter_id: int) -> sqlite3.Row | None:
     return db.conn.execute("select * from chapters where id = ?", (chapter_id,)).fetchone()
 
 
+# --- metadata translations ---------------------------------------------------
+
+
+def metadata_translation(db: DB, novel_id: int, chapter_id: int, field: str) -> sqlite3.Row | None:
+    """One translated metadata field. `chapter_id` 0 is the novel itself."""
+    return db.conn.execute(
+        "select * from metadata_translations where novel_id = ? and chapter_id = ? and field = ?",
+        (int(novel_id), int(chapter_id), field),
+    ).fetchone()
+
+
+def set_metadata_translation(db: DB, novel_id: int, chapter_id: int, field: str, *, target_text: str) -> None:
+    db.write(
+        "insert into metadata_translations(novel_id, chapter_id, field, target_text) values(?,?,?,?) "
+        "on conflict(novel_id, chapter_id, field) do update set target_text = excluded.target_text",
+        (int(novel_id), int(chapter_id), field, target_text),
+    )
+
+
+def delete_metadata_translation(db: DB, novel_id: int, chapter_id: int, field: str) -> int:
+    """Drop one stored translation. Returns how many rows went (0 or 1)."""
+    return db.changed(
+        "delete from metadata_translations where novel_id = ? and chapter_id = ? and field = ?",
+        (int(novel_id), int(chapter_id), field),
+    )
+
+
 def chapters_in_order(db: DB, novel_id: int, states: tuple[str, ...] | None = None) -> list[sqlite3.Row]:
     if states:
         marks = ",".join("?" for _ in states)

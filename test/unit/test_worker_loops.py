@@ -19,6 +19,7 @@ from app.worker import (
     HEARTBEAT_PREFIX,
     PLAN_PREFIX,
     PRUNE_AFTER_S,
+    RUN_WINDOW_BLOCKED,
     Sites,
     Worker,
     _started,
@@ -353,6 +354,35 @@ def test_the_providers_run_window_stops_translation_and_not_scraping(db, store, 
     assert jobs.claim(db, "w", agent.types, window=agent.run_window) is None, "translation waits for the router"
     assert jobs.counts(db)["ready"] == 1, "and the job is waiting, not lost"
     assert scrape.tick(), "a scrape loop fetches through the router's quiet hours"
+
+
+def test_run_window_survives_a_database_error(db, store, monkeypatch):
+    import sqlite3
+
+    def locked(key):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "setting", locked)
+    agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    assert agent.run_window is None, "a database error must not crash the loop before the handler can wait"
+
+
+def test_a_malformed_run_window_defers_instead_of_crashing(db, store, novel, chapter):
+    for bad in ({"start": "bogus", "end": "22:00"}, {"start": "25:00", "end": "22:00"}, {"start": "09:00"}, "09:00-22:00"):
+        db.set_setting("provider", {"base_url": "https://llm.example/v1", "model": "m", "run_window": bad})
+        agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+        assert agent.run_window == RUN_WINDOW_BLOCKED, bad
+        assert jobs.window_blocks(bad, repo.now()) is True, bad
+    assert jobs.window_blocks({"start": "bogus", "end": "22:00"}, repo.now()) is True, "malformed bounds block, they do not raise"
+    assert jobs.window_blocks("not a window", repo.now()) is True
+
+
+def test_an_empty_run_window_is_no_window(db, store):
+    for empty in ({}, {"start": None, "end": None}, {"start": "", "end": ""}):
+        db.set_setting("provider", {"base_url": "https://llm.example/v1", "model": "m", "run_window": empty})
+        agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+        assert agent.run_window is None, empty
+        assert jobs.window_blocks(empty, repo.now()) is False, empty
 
 
 def _dark_worker(db, store, *, purpose: str) -> tuple[Worker, QuietWindow, tuple[float, float]]:
