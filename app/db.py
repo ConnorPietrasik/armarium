@@ -280,10 +280,17 @@ DEFAULT_SETTINGS: dict[str, object] = {
     },
     "fix_rounds": 4,
     "site_request_gap_s": 240,
-    "scrape_batch": 25,
-    "scrape_visit_budget_s": 420,
+    "scrape_batch": 50,
+    "scrape_visit_budget_s": 3600,
     "quiet_window": asdict(QuietWindow()),
 }
+
+# One-time migration, run in `init()` before the marker is set: a DB seeded before the pacing
+# change holds the old `scrape_batch`/`scrape_visit_budget_s` defaults. Only rows still at those
+# old values move to the new defaults, so an operator's own choice survives; the marker stops
+# it running again after the operator picks a value of their own (even an old one).
+SCRAPE_DEFAULTS_MIGRATION = "scrape_defaults_v2"
+OLD_SCRAPE_DEFAULTS = {"scrape_batch": 25, "scrape_visit_budget_s": 420}
 
 
 # Retention for the rows the app is done with: a floor on age and a cap on rows, and whichever is
@@ -364,6 +371,22 @@ class DB:
                 self.conn.execute(
                     "insert or ignore into settings(key, value_json, updated_at) values(?,?,?)",
                     (k, json.dumps(v), now()),
+                )
+            if self.conn.execute("select 1 from settings where key = ?", (SCRAPE_DEFAULTS_MIGRATION,)).fetchone() is None:
+                for key, old in OLD_SCRAPE_DEFAULTS.items():
+                    row = self.conn.execute("select value_json from settings where key = ?", (key,)).fetchone()
+                    try:
+                        current = json.loads(row["value_json"]) if row else None
+                    except ValueError:
+                        current = None
+                    if current == old:
+                        self.conn.execute(
+                            "update settings set value_json = ?, updated_at = ? where key = ?",
+                            (json.dumps(DEFAULT_SETTINGS[key]), now(), key),
+                        )
+                self.conn.execute(
+                    "insert into settings(key, value_json, updated_at) values(?,?,?)",
+                    (SCRAPE_DEFAULTS_MIGRATION, json.dumps(True), now()),
                 )
 
     @contextmanager

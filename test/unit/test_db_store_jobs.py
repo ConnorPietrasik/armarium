@@ -38,8 +38,8 @@ def test_schema_matches_the_design_and_defaults_are_seeded(db):
     assert db.setting("fix_rounds") == 4
     assert provider["roles"] == {}, "no role has a different model out of the box"
     assert db.setting("site_request_gap_s") == 240
-    assert db.setting("scrape_batch") == 25
-    assert db.setting("scrape_visit_budget_s") == 420
+    assert db.setting("scrape_batch") == 50
+    assert db.setting("scrape_visit_budget_s") == 3600
 
 
 def test_reopening_the_same_file_is_idempotent(tmp_path):
@@ -48,6 +48,45 @@ def test_reopening_the_same_file_is_idempotent(tmp_path):
     a.close()
     b = DB.open(tmp_path / "x.sqlite3")
     assert b.conn.execute("select count(*) n from novels").fetchone()["n"] == 1
+    b.close()
+
+
+def test_old_scrape_defaults_migrate_once_and_custom_values_survive(tmp_path):
+    """A DB seeded before the pacing change holds 25/420; reopening moves only rows still at
+    those old defaults, and the marker stops a later operator choice from being moved back."""
+    from app.db import SCRAPE_DEFAULTS_MIGRATION
+
+    path = tmp_path / "x.sqlite3"
+    a = DB.open(path)
+    # Simulate a pre-migration DB: old defaults, no marker.
+    a.set_setting("scrape_batch", 25)
+    a.set_setting("scrape_visit_budget_s", 420)
+    a.write("delete from settings where key = ?", (SCRAPE_DEFAULTS_MIGRATION,))
+    a.close()
+    b = DB.open(path)
+    assert b.setting("scrape_batch") == 50
+    assert b.setting("scrape_visit_budget_s") == 3600
+    # An operator's own choice, even of an old value, is not moved again.
+    b.set_setting("scrape_batch", 25)
+    b.close()
+    c = DB.open(path)
+    assert c.setting("scrape_batch") == 25
+    assert c.setting("scrape_visit_budget_s") == 3600
+    c.close()
+
+
+def test_scrape_default_migration_leaves_custom_values_alone(tmp_path):
+    from app.db import SCRAPE_DEFAULTS_MIGRATION
+
+    path = tmp_path / "x.sqlite3"
+    a = DB.open(path)
+    a.set_setting("scrape_batch", 30)
+    a.set_setting("scrape_visit_budget_s", 420)  # only the budget is still an old default
+    a.write("delete from settings where key = ?", (SCRAPE_DEFAULTS_MIGRATION,))
+    a.close()
+    b = DB.open(path)
+    assert b.setting("scrape_batch") == 30
+    assert b.setting("scrape_visit_budget_s") == 3600
     b.close()
 
 

@@ -83,6 +83,7 @@ class MockVM:
         # shape between runs makes a test pass or fail on luck rather than on behaviour.
         self.clock = SimClock()
         self.pacer = Pacer.load(self.pacer_path, rng=random.Random(PACER_SEED), clock=self.clock)
+        self.probe_cache: dict = {}
         self.journal: list[dict] = []
         self.dispatches: list[dict] = []
         self.probes: list[str] = []
@@ -306,6 +307,7 @@ class MockVM:
         probe_adapter = use or self.adapter
         with self._fetcher() as fetch:
             pr = probe_adapter.probe(fetch, url)
+        scrape_contract.cache_probe(self.probe_cache, probe_adapter, url, pr)
         host = scrape_contract.host_of(url)
         if host:
             self.pacer.settle(host)  # what the real guest does: counted, not waited on
@@ -426,7 +428,9 @@ class MockVM:
         if self.faults["fail_scrape"] == "blocked":
             raise Blocked(url, 403, "site blocked us (simulated)")
         with self._fetcher() as fetch:
-            body = scrape_contract.run_scrape(self.adapter, fetch, payload, pacer=self.pacer, sleep=self.clock.advance)
+            body = scrape_contract.run_scrape(
+                self.adapter, fetch, payload, pacer=self.pacer, sleep=self.clock.advance, probe_cache=self.probe_cache
+            )
         self.pacer.save(self.pacer_path)
 
         if self.faults["no_submit"]:

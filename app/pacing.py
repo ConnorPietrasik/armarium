@@ -75,16 +75,22 @@ class Pacer:
     # --- decisions --------------------------------------------------------
 
     def _gap(self, st: DomainState) -> float:
-        """One wait, drawn log-normal around the reading time and held inside the band.
+        """One wait, drawn log-normal around the reading time and rejection-sampled into the band.
 
         Skewed on purpose: a reader is on time most gaps and occasionally much later. A tight
         band round the same average has the same mean and reads as automation. The band stops the
         tail from running away — an unbounded draw can outlast `scrape_visit_budget_s` by itself.
+        Rejection, not clamping: clamping piles a third of the draws onto the two cap values,
+        which is its own tell. The attempt cap only guards a degenerate band (low above high,
+        or a spread of zero outside it), where it falls back to the clamped draw.
         """
         pol = self.politeness
         base = pol.gap_s(st.last_words)
-        mult = min(pol.band_high, max(pol.band_low, math.exp(self.rng.gauss(0.0, pol.spread))))
-        return max(pol.floor_s, base * mult)
+        for _ in range(100):
+            mult = math.exp(self.rng.gauss(0.0, pol.spread))
+            if pol.band_low <= mult <= pol.band_high:
+                return max(pol.floor_s, base * mult)
+        return max(pol.floor_s, base * min(pol.band_high, max(pol.band_low, mult)))
 
     def note_words(self, domain: str, words: int | None) -> None:
         """What the last fetch weighed. It is what the next gap is shaped by.

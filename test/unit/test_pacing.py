@@ -4,7 +4,7 @@ import statistics
 
 import pytest
 
-from adapters.base import NOMINAL_WORDS, PACE, WAIT_SHARE
+from adapters.base import NOMINAL_WORDS, PACE, WAIT_SHARE, Politeness
 from app.pacing import Pacer
 
 
@@ -50,10 +50,37 @@ def test_the_gaps_are_skewed_like_a_reader_and_not_like_a_metronome(pacer):
         gaps.append(st.next_allowed_at - pacer.clock())
     mean = statistics.fmean(gaps)
     cv = statistics.pstdev(gaps) / mean
-    assert cv > 0.3, f"the gaps are too even to read as a person: cv={cv:.3f}"
-    assert statistics.median(gaps) < base * 1.5, "the median should stay near the reading time"
-    assert max(gaps) > base * 1.8, "nothing ever runs long, which is the other half of the tell"
+    # Rejection sampling into a 0.625–1.5 band caps the CV at ~0.25 for any continuous draw
+    # (the old clamp passed 0.3 only by piling draws onto the caps); 0.2 still rules out a metronome.
+    assert cv > 0.2, f"the gaps are too even to read as a person: cv={cv:.3f}"
+    assert base * PACE.band_low <= statistics.median(gaps) < base * 1.2, "the median should stay near the reading time"
+    assert max(gaps) > base * 1.3, "nothing ever runs long, which is the other half of the tell"
+    assert sum(g > base * 1.3 for g in gaps) * 10 > len(gaps), "a few gaps run long, not just one"
+    assert max(gaps) <= base * PACE.band_high, "the band caps the draw at 1.2x a reading time"
     assert len(set(gaps)) > 50, "the gaps must actually vary or the site sees a robot"
+
+
+def test_gaps_are_rejection_sampled_into_the_band_not_clamped_onto_it(pacer):
+    """Clamping piled ~15% of draws onto each cap; rejection keeps every draw strictly inside."""
+    st = pacer.domain("r.example")
+    pacer.note_words("r.example", 3_000)
+    base = PACE.gap_s(3_000)
+    pacer.rng.seed(42)
+    gaps = []
+    for _ in range(400):
+        st.next_allowed_at = pacer.clock()
+        pacer.reserve("r.example")
+        gaps.append(st.next_allowed_at - pacer.clock())
+    assert all(base * PACE.band_low < g < base * PACE.band_high for g in gaps), "a draw landed on a cap"
+
+
+def test_a_degenerate_band_still_terminates():
+    """band_low above band_high can never accept; the attempt cap falls back instead of hanging."""
+    pace = Pacer(politeness=Politeness(band_low=2.0, band_high=1.0), clock=FakeClock())
+    pace.note_words("d.example", 3_000)
+    st = pace.domain("d.example")
+    pace.reserve("d.example")
+    assert st.next_allowed_at - pace.clock() == pace.politeness.gap_s(3_000)
 
 
 def test_a_bigger_chapter_earns_a_bigger_gap(pacer):

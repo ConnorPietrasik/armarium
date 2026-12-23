@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
+import math
 import re
+import threading
 import time
 from collections.abc import Callable, Sequence
 from html import unescape
@@ -14,7 +17,19 @@ from urllib.parse import urljoin
 
 import httpx
 
-from adapters.base import Adapter, Blocked, Fetched, Fetcher, FetchError, cross_check, host_of
+from adapters.base import (
+    Adapter,
+    Blocked,
+    BulkLink,
+    ChapterRef,
+    Fetched,
+    Fetcher,
+    FetchError,
+    NovelMeta,
+    ProbeResult,
+    cross_check,
+    host_of,
+)
 from adapters.registry import SITE_ID_MAX, Registry, check_source, sha256
 from app.guest.browser import BrowserBusy, NoBrowser
 from app.pacing import Pacer
@@ -158,6 +173,203 @@ def probe_summary(pr: Any, adapter: Adapter) -> dict:
     }
 
 
+# A cached probe is an optimisation, not a record: after a week the chapter list may have
+# moved, so a stale entry is a miss and the visit probes fresh.
+PROBE_CACHE_TTL_S = 7 * 24 * 3600
+
+
+def probe_key(adapter: Adapter, url: str) -> str:
+    return f"{adapter.site_id}@{adapter.adapter_version}\0{url}"
+
+
+def _list_or_empty(value: object) -> list:
+    """A probe's collections are tuples in the contract; anything else caches as empty."""
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _is_json_safe(value: object) -> bool:
+    """Only what `json.dumps` writes as strict JSON: no sets, objects, or non-finite floats.
+
+    `extra` is adapter-supplied, so one unserialisable value must not poison the whole cache
+    file: the write side drops such entries, and the read side rejects entries carrying them.
+    """
+    if value is None or isinstance(value, (str, bool, int)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, (list, tuple)):
+        return all(_is_json_safe(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _is_json_safe(item) for key, item in value.items())
+    return False
+
+
+def probe_to_dict(pr: ProbeResult, *, fetched_at: float | None = None) -> dict:
+    # Tolerate a sloppy adapter's None collections and entries without a url: the cache is an
+    # optimisation, and a probe that succeeded must not fail on its own serialisation.
+    chapters = []
+    for c in _list_or_empty(pr.chapters):
+        if not getattr(c, "url", None):
+            continue
+        chapters.append(
+            {
+                "url": c.url,
+                "number": getattr(c, "number", None),
+                "title": getattr(c, "title", ""),
+                "kind": getattr(c, "kind", "chapter"),
+                "marker": getattr(c, "marker", None),
+            }
+        )
+    bulk_links = []
+    for b in _list_or_empty(pr.bulk_links):
+        if not getattr(b, "url", None):
+            continue
+        bulk_links.append({"url": b.url, "host": getattr(b, "host", ""), "note": getattr(b, "note", "")})
+    return {
+        "fetched_at": time.time() if fetched_at is None else fetched_at,
+        "meta": {
+            "source_url": pr.meta.source_url,
+            "title": pr.meta.title,
+            "author": pr.meta.author,
+            "synopsis": pr.meta.synopsis,
+            "tags": _list_or_empty(pr.meta.tags),
+            "status": pr.meta.status,
+            "size_hint": pr.meta.size_hint,
+            "cover_url": pr.meta.cover_url,
+            "extra": {
+                key: value
+                for key, value in (pr.meta.extra.items() if isinstance(pr.meta.extra, dict) else ())
+                if isinstance(key, str) and _is_json_safe(value)
+            },
+        },
+        "chapters": chapters,
+        "bulk_links": bulk_links,
+        "warnings": _list_or_empty(pr.warnings),
+    }
+
+
+def cache_probe(probe_cache: dict | None, adapter: Adapter, url: str, pr: ProbeResult, *, lock: threading.Lock | None = None) -> None:
+    """Store a fresh probe for later visits. Best-effort: a failed store never fails the probe.
+
+    Callers sharing the cache across threads pass the lock the saver also holds, so a write
+    cannot land in the middle of a save's prune scan.
+    """
+    if probe_cache is None:
+        return
+    with contextlib.ExitStack() as stack:
+        if lock is not None:
+            stack.enter_context(lock)
+        with contextlib.suppress(AttributeError, KeyError, TypeError, ValueError):
+            probe_cache[probe_key(adapter, url)] = probe_to_dict(pr)
+
+
+def prune_probe_cache(cache: dict, *, now: float | None = None) -> dict:
+    """Only the entries a visit could still use: expired or unreadable ones are dropped, so the
+    file stays bounded by the TTL instead of growing with every novel ever probed."""
+    if not isinstance(cache, dict):
+        return {}
+    return {k: v for k, v in cache.items() if probe_from_dict(v, now=now) is not None}
+
+
+def _chapter_from_dict(data: object) -> ChapterRef | None:
+    if not isinstance(data, dict):
+        return None
+    url = data.get("url")
+    number = data.get("number")
+    title = data.get("title")
+    kind = data.get("kind")
+    marker = data.get("marker")
+    if not isinstance(url, str) or not url:
+        return None
+    if number is not None and (not isinstance(number, int) or isinstance(number, bool)):
+        return None
+    if title is not None and not isinstance(title, str):
+        return None
+    if kind is not None and not isinstance(kind, str):
+        return None
+    if marker is not None and not isinstance(marker, str):
+        return None
+    return ChapterRef(url=url, number=number, title=title or "", kind=kind or "chapter", marker=marker)
+
+
+def _bulk_link_from_dict(data: object) -> BulkLink | None:
+    if not isinstance(data, dict):
+        return None
+    url = data.get("url")
+    host = data.get("host")
+    note = data.get("note")
+    if not isinstance(url, str) or not url:
+        return None
+    if host is not None and not isinstance(host, str):
+        return None
+    if note is not None and not isinstance(note, str):
+        return None
+    return BulkLink(url=url, host=host or "", note=note or "")
+
+
+def probe_from_dict(data: object, *, now: float | None = None, ttl_s: float = PROBE_CACHE_TTL_S) -> ProbeResult | None:
+    if not isinstance(data, dict):
+        return None
+    fetched_at = data.get("fetched_at")
+    if not isinstance(fetched_at, (int, float)) or isinstance(fetched_at, bool) or not math.isfinite(fetched_at):
+        return None  # entries written before the timestamp existed are stale by definition
+    at = time.time() if now is None else now
+    if fetched_at > at or at - fetched_at > ttl_s:
+        return None  # a timestamp from the future is as unreadable as a stale one
+    try:
+        meta = data["meta"]
+        chapters = data["chapters"]
+        bulk_links = data.get("bulk_links", [])
+        warnings = data.get("warnings", [])
+        if (
+            not isinstance(meta, dict)
+            or not isinstance(chapters, list)
+            or not isinstance(bulk_links, list)
+            or not isinstance(warnings, list)
+        ):
+            return None
+        source_url = meta["source_url"]
+        if not isinstance(source_url, str) or not source_url:
+            return None
+        for field in ("title", "author", "synopsis", "status", "size_hint", "cover_url"):
+            if (value := meta.get(field)) is not None and not isinstance(value, str):
+                return None
+        tags = meta.get("tags", [])
+        if tags is None:
+            tags = ()
+        if not isinstance(tags, (list, tuple)) or not all(isinstance(tag, str) for tag in tags):
+            return None
+        extra = meta.get("extra", {})
+        if extra is None:
+            extra = {}
+        if not isinstance(extra, dict) or not all(isinstance(key, str) and _is_json_safe(value) for key, value in extra.items()):
+            return None
+        if not all(isinstance(w, str) for w in warnings):
+            return None
+        built_chapters = [_chapter_from_dict(c) for c in chapters]
+        built_links = [_bulk_link_from_dict(b) for b in bulk_links]
+        if any(c is None for c in built_chapters) or any(b is None for b in built_links):
+            return None
+        return ProbeResult(
+            meta=NovelMeta(
+                source_url=source_url,
+                title=meta.get("title"),
+                author=meta.get("author"),
+                synopsis=meta.get("synopsis"),
+                tags=tuple(tags),
+                status=meta.get("status"),
+                size_hint=meta.get("size_hint"),
+                cover_url=meta.get("cover_url"),
+                extra=dict(extra),
+            ),
+            chapters=tuple(built_chapters),
+            bulk_links=tuple(built_links),
+            warnings=tuple(warnings),
+        )
+    except KeyError, TypeError, ValueError, AttributeError:
+        return None
+
+
 def run_scrape(
     adapter: Adapter,
     fetch: Fetcher,
@@ -167,6 +379,8 @@ def run_scrape(
     limit: int | None = None,
     budget_s: float | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    probe_cache: dict | None = None,
+    probe_cache_lock: threading.Lock | None = None,
 ) -> dict:
     """One scrape operation, returned as the submit-listener body."""
     url = str(payload.get("url") or "")
@@ -181,13 +395,28 @@ def run_scrape(
             return  # a url with no host is the probe's problem, not a site the ledger knows
         polite_request(pace, host, sleep)
 
-    # The chapter list is a request to the site like any other, and the one that used to slip
-    # past the pacer: it landed with no gap at all after the previous chapter.
-    probe_host = host_of(url)
-    polite(probe_host)
-    pr = adapter.probe(fetch, url)
-    if probe_host:
-        walked.add(probe_host)
+    # A visit that only wants chapters a previous probe already resolved does not re-fetch the
+    # chapter list: probe -> chapter -> probe -> chapter is a pattern no reader has. The cache
+    # is used only when every wanted number is in it and it is younger than `PROBE_CACHE_TTL_S`;
+    # a miss probes fresh and refreshes it. Bulk
+    # always probes, since the download links are the point of the visit.
+    wanted = payload.get("chapters")
+    pr: ProbeResult | None = None
+    if probe_cache is not None and wanted and str(payload.get("mode", "bulk")) != "bulk":
+        cached = probe_from_dict(probe_cache.get(probe_key(adapter, url)), now=time.time())
+        if cached is not None:
+            have = {c.number for c in cached.numbered}
+            if all(isinstance(n, int) and n in have for n in wanted):
+                pr = cached
+    if pr is None:
+        # The chapter list is a request to the site like any other, and the one that used to slip
+        # past the pacer: it landed with no gap at all after the previous chapter.
+        probe_host = host_of(url)
+        polite(probe_host)
+        pr = adapter.probe(fetch, url)
+        if probe_host:
+            walked.add(probe_host)
+        cache_probe(probe_cache, adapter, url, pr, lock=probe_cache_lock)
     body: dict[str, Any] = {
         "novel_id": payload.get("novel_id"),
         "source_url": pr.meta.source_url,
@@ -229,7 +458,6 @@ def run_scrape(
                 pace.note_words(host, average)
     else:
         body["mode"] = "chapters"
-        wanted = payload.get("chapters")
         refs = [r for r in pr.numbered if wanted is None or r.number in wanted]
         for ref in refs[:cap]:
             host = host_of(ref.url)

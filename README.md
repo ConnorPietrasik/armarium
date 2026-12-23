@@ -106,13 +106,14 @@ the server's residential IP. All of it is database settings, not constants:
 
 - `site_request_gap_s` (default 240 s): minimum gap between asks of one
   host, tracked in the `site_contacts` ledger, shared by every worker.
-- Per-fetch gap: a share (a fifth) of the reading time of the chapter just
-  fetched at 300 WPM, drawn log-normally inside a band — so spacing looks
-  like a reader, not a metronome.
+- Per-fetch gap: most (0.8×) of the reading time of the chapter just
+  fetched at 300 WPM, drawn log-normally inside a band (0.625–1.5× the
+  base, i.e. half to 1.2× a reading time above the 30 s floor) — so
+  spacing looks like a reader, not a metronome.
 - `quiet_window`: a per-host daily dark period, 8–10 hours around a 9-hour
   mean, opening near 09:00 America/Los_Angeles, drawn from the host and
   date so no two days share a schedule.
-- `scrape_batch` (25 pages) and `scrape_visit_budget_s` (420 s) bound one
+- `scrape_batch` (50 pages) and `scrape_visit_budget_s` (3600 s) bound one
   visit to a site.
 
 ## Site adapters

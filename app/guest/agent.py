@@ -107,10 +107,13 @@ class Guest:
     browser: Chromium | None = None
 
     def __post_init__(self) -> None:
+        # The probe-cache writers take this too, so a save never scans a dict being written.
+        self._lock = threading.Lock()
         self.state_dir = Path(self.state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.pacing_path = self.state_dir / "pacing.json"
         self.pacer = Pacer.load(self.pacing_path)
+        self._load_probe_cache()
         self.started = time.time()
         # This process's identity, stable for its lifetime and different after a restart or a rebuild.
         # The app keys its "the guest refused these bytes" memory on it, so a box that came back fresh
@@ -129,7 +132,6 @@ class Guest:
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.agent_root.mkdir(parents=True, exist_ok=True)
         self.browser = self.browser or Chromium(proxy=self.proxy or "", profiles=self.state_dir / "browsers")
-        self._lock = threading.Lock()
         self.router_conf = Path(self.router_conf or self.state_dir / "router-exception.json")
         self.router: dict = {}
         if self.router_conf.exists():
@@ -138,6 +140,23 @@ class Guest:
                 self.router = back if isinstance(back, dict) else {}
             except ValueError, OSError:
                 self.router = {}
+
+    def _load_probe_cache(self) -> None:
+        self.probe_cache_path = self.state_dir / "probe_cache.json"
+        self.probe_cache: dict = {}
+        try:
+            raw = json.loads(self.probe_cache_path.read_text(encoding="utf-8"))
+        except OSError, ValueError:
+            return
+        self.probe_cache = scrape_contract.prune_probe_cache(raw)
+
+    def _save_probe_cache(self) -> None:
+        # The cache is an optimisation: a failed write must not fail the probe or the submit,
+        # and the writers take the same lock, so the prune scan and the write see a settled cache.
+        with self._lock, contextlib.suppress(OSError, TypeError, ValueError):
+            for key in [k for k, v in self.probe_cache.items() if scrape_contract.probe_from_dict(v) is None]:
+                del self.probe_cache[key]
+            _atomic_write(self.probe_cache_path, json.dumps(dict(self.probe_cache)))
 
     # --- router exception ----------------------------------------------
 
@@ -693,7 +712,10 @@ class Guest:
             host = scrape_contract.host_of(url)
             if host:
                 self.pacer.settle(host)
-            return scrape_contract.probe_summary(adapter.probe(fetch, url), adapter)
+            pr = adapter.probe(fetch, url)
+        scrape_contract.cache_probe(self.probe_cache, adapter, url, pr, lock=self._lock)
+        self._save_probe_cache()
+        return scrape_contract.probe_summary(pr, adapter)
 
     def scrape(self, payload: dict) -> dict:
         self.dispatches.append(payload)
@@ -709,12 +731,17 @@ class Guest:
             )
         try:
             with self.fetcher(adapter) as fetch:
-                body = scrape_contract.run_scrape(adapter, fetch, payload, pacer=self.pacer, sleep=self.sleep)
+                body = scrape_contract.run_scrape(
+                    adapter, fetch, payload, pacer=self.pacer, sleep=self.sleep, probe_cache=self.probe_cache, probe_cache_lock=self._lock
+                )
         except Blocked as e:
             said = "the site did not answer" if e.status is None else "the site refused us"
             raise GuestError(f"{said}: {e}", status=409) from e
         except FetchError as e:
             raise GuestError(f"fetch failed: {e}", status=502) from e
+        finally:
+            # A fresh probe inside a failed scrape is still a probe the site answered.
+            self._save_probe_cache()
         self.pacer.save(self.pacing_path)
         try:
             r = httpx.post(
@@ -961,8 +988,10 @@ def main(argv: list[str] | None = None) -> int:
         guest.proxy = args.proxy or None
     if args.state_dir is not None:
         guest.state_dir = Path(args.state_dir)
+        guest.state_dir.mkdir(parents=True, exist_ok=True)
         guest.pacing_path = guest.state_dir / "pacing.json"
         guest.pacer = Pacer.load(guest.pacing_path)
+        guest._load_probe_cache()
     if not guest.token:
         print("ARMARIUM_SUBMIT_TOKEN is empty: every request would be refused (401 anyway)", file=sys.stderr)
         return 2

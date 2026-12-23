@@ -5,16 +5,19 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from adapters.base import Blocked
-from app import jobs, repo
+from adapters.base import Blocked, NovelMeta, ProbeResult
+from app import jobs, repo, scrape_contract
 from app.guest import agent as guest_agent
 from app.guest.agent import Guest
+from app.scrape_contract import PROBE_CACHE_TTL_S
 from app.vm_client import VMClient, VMError
 
 BOOK_URL = "/read/27965/2.html"
@@ -231,6 +234,47 @@ def test_a_visit_that_would_outrun_its_time_budget_stops_and_says_so(db, store, 
     assert any("time budget" in m and "still missing" in m for m in log), log
 
 
+def test_a_backfill_visit_reuses_the_cached_chapter_list(db, store, agent, client, submit_server, site):
+    """A visit that only wants numbers a probe already resolved must not re-fetch the TOC."""
+
+    # The TOC is the index page shape_a's probe fetches; BOOK_URL is chapter 1's page.
+    def toc_fetches() -> int:
+        return sum(1 for r in site.requests if r["path"].split("?", 1)[0] == "/read/27965/")
+
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL),
+        adapter="shape_a",
+        mode="chapter",
+        chapters=[1, 2],
+        submit_to=submit_server.base_url,
+    )
+    assert toc_fetches() == 1, f"the first visit probes once: {[r['path'] for r in site.requests]}"
+    out = client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL),
+        adapter="shape_a",
+        mode="chapter",
+        chapters=[3, 4],
+        submit_to=submit_server.base_url,
+    )
+    assert out["chapters"] == 2
+    assert toc_fetches() == 1, "the second visit fetched chapters from the cached list, no TOC request"
+    assert [c["number"] for c in repo.chapters_in_order(db, novel_id)] == [1, 2, 3, 4]
+    # A number the cache never resolved is a miss: the visit probes fresh again.
+    out = client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL),
+        adapter="shape_a",
+        mode="chapter",
+        chapters=[999],
+        submit_to=submit_server.base_url,
+    )
+    assert out["chapters"] == 0
+    assert toc_fetches() == 2, "a wanted number outside the cache re-probes"
+
+
 def test_pacing_state_survives_a_restart(db, store, agent, client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     client.dispatch_scrape(
@@ -245,6 +289,137 @@ def test_pacing_state_survives_a_restart(db, store, agent, client, submit_server
     assert agent.pacing_path.exists()
     revived = Guest(token="vm-token", state_dir=agent.state_dir)
     assert revived.pacer.to_dict() == agent.pacer.to_dict()
+
+
+def test_probe_cache_survives_a_restart(db, store, agent, client, submit_server, site):
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    client.dispatch_scrape(
+        novel_id=novel_id,
+        url=site.url(BOOK_URL),
+        adapter="shape_a",
+        mode="chapter",
+        chapters=[1],
+        submit_to=submit_server.base_url,
+    )
+    assert agent.probe_cache, "the probe was cached"
+    assert agent.probe_cache_path.exists()
+    revived = Guest(token="vm-token", state_dir=agent.state_dir)
+    assert revived.probe_cache == agent.probe_cache
+    entry = next(iter(revived.probe_cache.values()))
+    assert entry["fetched_at"] and entry["chapters"], "the cached probe carries its timestamp and list"
+
+
+def _cache_entry(fetched_at: float, url: str = "https://x.example/", **over) -> dict:
+    entry = {
+        "fetched_at": fetched_at,
+        "meta": {"source_url": url, "tags": [], "extra": {}},
+        "chapters": [],
+        "bulk_links": [],
+        "warnings": [],
+    }
+    entry.update(over)
+    return entry
+
+
+def test_probe_cache_prunes_expired_entries_on_load_and_save(tmp_path):
+    state = tmp_path / "guest-state"
+    state.mkdir()
+    (state / "probe_cache.json").write_text(
+        json.dumps(
+            {
+                "fresh": _cache_entry(time.time()),
+                "expired": _cache_entry(time.time() - PROBE_CACHE_TTL_S - 1),
+                "corrupt": _cache_entry(time.time(), chapters="nope"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    guest = Guest(token="vm-token", proxy=None, state_dir=state)
+    assert list(guest.probe_cache) == ["fresh"], "expired and unreadable entries are dropped at boot"
+    guest.probe_cache["expired"] = _cache_entry(time.time() - PROBE_CACHE_TTL_S - 1)
+    guest._save_probe_cache()
+    assert list(guest.probe_cache) == ["fresh"]
+    assert list(json.loads((state / "probe_cache.json").read_text(encoding="utf-8"))) == ["fresh"], (
+        "a save does not write the expired entry back"
+    )
+
+
+def test_probe_cache_save_persists_alongside_a_non_json_extra(tmp_path):
+    """One adapter's unserialisable `extra` must not stop every other entry reaching disk."""
+    guest = Guest(token="vm-token", proxy=None, state_dir=tmp_path / "guest-state")
+    adapter = SimpleNamespace(site_id="x", adapter_version="1")
+    scrape_contract.cache_probe(
+        guest.probe_cache,
+        adapter,
+        "https://bad.example/",
+        ProbeResult(meta=NovelMeta(source_url="https://bad.example/", extra={"good": "yes", "set": {1, 2}}), chapters=()),
+        lock=guest._lock,
+    )
+    scrape_contract.cache_probe(
+        guest.probe_cache,
+        adapter,
+        "https://good.example/",
+        ProbeResult(meta=NovelMeta(source_url="https://good.example/"), chapters=()),
+        lock=guest._lock,
+    )
+    guest._save_probe_cache()
+    saved = json.loads(guest.probe_cache_path.read_text(encoding="utf-8"))
+    assert len(saved) == 2, "both entries reached disk"
+    bad = next(v for v in saved.values() if v["meta"]["source_url"] == "https://bad.example/")
+    assert bad["meta"]["extra"] == {"good": "yes"}, "the unserialisable value was dropped, the entry kept"
+
+
+def test_probe_cache_save_survives_concurrent_writers(tmp_path):
+    """Writers take the saver's lock: a save must not scan a dict being written."""
+    guest = Guest(token="vm-token", proxy=None, state_dir=tmp_path / "guest-state")
+    adapter = SimpleNamespace(site_id="x", adapter_version="1")
+    probe = ProbeResult(meta=NovelMeta(source_url="https://x.example/"), chapters=())
+    errors: list[BaseException] = []
+
+    def write(i: int) -> None:
+        try:
+            for _ in range(20):
+                scrape_contract.cache_probe(guest.probe_cache, adapter, f"https://x.example/{i}", probe, lock=guest._lock)
+                guest._save_probe_cache()
+        except BaseException as e:  # collected and asserted below
+            errors.append(e)
+
+    threads = [threading.Thread(target=write, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, f"concurrent writers and savers raised: {errors!r}"
+    saved = json.loads(guest.probe_cache_path.read_text(encoding="utf-8"))
+    assert len(saved) == 4, "every writer's entry survived in the file"
+
+
+def test_main_state_dir_reloads_the_probe_cache(tmp_path, monkeypatch):
+    env_state, cli_state = tmp_path / "env-state", tmp_path / "cli-state"
+    for state, url in ((env_state, "https://env.example/"), (cli_state, "https://cli.example/")):
+        state.mkdir()
+        (state / "probe_cache.json").write_text(json.dumps({"k": _cache_entry(time.time(), url)}), encoding="utf-8")
+    made: list[Guest] = []
+
+    class FakeServer:
+        def __init__(self, addr, guest):
+            made.append(guest)
+
+        def serve_forever(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(guest_agent, "_Server", FakeServer)
+    monkeypatch.setattr(guest_agent, "from_env", lambda: Guest(token="vm-token", proxy=None, state_dir=env_state))
+    assert guest_agent.main(["--state-dir", str(cli_state)]) == 0
+    guest = made[0]
+    assert guest.probe_cache_path == cli_state / "probe_cache.json"
+    assert list(guest.probe_cache) == ["k"] and guest.probe_cache["k"]["meta"]["source_url"] == "https://cli.example/", (
+        "the cache came from the --state-dir, not from_env's"
+    )
+    assert guest.pacing_path == cli_state / "pacing.json"
 
 
 # --- confinement ------------------------------------------------------------

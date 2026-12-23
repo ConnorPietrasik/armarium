@@ -269,14 +269,13 @@ translation at that pace is enough, and being blocked by a site is
 worse than being slow. Scraping is therefore deliberately slower than
 it could be: the gap between fetches is shaped like a reader's.
 
-There is one pace. The gap is the reading time of the chapter just
-fetched, scaled by `WAIT_SHARE` in `adapters/base.py` (a fifth —
-waiting the whole reading time per fetch means scraping at reading
-pace and the library never fills ahead of a binge) and drawn from a
-log-normal with `spread` 0.45, held inside `band_low`/`band_high`
-(0.5–2.5× the base) so an unbounded tail cannot outlast
-`scrape_visit_budget_s` on its own. A 3k chapter is read in ten
-minutes; the gap is drawn around two minutes.
+There is one pace. The gap is most of the reading time of the chapter
+just fetched, scaled by `WAIT_SHARE` in `adapters/base.py` (0.8) and
+drawn from a log-normal with `spread` 0.45 and rejection-sampled into
+`band_low`/`band_high` (0.625–1.5× the base) so, above the 30 s floor,
+every gap lands between half and one and a fifth of a reading time — never a skim,
+never a coffee break. A 3k chapter is read in ten minutes; the gap is
+drawn around eight.
 
 Around that gap sits a dark period: `quiet_window`, eight to ten hours
 round a nine-hour mean, opening near 09:00 America/Los_Angeles. The gap
@@ -286,7 +285,7 @@ the host and the date, so nothing is stored and no two days share a
 schedule. It bounds when a visit *starts*; a visit already under way
 runs to its budget.
 
-`scrape_batch` (25 pages) and `scrape_visit_budget_s` (420 s) bound
+`scrape_batch` (50 pages) and `scrape_visit_budget_s` (3600 s) bound
 one visit to a site; `site_request_gap_s` (240 s by default) is the
 floor between asks of one host. Pacing is per host: different domains
 are independent. A guest refusal — the site blocking us — surfaces as

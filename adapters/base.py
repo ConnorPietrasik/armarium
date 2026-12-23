@@ -49,12 +49,11 @@ class Fetcher(Protocol):
 # first page, so this only ever stands in for a domain the pacer has never sized.
 NOMINAL_WORDS = 3_000
 
-# The gap is a share of the reading time, not all of it. Waiting a whole chapter's reading time
-# per fetch means scraping at reading pace, so the library would never fill ahead of a binge. A
-# fifth is the point where a visit still fits two or three chapters inside
-# `scrape_visit_budget_s` instead of one, which is what actually sets the throughput — not this
-# number alone.
-WAIT_SHARE = 0.2
+# The gap is most of the reading time: a reader finishes a chapter, then fetches the next.
+# Above the floor, the share and the band together draw every gap between half and one and a
+# fifth of the reading time — never a skim, never a coffee break. The throughput cost is the point: a
+# visit is an hour of reading, and `scrape_visit_budget_s` is what ends it.
+WAIT_SHARE = 0.8
 
 
 @dataclass(frozen=True)
@@ -63,8 +62,8 @@ class Politeness:
 
     wpm: int = 300
     spread: float = 0.45
-    band_low: float = 0.5
-    band_high: float = 2.5
+    band_low: float = 0.625
+    band_high: float = 1.5
     floor_s: int = 30
 
     def reading_s(self, words: int | None = None) -> float:
@@ -84,8 +83,8 @@ class Politeness:
         `spread` is the log-normal sigma the pacer draws around it, inside `band_low`/`band_high`
         times this number. The skew is the point — most gaps land near here and a few run long,
         which is what a reader's spacing looks like, and a tight band round the same average is
-        itself the tell. The band is what stops one unlucky draw from being seven times the
-        reading time and swallowing a whole visit on its own.
+        itself the tell. The band is what keeps the draw inside half to one and a fifth of a
+        reading time, so no gap is a skim and none swallows a whole visit on its own.
         """
         return max(self.floor_s, self.reading_s(words) * WAIT_SHARE)
 
