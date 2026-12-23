@@ -131,6 +131,31 @@ print(f"  last /healthz said: worker_age_s={last}", file=sys.stderr)
 raise SystemExit(1)
 PYHB
 }
+containers_healthy() { # 0 once every defined service's container reports healthy; the caller decides on timeout
+  # The final doctor reads Docker's health state, and a just-recreated container sits in
+  # `starting` until its first probe lands — so wait for `healthy` here, the way wait_healthz
+  # and heartbeat_ok wait for theirs, instead of letting every update warn on a state that
+  # clears on its own. A timeout is not a verdict: the doctor below still decides.
+  # Services come from `docker compose config`, not a list kept in step by hand: a service
+  # added to compose.yaml is waited on without touching this script. Any non-healthy reading
+  # — starting, unhealthy, no container yet — retries the whole round like the others.
+  local _i _all _services _service _id _health
+  for _i in $(seq 1 30); do
+    _all=1
+    _services="$(docker compose config --services 2>/dev/null || true)"
+    [ -n "$_services" ] || _all=0
+    while IFS= read -r _service; do
+      [ -n "$_service" ] || continue
+      _id="$(docker compose ps --status running -q "$_service" 2>/dev/null | head -n 1 || true)"
+      if [ -z "$_id" ]; then _all=0; continue; fi
+      _health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$_id" 2>/dev/null || true)"
+      [ "$_health" = "healthy" ] || _all=0
+    done <<< "$_services"
+    [ "$_all" = "1" ] && return 0
+    [ "$_i" = "30" ] || sleep 2
+  done
+  return 1
+}
 preserve_previous_image() { # tag armarium:$PREV_SHA as armarium:rollback-$PREV_SHA, before any build
   [ -n "${PREV_SHA:-}" ] || return 0
   docker image inspect "armarium:$PREV_SHA" >/dev/null 2>&1 || return 0
@@ -153,6 +178,9 @@ rollback_to() { # rollback_to <sha>: restore the previous checkout and its image
   docker compose up -d --remove-orphans || return 1
   wait_healthz || return 1
   heartbeat_ok || return 1
+  # Let `starting` clear before the doctor on the rolled-back stack judges it; the doctor
+  # is the verdict, so a timeout here does not fail the rollback.
+  containers_healthy || true
   return 0
 }
 fail_update() { # the new code did not verify: restore what was running, then say so (4 = restored, doctor green or WARN only; 5 = not)
@@ -345,6 +373,12 @@ if [ "$DRY" = "0" ]; then
   wait_healthz || fail_update
   say "and that the queue loop reported a heartbeat"
   heartbeat_ok || fail_update
+  say "and that every container reported healthy"
+  if containers_healthy; then
+    echo "  all containers healthy"
+  else
+    echo "  containers not all healthy yet — the doctor below decides" >&2
+  fi
   # The hold stays through the final doctor: releasing it here would let the new worker claim
   # work the rollback recreate would orphan if that doctor fails. It is released once the doctor
   # passes (below), and the EXIT trap covers every other exit.

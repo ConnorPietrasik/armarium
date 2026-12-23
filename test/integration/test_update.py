@@ -80,6 +80,9 @@ def host(tmp_path: Path):
     seq_log = tmp_path / "seq.log"
     queue_behaviour_file = tmp_path / "queue.behaviour"
     py_log = tmp_path / "py.log"
+    stack_up = tmp_path / "stack.up"
+    counters_dir = tmp_path / "counters"
+    counters_dir.mkdir()
     docker_behaviour.write_text("ok", encoding="utf-8")
     queue_behaviour_file.write_text("ok", encoding="utf-8")
 
@@ -96,9 +99,35 @@ fi
 if [ "$1" = info ] && [ "$(cat {docker_behaviour})" = daemon_down ]; then
   exit 1
 fi
+if [ "$1" = compose ] && [ "$2" = up ]; then
+  # An `up` brings the stack up for the rest of the run, whatever it was before.
+  echo 1 > {stack_up}
+  exit 0
+fi
+if [ "$1" = compose ] && [ "$2" = config ] && [ "$3" = --services ]; then
+  printf 'armarium-ui\narmarium-submit\narmarium-worker\n'
+  exit 0
+fi
 if [ "$1" = compose ] && [ "$2" = ps ]; then
-  # The stack is running unless the behaviour says it is down.
-  [ "$(cat {docker_behaviour})" = down ] || printf 'container-1\n'
+  # Running containers only while the stack is up; a service argument gets its own id.
+  [ "$(cat {stack_up} 2>/dev/null || echo 0)" = 1 ] || exit 0
+  svc=""; for a in "$@"; do case "$a" in armarium-*) svc="$a" ;; esac; done
+  if [ -n "$svc" ] && [ "$(cat {docker_behaviour})" = missing_then_healthy ]; then
+    f="{counters_dir}/ps-$svc"; n=$(cat "$f" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$f"
+    [ "$n" -le 1 ] && exit 0
+  fi
+  if [ -n "$svc" ]; then printf 'container-%s\n' "$svc"; else printf 'container-armarium-ui\ncontainer-armarium-submit\ncontainer-armarium-worker\n'; fi
+  exit 0
+fi
+if [ "$1" = inspect ] && [ "$2" = -f ]; then
+  # Per-container health: healthy by default, starting/unhealthy for the first reads of
+  # that container when the behaviour says so.
+  f="{counters_dir}/inspect-$3"; n=$(cat "$f" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$f"
+  case "$(cat {docker_behaviour})" in
+    health_starting_then_healthy) [ "$n" -le 1 ] && printf 'starting\n' || printf 'healthy\n' ;;
+    health_unhealthy_then_healthy) [ "$n" -le 1 ] && printf 'unhealthy\n' || printf 'healthy\n' ;;
+    *) printf 'healthy\n' ;;
+  esac
   exit 0
 fi
 exit 0
@@ -195,7 +224,12 @@ exit 0
         queue_behaviour_file.write_text("fail" if queue_fails else queue_behaviour, encoding="utf-8")
         py_log.write_text("", encoding="utf-8")
         seq_log.write_text("", encoding="utf-8")
-        docker_behaviour.write_text(docker_behaviour_override or ("build_fail" if build_fails else "ok"), encoding="utf-8")
+        shutil.rmtree(counters_dir, ignore_errors=True)
+        counters_dir.mkdir()
+        behaviour = docker_behaviour_override or ("build_fail" if build_fails else "ok")
+        docker_behaviour.write_text(behaviour, encoding="utf-8")
+        # Only `down` starts with the stack down; every other behaviour starts running.
+        stack_up.write_text("0" if behaviour == "down" else "1", encoding="utf-8")
         env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHON": str(bin_dir / "fakepy")}
         # An ambient deps-age value would mask the .env/default behaviour under test.
         env.pop("ARMARIUM_DEPS_MAX_AGE_DAYS", None)
@@ -212,13 +246,13 @@ exit 0
             "v1": v1,
             "v2": v2,
             "head": _git(repo, "rev-parse", "--short", "HEAD"),
-            # Read-only probes (`docker info`, `docker compose ps`) don't touch the stack, so
-            # they don't count as docker calls here: every assertion on this list is about
-            # builds and ups.
+            # Read-only probes (`docker info`, `docker compose ps`, `docker compose config`)
+            # don't touch the stack, so they don't count as docker calls here: every
+            # assertion on this list is about builds, ups and inspects.
             "docker": [
                 line
                 for line in (docker_log.read_text(encoding="utf-8").splitlines() if docker_log.is_file() else [])
-                if line != "info" and not line.startswith("compose ps")
+                if line != "info" and not line.startswith(("compose ps", "compose config"))
             ],
             "buckets": bucket_log.read_text(encoding="utf-8").splitlines() if bucket_log.is_file() else [],
             "curl": curl_log.read_text(encoding="utf-8").splitlines() if curl_log.is_file() else [],
@@ -550,6 +584,9 @@ def test_a_down_stack_updates_without_the_precondition_doctor(host):
     assert out["doctor_calls"] == 1, "only the final doctor ran: the precondition was skipped"
     assert "no container is running" in out["proc"].stderr
     assert any(call.startswith("compose up") for call in out["docker"]), out["docker"]
+    # The `up` brought the stack up, so the health wait after it sees healthy containers
+    # rather than the down state the precondition saw.
+    assert "all containers healthy" in out["proc"].stdout, out["proc"].stdout
 
 
 def test_a_down_daemon_is_exit_2_not_a_doctor_fail(host):
@@ -559,6 +596,43 @@ def test_a_down_daemon_is_exit_2_not_a_doctor_fail(host):
     assert "docker daemon is not answering" in out["proc"].stderr
     assert not any(call.startswith("compose build") for call in out["docker"]), out["docker"]
     assert out["head"] == out["v2"]
+
+
+def test_starting_containers_wait_until_healthy_before_the_final_doctor(host):
+    """A just-recreated container sits in `starting` until its first probe lands: the update
+    polls Docker health before the final doctor instead of warning on every update."""
+    out = host(v1_doctor="ok", v2_doctor="ok", docker_behaviour_override="health_starting_then_healthy")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["head"] == out["v2"]
+    assert "all containers healthy" in out["proc"].stdout, out["proc"].stdout
+    # Two rounds over all three containers: round one `starting`, round two `healthy`.
+    inspected = [call.rsplit(" ", 1)[-1] for call in out["docker"] if call.startswith("inspect -f")]
+    assert len(inspected) == 6, out["docker"]
+    assert {"container-armarium-ui", "container-armarium-submit", "container-armarium-worker"} <= set(inspected), out["docker"]
+
+
+def test_unhealthy_containers_are_retried_until_healthy(host):
+    """An `unhealthy` reading retries the round like `starting` does, instead of bailing
+    to the doctor on the first sight of it: the second round reads healthy."""
+    out = host(v1_doctor="ok", v2_doctor="ok", docker_behaviour_override="health_unhealthy_then_healthy")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["head"] == out["v2"]
+    assert "all containers healthy" in out["proc"].stdout, out["proc"].stdout
+    # Two rounds, three containers each: round one unhealthy, round two healthy.
+    assert sum(1 for call in out["docker"] if call.startswith("inspect -f")) == 6, out["docker"]
+    assert out["seq"].count("doctor") == 2, "precondition and final doctor both ran"
+
+
+def test_a_container_not_yet_running_is_retried(host):
+    """A service with no running container yet retries instead of failing the wait: the
+    second round finds it and the update says so."""
+    out = host(v1_doctor="ok", v2_doctor="ok", docker_behaviour_override="missing_then_healthy")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["head"] == out["v2"]
+    assert "all containers healthy" in out["proc"].stdout, out["proc"].stdout
+    assert "containers not all healthy yet" not in out["proc"].stderr, out["proc"].stderr
+    # Only the second round inspects: the first found no container for any service.
+    assert sum(1 for call in out["docker"] if call.startswith("inspect -f")) == 3, out["docker"]
 
 
 @pytest.mark.parametrize("sig, code", [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
