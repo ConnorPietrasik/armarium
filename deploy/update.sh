@@ -93,6 +93,9 @@ stop_on_signal() { # stop_on_signal <128+signum>
 # Usage/preflight validation, before the precondition doctor runs: a bad revision or a missing docker
 # must be reported as itself, not masked by a slow doctor run (exit 2: nothing was touched).
 command -v docker >/dev/null || { echo "docker is not installed here: this box cannot run the app" >&2; exit 2; }
+# A stopped daemon makes every compose call below fail the same way, so say that, not a
+# doctor FAIL: `make up` would fail identically, and starting the daemon is the fix.
+docker info >/dev/null 2>&1 || { echo "the docker daemon is not answering: start it first (sudo systemctl start docker), then run this again" >&2; exit 2; }
 if [ -n "$REF" ]; then
   git rev-parse --verify "${REF}^{commit}" >/dev/null || { echo "$REF is not a commit in this checkout" >&2; exit 2; }
 fi
@@ -246,10 +249,21 @@ fi
 # worktree), never from the checkout about to replace it — an operator who moved the checkout
 # first would otherwise be gated on the new doctor against the old stack. A rollback skips
 # the precondition entirely; the final doctor after the up is its gate.
+# A down stack has no doctor to judge: the edge probe fails on a stopped stack, so the
+# precondition would refuse every recovery before the build even started. Only a `docker
+# compose ps` that succeeds and lists nothing counts as down — a failing one (daemon or
+# config) still gets the precondition, and the build surfaces the real error.
+STACK_RUNNING=1
+if [ "$DRY" != "1" ]; then
+  STACK_RUNNING=0
+  if ps_out="$(docker compose ps --status running --quiet 2>/dev/null)" && [ -n "$ps_out" ]; then STACK_RUNNING=1; fi
+fi
 if [ "$DRY" = "1" ]; then
   say "doctor (precondition)"
 elif [ "$IS_ROLLBACK" = "1" ]; then
   echo "  target is the running image or an older sha: skipping the precondition doctor — the final doctor gates" >&2
+elif [ "$STACK_RUNNING" = "0" ]; then
+  echo "  no container is running: skipping the precondition doctor — the final doctor gates" >&2
 else
   pre_rc=0
   if [ -n "$PREV_COMMIT" ]; then

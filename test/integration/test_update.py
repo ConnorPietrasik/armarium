@@ -93,6 +93,14 @@ fi
 if [ "$1" = compose ] && [ "$2" = build ] && [ "$(cat {docker_behaviour})" = build_slow ]; then
   sleep 2
 fi
+if [ "$1" = info ] && [ "$(cat {docker_behaviour})" = daemon_down ]; then
+  exit 1
+fi
+if [ "$1" = compose ] && [ "$2" = ps ]; then
+  # The stack is running unless the behaviour says it is down.
+  [ "$(cat {docker_behaviour})" = down ] || printf 'container-1\n'
+  exit 0
+fi
 exit 0
 """,
         encoding="utf-8",
@@ -204,7 +212,14 @@ exit 0
             "v1": v1,
             "v2": v2,
             "head": _git(repo, "rev-parse", "--short", "HEAD"),
-            "docker": docker_log.read_text(encoding="utf-8").splitlines() if docker_log.is_file() else [],
+            # Read-only probes (`docker info`, `docker compose ps`) don't touch the stack, so
+            # they don't count as docker calls here: every assertion on this list is about
+            # builds and ups.
+            "docker": [
+                line
+                for line in (docker_log.read_text(encoding="utf-8").splitlines() if docker_log.is_file() else [])
+                if line != "info" and not line.startswith("compose ps")
+            ],
             "buckets": bucket_log.read_text(encoding="utf-8").splitlines() if bucket_log.is_file() else [],
             "curl": curl_log.read_text(encoding="utf-8").splitlines() if curl_log.is_file() else [],
             "doctor_calls": int(doctor_count.read_text(encoding="utf-8")) if doctor_count.is_file() else 0,
@@ -523,6 +538,27 @@ def test_the_env_drain_timeout_is_used_when_the_caller_sets_none(host):
     out = host(v1_doctor="ok", v2_doctor="ok", drain_timeout_env="1800")
     assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
     assert "drain-timeout=1800" in out["py"], out["py"]
+
+
+def test_a_down_stack_updates_without_the_precondition_doctor(host):
+    """No container running: the edge probe would FAIL the precondition on a stopped stack, so
+    the update skips it and lets the final doctor gate — a down stack is a recovery, not a
+    pre-existing fault. The v1 doctor would fail if it ever ran."""
+    out = host(v1_doctor="fail", v2_doctor="first_ok", docker_behaviour_override="down")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["head"] == out["v2"]
+    assert out["doctor_calls"] == 1, "only the final doctor ran: the precondition was skipped"
+    assert "no container is running" in out["proc"].stderr
+    assert any(call.startswith("compose up") for call in out["docker"]), out["docker"]
+
+
+def test_a_down_daemon_is_exit_2_not_a_doctor_fail(host):
+    """The daemon not answering is not a doctor FAIL: say so, and touch nothing."""
+    out = host(v1_doctor="ok", v2_doctor="ok", docker_behaviour_override="daemon_down")
+    assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
+    assert "docker daemon is not answering" in out["proc"].stderr
+    assert not any(call.startswith("compose build") for call in out["docker"]), out["docker"]
+    assert out["head"] == out["v2"]
 
 
 @pytest.mark.parametrize("sig, code", [(signal.SIGTERM, 143), (signal.SIGINT, 130)])

@@ -177,9 +177,11 @@ Day to day:
 sudo make guest    # build the guest image and define/start the domain
 make sync          # push adapter changes to the guest (DRY=1 to preview)
 sudo make doctor   # host + guest health
-make update        # rebuild from git, gated by the doctor before and
-                   # after; rolls back to the previous sha's image if
-                   # the new one does not verify
+make update        # rebuild from git, gated by the doctor before
+                   # (when the stack is up) and after; a down stack
+                   # skips the precondition and is gated by the final
+                   # doctor only; rolls back to the previous sha's
+                   # image if the new one does not verify
 make image | down | ps | logs
 ```
 
