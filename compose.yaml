@@ -22,13 +22,18 @@ x-logging: &logging
     max-size: "10m"
     max-file: "3"
 
-# One minute, not the panel's two: the worker's threshold is HEARTBEAT_KEEP_S = 120s and a check
-# interval equal to the threshold reads a healthy loop as dead half the time.
+# One minute in steady state, not the panel's two: the worker's threshold is HEARTBEAT_KEEP_S = 120s
+# and a check interval equal to the threshold reads a healthy loop as dead half the time. During the
+# start period probes run every 10s instead, so a container is marked healthy on its first successful
+# probe rather than after a full interval: without start_interval Docker waits a whole interval for
+# the first probe, and three of those is the 180s a rebuild used to sit in `starting`. A success ends
+# the start period early. Engine 25+ only.
 x-healthcheck: &healthcheck-opts
   interval: 1m
   timeout: 10s
   retries: 3
   start_period: 1m
+  start_interval: 10s
 
 x-app: &app
   image: armarium:${ARMARIUM_IMAGE_TAG:?set ARMARIUM_IMAGE_TAG in .env (the checkout's git short sha)}
@@ -36,11 +41,6 @@ x-app: &app
   # The app spawns children (the adapter-check child in app/guest_evidence.py); without an init it
   # has nothing to reap them if it dies mid-spawn.
   init: true
-  # 180s, the window the systemd unit this replaces gave it (TimeoutStopSec=180) and that
-  # app/main.py's STOP_JOIN_S = 150 is sized inside: a loop between jobs stops at once, one inside a
-  # job stops when the job ends. Compose defaults to 10s, which SIGKILLs a worker mid-chapter — the
-  # exact failure that window exists to prevent. Do not shorten this.
-  stop_grace_period: 180s
   logging: *logging
   # Numeric, because the image has no /etc/passwd entry for the app: setup.sh owns the uid and
   # chowns the state directories to it. Same shape as the panel's searxng and GPU services.
@@ -76,6 +76,8 @@ services:
   armarium-ui:
     <<: *app
     command: ["python", "-m", "app.main", "--role", "ui"]
+    # A listener only drains in-flight HTTP on SIGTERM; the 180s window is the worker's (below).
+    stop_grace_period: 30s
     # Only the UI is on the edge network: Traefik dials it by service name there. submit and worker
     # stay on the project's default network — nothing on the edge needs to reach them.
     networks: [edge]
@@ -114,6 +116,8 @@ services:
   armarium-submit:
     <<: *app
     command: ["python", "-m", "app.main", "--role", "submit"]
+    # A listener only drains in-flight HTTP on SIGTERM; the 180s window is the worker's (below).
+    stop_grace_period: 30s
     ports:
       # Bound to ARMARIUM_SUBMIT_HOST and to nothing else — the same value the app hands the guest to
       # post back to, so compose refuses to start rather than letting the two disagree. A bare
@@ -145,6 +149,12 @@ services:
   armarium-worker:
     <<: *app
     command: ["python", "-m", "app.main", "--role", "worker"]
+    # 180s, the window the systemd unit this replaces gave it (TimeoutStopSec=180) and that
+    # app/main.py's STOP_JOIN_S = 150 is sized inside: a loop between jobs stops at once, one inside a
+    # job stops when the job ends. Compose defaults to 10s, which SIGKILLs a worker mid-chapter — the
+    # exact failure that window exists to prevent. Do not shorten this. This used to sit on the
+    # shared x-app anchor, so every recreate burned the full 180s on the listeners too.
+    stop_grace_period: 180s
     # No ports at all: the loops only dispatch and post back.
     labels:
       - panel.manage=Armarium worker
