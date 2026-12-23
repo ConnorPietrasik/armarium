@@ -4226,6 +4226,45 @@
         "title": "DraftSite",
         "description": "A URL whose host no adapter claims: recorded as a draft awaiting a model."
       },
+      "Drain": {
+        "properties": {
+          "held": {
+            "type": "boolean",
+            "title": "Held"
+          },
+          "left_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Left S"
+          },
+          "by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "By"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "held",
+          "left_s",
+          "by"
+        ],
+        "title": "Drain",
+        "description": "An update's hold on the queue, and how much of it is left.\n\nWhile the hold is in force no loop claims, and the loops go on beating while the jobs go on\nwaiting \u2014 which from the outside is exactly what a queue that has stopped looks like.\n`left_s` is the difference: a hold counting down is an update, one that never appears and a\nqueue that never moves is a fault."
+      },
       "Error": {
         "properties": {
           "error": {
@@ -5662,6 +5701,9 @@
             },
             "type": "array",
             "title": "Sites"
+          },
+          "drain": {
+            "$ref": "#/components/schemas/Drain"
           }
         },
         "additionalProperties": false,
@@ -5673,7 +5715,8 @@
           "worker_expected",
           "counts",
           "jobs",
-          "sites"
+          "sites",
+          "drain"
         ],
         "title": "Queue"
       },

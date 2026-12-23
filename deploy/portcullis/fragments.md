@@ -163,10 +163,10 @@ The five Armarium actions are written in portcullis's own `panel-do/main.go`, be
 | `armarium-status` | `virsh domstate armarium-guest`, `GET /healthz` on the app (`worker_age_s` included) | — (degrades to a string on probe error; status is a viewer, not a gate). No credential in the request (`/healthz` is the one route the edge gate exempts — unlike servitor status, this doesn't need a secret on argv or stdin) |
 | `armarium-doctor` | `deploy/doctor.sh --host` (app doctor + the host part, which needs root) | — (every check that can't run here says skip) |
 | `armarium-sync` | `deploy/sync.sh` (active adapters by digest, only what differs) | the guest doesn't answer |
-| `armarium-update` | `deploy/update.sh` | any agent run is in flight, or worker heartbeat doesn't become fresh |
+| `armarium-update` | `deploy/update.sh` | — (a queue that will not empty is held, waited for, settled and gone past: the update does not refuse for in-flight work. It still refuses on a usage/preflight error, a doctor FAIL, or a heartbeat that never turns fresh) |
 | `armarium-vm-restart` | `virsh reboot armarium-guest` | — (safe by construction, the guest has nothing persistent to lose and the app re-pushes whatever a reboot costs it) |
 
-All three that run scripts will run `checkManagedScript` first (like portcullis does to its auto-update clone scripts and servitor does too), as they run as root out of a checkout that an admin can edit. None of them takes an argument — `deploy/update.sh --ref <previous>` is how you roll back, and an argument would be one the whitelist would have to pattern match (so rollback is still an ssh act, step 7).
+All three that run scripts will run `checkManagedScript` first (like portcullis does to its auto-update clone scripts and servitor does too), as they run as root out of a checkout that an admin can edit. None of them takes an argument — an argument would be one the whitelist would have to pattern match (so rollback is still an ssh act, step 7).
 
 The timeout is important: `panel-api` restricts actions to `timeout + 10` seconds (capped at 660), so the servitor actions are at 600 with a comment explaining why. `deploy/update.sh` rebuilds the image, recreates the containers and waits for a new worker heartbeat — so use the same timeout and keep the comment. `Confirm: true` on update/sync/vm-restart, `false` on status/doctor.
 
@@ -185,10 +185,9 @@ Add this to the env variable documentation above in that file, next to `SERVITOR
 #
 #                               Its rollback is NOT the panel's snapshot: that covers /opt/panel and
 #                               knows nothing about an image built from /opt/armarium-repo. Roll back
-#                               with `deploy/update.sh --ref <previous sha>` (it checks out, rebuilds
-#                               and recreates), or by setting ARMARIUM_IMAGE_TAG back to the previous
-#                               sha in the app's .env and running `docker compose up -d` — the old
-#                               image is still on the box, so that second one needs no build.
+#                               by setting ARMARIUM_IMAGE_TAG back to the previous sha in the app's
+#                               .env and running `docker compose up -d` — the old image is still on
+#                               the box, so that needs no build.
 ```
 
 and this after the servitor block (before `update_set_status updated`):
@@ -224,30 +223,39 @@ if [[ "${ARMARIUM_UPDATE:-1}" == "1" ]]; then
       warn "armarium: a managed script in /opt/armarium-repo/deploy (update/deps_bucket/sync/doctor/guest-build.sh) failed the managed-script check — a writable path in the checkout chain is a replaceable root script (chmod go-w the offending path, never chown panel) — skipping its update"
     else
       info "armarium: rebuilding the app (deps re-resolve only on a pyproject edit or the ARMARIUM_DEPS_MAX_AGE_DAYS bucket rollover, recreate, fresh worker heartbeat; non-gating)"
+      # The drain wait is set short here on purpose: this action is capped at 660s by panel-api, and an
+      # update killed mid-drain leaves the queue held until the flag expires (the doctor's `queue_drain`
+      # says so, and `python -m app.drain --release` in /opt/armarium-repo clears it by hand). Sixty
+      # seconds is enough for a run that is about to answer. One that is not is *not* closed here —
+      # `reap` only closes runs past the guest's own `agent_timeout_s` plus a grace — it is left
+      # dispatched, and an answer that posts later is still applied, so nothing is lost by not waiting.
       # No `UPDATE_DOCTOR` pass-through: unlike servitor's, `deploy/update.sh` always finishes with its own
       # doctor and has no switch to skip it. Its exit codes are distinct, and the tail says which one
-      # happened: 0 updated and doctor green; 1 refused, agent runs in flight (nothing touched);
-      # 2 usage/preflight (bad --ref, no docker, unreadable queue — nothing touched) or a build
-      # failure (running stack untouched, though a --ref checkout may already have moved); 3 updated,
-      # doctor WARN only (stack kept); 4 update did not verify, rolled back and the rollback passes
-      # health and heartbeat with the doctor green or WARN only; 5 update did not verify and the
-      # rollback did not verify either (the only code that may leave a broken stack); 6 precondition
-      # doctor FAIL (nothing touched). A rollback to the running or an older sha skips the
-      # precondition — it must not be gated on the failure it is restoring from. Printing 4 as a
-      # failed update is how an operator stops believing the line — it is a reverted update, not a
-      # broken one.
+      # happened: 0 updated and doctor green; 2 usage/preflight (bad revision, no docker, unreadable queue —
+      # nothing touched), a drain that failed part-way (stack untouched, though runs it had already
+      # settled stay settled) or a build failure (running stack untouched, though the checkout may already
+      # have moved); 3 updated, doctor WARN only (stack kept); 4 update did not verify, rolled back and the
+      # rollback passes health and heartbeat with the doctor green or WARN only; 5 update did not verify
+      # and the rollback did not verify either (the only code that may leave a broken stack); 6
+      # precondition doctor FAIL (nothing touched). 1 is no longer produced: a drain of in-flight agent
+      # runs used to refuse the update when it timed out, and now settles and goes on. A rollback to the
+      # running or an older sha skips the precondition — it must not be gated on the failure it is
+      # restoring from. Printing 4 as a failed update is how an operator stops believing the line — it is
+      # a reverted update, not a broken one.
+      # `deploy/update.sh` preserves a caller-supplied ARMARIUM_DRAIN_TIMEOUT_S over .env, so the
+      # 60s above survives even when .env sets a longer wait.
       # ARMARIUM_ENV_FILE is forwarded guarded and defaults to empty: Armarium reads
       # `${ARMARIUM_ENV_FILE:-$REPO/.env}`, so empty means "the checkout's own .env" and a panel that keeps
       # the app's configuration elsewhere passes it through. Never `$ARMARIUM_ENV_FILE` bare — this script
       # is `set -u`.
       set +e
-      sudo ARMARIUM_ENV_FILE="${ARMARIUM_ENV_FILE:-}" /opt/armarium-repo/deploy/update.sh
+      sudo ARMARIUM_ENV_FILE="${ARMARIUM_ENV_FILE:-}" ARMARIUM_DRAIN_TIMEOUT_S="${ARMARIUM_DRAIN_TIMEOUT_S:-60}" \
+        /opt/armarium-repo/deploy/update.sh
       armarium_rc=$?
       set -e
       case "$armarium_rc" in
         0) ok "armarium: updated" ;;
-        1) warn "armarium update refused (rc=1) — agent runs are in flight, nothing was touched (that gate is the feature: a restart mid-chapter loses the run); re-run it later, or `sudo make update` in /opt/armarium-repo" ;;
-        2) warn "armarium update rejected (rc=2) — usage/preflight error (bad --ref, no docker, unset ARMARIUM_DB, unreadable queue, unwritable .env), nothing touched, or the image did not build (running stack untouched, --ref checkout may have moved); /opt/armarium-repo/deploy/update.sh says what" ;;
+        2) warn "armarium update rejected (rc=2) — usage/preflight error (bad revision, no docker, unset ARMARIUM_DB, unreadable queue, unwritable .env), nothing touched, or the image did not build (running stack untouched, checkout may have moved); /opt/armarium-repo/deploy/update.sh says what" ;;
         3) warn "armarium: updated, doctor WARN only (rc=3) — stack kept, read the doctor lines above" ;;
         4) warn "armarium update did not verify (rc=4): rolled back to the previous sha; health and heartbeat pass and the doctor is green or WARN only — the update is reverted, not half-applied" ;;
         5) warn "armarium update did not verify (rc=5) and the rollback did not verify either — the stack may be broken: docker compose ps / logs in /opt/armarium-repo" ;;

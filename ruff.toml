@@ -29,6 +29,7 @@ ignore = [
 "deploy/**" = ["T20"]
 "app/main.py" = ["T20"]
 "app/doctor.py" = ["T20"]
+"app/drain.py" = ["T20"]
 "app/adapters_runtime.py" = ["T20"]
 "app/guest/**" = ["T20"]
 "app/library/reconcile.py" = ["T20"]

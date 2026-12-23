@@ -6,7 +6,7 @@ import json
 import socket
 import time
 
-from app import repo, scrape_contract, translate_contract
+from app import jobs, repo, scrape_contract, translate_contract
 from app.db import DB
 from app.store import Store
 from app.translate_contract import Job
@@ -96,7 +96,15 @@ def dispatch(
     limit = float(provider.get("agent_timeout_s") or 0) or translate_contract.DEFAULT_TIMEOUT_S
     room = int(provider.get("agent_concurrency") or translate_contract.DEFAULT_CONCURRENCY)
     # The count and the record are one transaction, so two loops never both see the last free slot.
+    # The drain hold is checked in the same transaction: a loop that claimed just before an update
+    # held the queue must not record a run the restart would orphan, so it waits instead.
     with db.write_transaction():
+        if jobs.draining(db):
+            return {
+                "ok": True,
+                "wait_s": BOX_FULL_RETRY_S,
+                "waiting": "the queue is held by an update's drain",
+            }
         busy = len(repo.runs_in_flight(db, limit))
         if busy >= max(1, room):
             return {

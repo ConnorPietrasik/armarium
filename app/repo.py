@@ -507,6 +507,29 @@ def finish_agent_run(
     )
 
 
+def close_dispatched_before(db: DB, cutoff: float, *, reason: str, ts: float) -> list[dict]:
+    """Close every run still `dispatched` or `running` before `cutoff`, and answer with the ones that went.
+
+    The state move is conditional and inside one transaction: a guest that posted back between the
+    read and the write keeps its `done` row, and only what this actually closed is handed back to
+    the queue by the caller.
+    """
+    out: list[dict] = []
+    with db.write_transaction():
+        rows = db.conn.execute(
+            "select * from agent_runs where state in ('dispatched', 'running') and dispatched_at < ?", (cutoff,)
+        ).fetchall()
+        for row in rows:
+            n = db.changed(
+                "update agent_runs set state = 'timeout', reason = ?, finished_at = ? where job_id = ? "
+                "and state in ('dispatched', 'running')",
+                (reason, ts, row["job_id"]),
+            )
+            if n == 1:
+                out.append(dict(row))
+    return out
+
+
 def agent_runs(db: DB, novel_id: int | None = None, *, limit: int = 50) -> list[dict]:
     sql = "select * from agent_runs"
     args: list = []

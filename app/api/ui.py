@@ -252,6 +252,19 @@ def create_ui_app(
             "worker_expected": len(want),
         }
 
+    def drain_state() -> dict:
+        """Is the queue held by an update's drain, and for how much longer?
+
+        A hold stops every loop from claiming while the loops keep beating and the jobs keep waiting,
+        so the panel has to be able to say so: without it a drain is indistinguishable from a queue
+        that has stopped. The same numbers the doctor reports as `queue_drain`.
+        """
+        flag = jobs.drain_flag(db)
+        if flag is None:
+            return {"held": False, "left_s": None, "by": None}
+        left = max(0.0, float(flag["until"]) - repo.now())
+        return {"held": True, "left_s": round(left, 1), "by": flag.get("by") or None}
+
     def library_of(novel_id: int) -> Library | None:
         row = repo.get_novel(db, novel_id)
         if row is None:
@@ -621,6 +634,7 @@ def create_ui_app(
                 gap_s=int(db.setting("site_request_gap_s") or 0),
                 quiet=QuietWindow.from_settings(db.setting("quiet_window")),
             ),
+            "drain": drain_state(),
             **worker_state(),
         }
 

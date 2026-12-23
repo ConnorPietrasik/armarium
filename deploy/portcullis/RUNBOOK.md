@@ -33,7 +33,7 @@ deliberately do not — the panel’s update gates on *every* service’s health
 the *whole stack*, so one Armarium healthcheck would roll back Traefik, Authelia and the GPU fleet.
 Blast radius, not convenience, decides it. The Services view still works from a separate project,
 because `panel-do list-containers` runs `docker ps -a` and filters the `panel.manage` label rather
-than reading any compose file. Rollback stays `deploy/update.sh --ref <previous sha>`.
+than reading any compose file. Rollback stays an ssh act: set `ARMARIUM_IMAGE_TAG` back to the previous sha in `.env` and run `docker compose up -d`.
 
 ## Landed: the draft check moved into the guest
 

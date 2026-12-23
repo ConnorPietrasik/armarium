@@ -65,6 +65,7 @@ function eventsPanel(events) {
 }
 
 async function render(fn) {
+  stopDrainWatch();
   const node = view();
   node.replaceChildren(h("p", { class: "muted" }, "loading…"));
   try {
@@ -72,6 +73,90 @@ async function render(fn) {
   } catch (e) {
     node.replaceChildren(h("p", { class: "err" }, `could not load: ${e.message}`));
   }
+}
+
+/* --- the update's hold on the queue ----------------------------------------- */
+
+/* A drain stops every loop from claiming while the loops go on beating and the jobs go on waiting,
+   which is exactly what a queue that has stopped looks like. The panel therefore has to say the hold
+   is there, and how much of it is left — otherwise the first thing an operator sees during an update
+   is a queue that appears to have died.
+
+   The countdown re-reads /api/queue on its own timer and replaces this one node, rather than
+   re-rendering the page: Operations is where the model router is typed into, and a view that redraws
+   itself under the keyboard is worse than one that is a few seconds stale. */
+
+let drainWatch = null;
+
+function stopDrainWatch() {
+  if (drainWatch) clearTimeout(drainWatch);
+  drainWatch = null;
+}
+
+const humanWait = (s) => {
+  const total = Math.max(1, Math.round(s));
+  if (total < 90) return `${total}s`;
+  if (total < 3600) return `${Math.floor(total / 60)}m`;
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  return mins ? `${hours}h ${mins}m` : `${hours}h`;
+};
+
+function drainBody(d) {
+  const left = d.left_s === null || d.left_s === undefined ? null : d.left_s;
+  return h("div", { class: "drain" },
+    h("div", {},
+      h("b", {}, "Queue held — an update is draining it"),
+      " ", h("span", { class: "muted" }, "no new work is dispatched while the runs already out are posted back")),
+    h("div", { class: "muted small", style: "margin-top:4px" },
+      "Chapters wait; the loops are still alive, and the work runs again once the update finishes. ",
+      "This is not a fault."),
+    // The expiry is the hold's backstop (the wait plus an hour of slack), not an ETA for the update.
+    // Calling it one would have an operator waiting on a number that means something else.
+    h("div", { class: "muted small", style: "margin-top:2px" },
+      left === null ? "" : `The hold expires on its own in about ${humanWait(left)} — a backstop for an update that was killed, not an estimate. `,
+      d.by ? `Set by ${d.by}. ` : "",
+      "To let the queue go now: ", h("code", {}, "python -m app.drain --release")));
+}
+
+function drainBanner(q) {
+  const d = q.drain;
+  if (!d || !d.held) return null;
+  const box = h("div", { id: "drain-banner" }, drainBody(d));
+  const stop = () => {
+    if (drainWatch) clearTimeout(drainWatch);
+    drainWatch = null;
+  };
+  const tick = () => {
+    drainWatch = setTimeout(async () => {
+      drainWatch = null;
+      const live = document.getElementById("drain-banner");
+      // Gone means navigated away. A *different* banner means a newer render replaced this one, and
+      // this closure's timer is not the one that belongs to it.
+      if (!live || live !== box) return;
+      try {
+        const fresh = await api("/api/queue");
+        const still = document.getElementById("drain-banner");
+        if (!still || still !== box) return;
+        if (!fresh.drain || !fresh.drain.held) {
+          // The update finished. Take the banner away rather than empty it, and stop watching.
+          still.remove();
+          stop();
+          return;
+        }
+        still.replaceChildren(drainBody(fresh.drain));
+        tick();
+      } catch {
+        // A missed poll is not worth a broken page, and not worth stopping either: the hold is
+        // still held until something says otherwise. But a banner that is gone or replaced while
+        // the poll was in flight must not reschedule this closure's timer either.
+        if (document.getElementById("drain-banner") !== box) return;
+        tick();
+      }
+    }, 20000);
+  };
+  tick();
+  return box;
 }
 
 /* --- library --------------------------------------------------------------- */
@@ -759,6 +844,7 @@ async function ops() {
 
   return h("section", {},
     h("h1", {}, "Operations"),
+    drainBanner(q),
     h("div", { class: "muted" }, "queue: ",
       Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(" · ") || "empty"),
     h("div", { class: "row", style: "margin:4px 0" }, beat),

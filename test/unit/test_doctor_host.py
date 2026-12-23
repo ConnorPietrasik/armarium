@@ -965,6 +965,40 @@ def test_a_garbled_heartbeat_is_treated_as_none(db):
     assert doctor_check_worker(db).state == "warn"
 
 
+# --- the update's hold on the queue -----------------------------------------
+
+
+def test_the_doctor_says_when_an_update_is_holding_the_queue(db, monkeypatch):
+    from app import drain, jobs
+    from app.doctor import _how_long, check_queue_drain
+
+    c = check_queue_drain(db)
+    assert c.name == "queue_drain" and c.state == "ok" and "no hold" in c.detail
+
+    drain.hold(db, 600, by="deploy/update.sh")
+    c = check_queue_drain(db)
+    assert c.state == "warn" and "deploy/update.sh" in c.detail and "10m" in c.detail, c.detail
+    assert "--release" in c.detail
+
+    # deploy/update.sh keeps the hold through its final doctor and says so: expected, not a warning.
+    assert check_queue_drain(db, expect_drain=True).state == "ok"
+    monkeypatch.setenv("ARMARIUM_DOCTOR_EXPECT_DRAIN", "1")
+    assert check_queue_drain(db).state == "ok"
+    monkeypatch.delenv("ARMARIUM_DOCTOR_EXPECT_DRAIN")
+    assert check_queue_drain(db).state == "warn"
+
+    drain.release(db)
+    assert check_queue_drain(db).state == "ok"
+
+    # An expired flag from a killed update is not a hold, and a garbled one must not raise.
+    drain.hold(db, -1)
+    assert check_queue_drain(db).state == "ok"
+    db.set_setting(jobs.DRAIN_KEY, "draining")
+    assert check_queue_drain(db).state == "ok"
+
+    assert (_how_long(45), _how_long(250), _how_long(3900), _how_long(3599)) == ("45s", "4m", "1h 05m", "59m")
+
+
 # --- the whole host section --------------------------------------------------
 
 

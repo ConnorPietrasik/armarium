@@ -282,6 +282,54 @@ def test_finish_records_state_and_requeue_recovers(db, novel, chapter):
     assert jobs.counts(db)["ready"] == 1
 
 
+def test_drain_holds_claims_until_it_expires(db, novel, chapter):
+    _, chapter_id = chapter
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    assert jobs.draining(db) is False
+    db.set_setting(jobs.DRAIN_KEY, {"until": time.time() + 300})
+    assert jobs.draining(db) is True
+    assert jobs.claim(db, "w") is None
+    assert jobs.counts(db)["ready"] == 1, "held, not lost"
+    # A flag whose `until` has passed is a killed update, not a drain.
+    db.set_setting(jobs.DRAIN_KEY, {"until": time.time() - 1})
+    assert jobs.draining(db) is False
+    assert jobs.claim(db, "w") is not None
+
+
+def test_redo_only_hands_back_a_row_a_dispatch_left_behind(db, novel, chapter):
+    """`redo` must not clobber a row already decided: only `done`/`claimed` rows come back."""
+    _, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    assert jobs.redo(db, jid, reason="x") == 0, "a ready row is already in the queue"
+    assert jobs.row(db, jid)["state"] == "ready"
+    db.write("update jobs set state = 'done' where id = ?", (jid,))
+    assert jobs.redo(db, jid, reason="x") == 1
+    assert jobs.row(db, jid)["state"] == "ready"
+    db.write("update jobs set state = 'parked' where id = ?", (jid,))
+    assert jobs.redo(db, jid, reason="x") == 0, "a parked row is a person's, not the queue's"
+    assert jobs.row(db, jid)["state"] == "parked"
+
+
+def test_a_malformed_drain_flag_is_not_a_drain(db, novel, chapter):
+    _, chapter_id = chapter
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    db.set_setting(jobs.DRAIN_KEY, "draining")
+    assert jobs.draining(db) is False
+    assert jobs.claim(db, "w") is not None
+
+
+def test_drain_flag_is_the_flag_once_read(db):
+    """Reporters read the flag once: in force, it comes back whole; expired or garbled, None."""
+    assert jobs.drain_flag(db) is None
+    db.set_setting(jobs.DRAIN_KEY, {"until": time.time() + 300, "by": "deploy/update.sh"})
+    flag = jobs.drain_flag(db)
+    assert flag is not None and flag["by"] == "deploy/update.sh" and flag["until"] > time.time()
+    db.set_setting(jobs.DRAIN_KEY, {"until": time.time() - 1, "by": "deploy/update.sh"})
+    assert jobs.drain_flag(db) is None
+    db.set_setting(jobs.DRAIN_KEY, {"until": True})
+    assert jobs.drain_flag(db) is None
+
+
 def test_run_window_only_defers_work(db):
     assert jobs.window_blocks({"start": "22:00", "end": "08:00"}, _at(3, 0)) is False
     assert jobs.window_blocks({"start": "22:00", "end": "08:00"}, _at(12, 0)) is True

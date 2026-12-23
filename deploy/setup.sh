@@ -387,7 +387,7 @@ env_put ARMARIUM_GID "$SVC_GID"
 env_put ARMARIUM_IMAGE_TAG "$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo dev)"
 echo "  not started by this script: run deploy/doctor.sh, then 'make up' from $REPO (builds the image, then starts it)."
 echo "  (the state lives under $(dirname "$ARMARIUM_STORE"), owned by $SVC_UID:$SVC_GID; the image is"
-echo "   tagged with the checkout's sha, so rollback is deploy/update.sh --ref <previous>)"
+echo "   tagged with the checkout's sha)"
 
 # --- the guest: image, domain, boot unit --------------------------------------------------
 if command -v virsh >/dev/null; then

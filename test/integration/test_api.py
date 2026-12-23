@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app import jobs, repo
+from app import drain, jobs, repo
 from app.quiet import QuietWindow
 from app.worker import Worker
 
@@ -196,6 +196,32 @@ def test_queue_and_reading_position_drive_priority(ui_client, db, seeded):
 
 def db_read_last_read(db, novel_id):
     return db.conn.execute("select last_read_number n from novels where id = ?", (novel_id,)).fetchone()["n"]
+
+
+def test_the_queue_says_when_an_update_is_holding_it(ui_client, db):
+    """A drain stops every loop claiming while the loops keep beating, which is what a queue that has
+    stopped looks like from the outside. The panel needs the hold and its countdown to tell the two
+    apart, and the doctor is behind a button on the same page — it cannot be the only place."""
+    assert ui_client.get("/api/queue").json()["drain"] == {"held": False, "left_s": None, "by": None}
+
+    drain.hold(db, 600, by="deploy/update.sh")
+
+    held = ui_client.get("/api/queue").json()["drain"]
+    assert held["held"] is True
+    assert held["by"] == "deploy/update.sh"
+    assert 590 < held["left_s"] <= 600, held
+
+    drain.release(db)
+
+    assert ui_client.get("/api/queue").json()["drain"]["held"] is False
+
+
+def test_an_expired_hold_is_not_a_hold(ui_client, db):
+    """A flag left behind by a killed update has expired; reporting it as a live hold would keep an
+    operator waiting on a queue that is in fact free to claim again."""
+    drain.hold(db, -1, by="deploy/update.sh")
+
+    assert ui_client.get("/api/queue").json()["drain"] == {"held": False, "left_s": None, "by": None}
 
 
 def test_retry_and_resume_requeue_work(ui_client, seeded, db):

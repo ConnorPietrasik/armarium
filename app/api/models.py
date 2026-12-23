@@ -74,6 +74,7 @@ __all__ = [
     "Job",
     "SitePace",
     "WorkerState",
+    "Drain",
     "Queue",
     "QuietWindow",
     "Settings",
@@ -696,10 +697,25 @@ class SitePace(Payload):
     due: bool
 
 
+class Drain(Payload):
+    """An update's hold on the queue, and how much of it is left.
+
+    While the hold is in force no loop claims, and the loops go on beating while the jobs go on
+    waiting — which from the outside is exactly what a queue that has stopped looks like.
+    `left_s` is the difference: a hold counting down is an update, one that never appears and a
+    queue that never moves is a fault.
+    """
+
+    held: bool
+    left_s: float | None
+    by: str | None
+
+
 class Queue(WorkerState):
     counts: dict[str, int]
     jobs: list[Job]
     sites: list[SitePace]
+    drain: Drain
 
 
 class QuietWindow(Payload):

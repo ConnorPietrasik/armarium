@@ -195,7 +195,11 @@ agent_runs (job_id, role, novel_id, chapter_id, revision_id,
             translation_id, files_json, problems_json, directives_json,
             reason, tokens_in, tokens_out, reasoning_tokens,
             dispatched_at, finished_at)
-  state: dispatched|done|refused
+  state: dispatched|done|refused|timeout — `timeout` is a run the
+  guest never answered for, past its own `agent_timeout_s` plus a
+  grace; the update's drain closes it and hands the chapter back to
+  the queue (the loop only closes the run when parking a chapter that
+  has had `agent_redispatch` more tries; otherwise it re-dispatches)
 ```
 
 The provider settings (base URL, model, `api_key_env`, extra headers,

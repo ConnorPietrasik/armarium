@@ -106,6 +106,52 @@ def check_worker(db: DB, *, expect: dict[str, int] | None = None) -> Check:
     return Check("worker_loop", OK, "; ".join(said))
 
 
+def _how_long(seconds: float) -> str:
+    """A duration an operator can hold in their head: `45s`, `30m`, `1h 05m`. A bare second count
+    makes them do the arithmetic while already worried about the queue."""
+    left = int(round(seconds))
+    if left < 60:
+        return f"{left}s"
+    if left < 3600:
+        return f"{left // 60}m"
+    hours, rest = divmod(left, 3600)
+    return f"{hours}h {rest // 60:02d}m"
+
+
+def check_queue_drain(db: DB, *, expect_drain: bool | None = None) -> Check:
+    """Is the queue held by an update's drain, and for how much longer?
+
+    A hold that outlives the update that set it — a SIGKILL, a panel timeout — stops every loop from
+    claiming, which reads as a stopped queue while the loops are beating and the jobs are waiting.
+    `deploy/update.sh` keeps the hold through its final doctor (so a failed doctor's rollback
+    cannot orphan a claim made during verification), so that one run says the hold is expected
+    instead of warning on every clean update. Any other doctor run warns.
+    """
+    from app import jobs
+
+    flag = jobs.drain_flag(db)
+    if flag is None:
+        return Check("queue_drain", OK, "no hold: loops claim freely")
+    left = max(0.0, float(flag["until"]) - repo.now())
+    if expect_drain is None:
+        expect_drain = os.environ.get("ARMARIUM_DOCTOR_EXPECT_DRAIN") == "1"
+    if expect_drain:
+        return Check(
+            "queue_drain",
+            OK,
+            f"held by {flag.get('by') or 'an update'} for another {_how_long(left)}: expected while the "
+            "update verifies; the hold is released once the update finishes",
+        )
+    return Check(
+        "queue_drain",
+        WARN,
+        f"held by {flag.get('by') or 'an update'} for another {_how_long(left)}: no loop claims, so "
+        "chapters wait while the loops keep beating — that is an update draining, not a queue that has "
+        "stopped. A hold from a killed update expires on its own; `python -m app.drain --release` "
+        "clears one by hand sooner",
+    )
+
+
 def check_db_writable(db: DB) -> Check:
     try:
         db.conn.execute("create table if not exists _doctor_probe (x integer)")
@@ -599,6 +645,7 @@ def run(
     host: bool | None = None,
     host_runner=None,
     domain: str = "armarium-guest",
+    expect_drain: bool | None = None,
 ) -> Report:
     rep = Report()
     if db is None:
@@ -615,6 +662,7 @@ def run(
     # Registrations from the live worker processes, with the environment's counts as the stand-in
     # for a box whose workers have not reported (yet, or past the prune window).
     rep.add_check(check_worker(db, expect=expected_loops(db, fallback=cfg.loop_counts())))
+    rep.add_check(check_queue_drain(db, expect_drain=expect_drain))
     rep.add_check(check_store(store, server=not local, prefix=cfg.store_prefix))
     rep.add_check(check_disk(cfg, store, server=not local))
     provider = Provider.from_settings(db.setting("provider") or {})

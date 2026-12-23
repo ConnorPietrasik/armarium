@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -26,23 +27,28 @@ def _git(repo: Path, *args: str) -> str:
     return out.stdout.strip()
 
 
-def _doctor_stub(style: str, count_file: Path) -> str:
-    """'ok' always passes, 'fail' always fails, 'first_ok' passes once then fails."""
+def _doctor_stub(style: str, count_file: Path, seq_file: Path) -> str:
+    """'ok' always passes, 'fail' always fails, 'first_ok' passes once then fails.
+
+    Every stub logs itself to `seq_file`, in the same stream as the drain calls, so a test can
+    tell whether a hold was still set when a doctor ran."""
+    head = f"#!/usr/bin/env bash\nprintf 'doctor\\n' >> {seq_file}\n"
     if style == "ok":
-        return "#!/usr/bin/env bash\nexit 0\n"
+        return head + "exit 0\n"
     if style == "fail":
-        return "#!/usr/bin/env bash\nexit 2\n"
+        return head + "exit 2\n"
     if style == "first_ok":
-        return f"""#!/usr/bin/env bash
-n=$(cat {count_file} 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {count_file}
-[ "$n" -eq 1 ] && exit 0
-exit 2
-"""
+        return (
+            head
+            + f"n=$(cat {count_file} 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {count_file}\n"
+            + '[ "$n" -eq 1 ] && exit 0\nexit 2\n'
+        )
     if style == "ok_fail_warn":
-        return f"""#!/usr/bin/env bash
-n=$(cat {count_file} 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {count_file}
-case "$n" in 1) exit 0 ;; 2) exit 2 ;; *) exit 1 ;; esac
-"""
+        return (
+            head
+            + f"n=$(cat {count_file} 2>/dev/null || echo 0); n=$((n + 1)); echo $n > {count_file}\n"
+            + 'case "$n" in 1) exit 0 ;; 2) exit 2 ;; *) exit 1 ;; esac\n'
+        )
     raise ValueError(style)
 
 
@@ -71,7 +77,11 @@ def host(tmp_path: Path):
     curl_log = tmp_path / "curl.log"
     docker_behaviour = tmp_path / "docker.behaviour"
     doctor_count = tmp_path / "doctor.count"
+    seq_log = tmp_path / "seq.log"
+    queue_behaviour_file = tmp_path / "queue.behaviour"
+    py_log = tmp_path / "py.log"
     docker_behaviour.write_text("ok", encoding="utf-8")
+    queue_behaviour_file.write_text("ok", encoding="utf-8")
 
     (bin_dir / "docker").write_text(
         f"""#!/usr/bin/env bash
@@ -79,6 +89,9 @@ printf '%s\\n' "$*" >> {docker_log}
 if [ "$1" = compose ] && [ "$2" = build ]; then printf '%s\\n' "${{ARMARIUM_DEPS_BUCKET:-}}" >> {bucket_log}; fi
 if [ "$1" = compose ] && [ "$2" = build ] && [ "$(cat {docker_behaviour})" = build_fail ]; then
   exit 1
+fi
+if [ "$1" = compose ] && [ "$2" = build ] && [ "$(cat {docker_behaviour})" = build_slow ]; then
+  sleep 2
 fi
 exit 0
 """,
@@ -88,10 +101,42 @@ exit 0
         f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {curl_log}\nexit 0\n",
         encoding="utf-8",
     )
+    # The python the script borrows: it answers `app.drain` the way the real one does — a line
+    # saying what it did, and 2 when it cannot read the queue — and records every call, so a test
+    # can tell a hold from a release.
     (bin_dir / "fakepy").write_text(
-        """#!/usr/bin/env bash
+        f"""#!/usr/bin/env bash
+if [ "$1" = "-m" ] && [ "$2" = "app.drain" ]; then
+  shift 2
+  printf 'drain %s\\n' "$*" >> {py_log}
+  printf 'drain %s\\n' "$*" >> {seq_log}
+  printf 'drain-timeout=%s\n' "${{ARMARIUM_DRAIN_TIMEOUT_S:-<unset>}}" >> {py_log}
+  behaviour=$(cat {queue_behaviour_file})
+  [ "$behaviour" = fail ] && {{ echo "cannot drain the queue" >&2; exit 2; }}
+  case " $* " in *" --release "*) exit 0 ;; esac
+  case " $* " in *" --hold "*) exit 0 ;; esac
+  case " $* " in *--dry-run*)
+    echo "  would hold the queue for up to 1m: 1 run out to the guest, 0 jobs in hand"
+    echo "    then close and re-queue whatever the guest does not answer for (1 run and 0 jobs now)"
+    exit 0 ;;
+  esac
+  case "$behaviour" in
+    drain_never)
+      echo "  going on with 1 run still out and 0 jobs in hand"
+      echo "    an answer that posts later is still applied; a job in hand is reclaimed by the new"
+      echo "    worker; a run the guest never answers for is closed and re-queued"
+      ;;
+    drain_once)
+      echo "  draining: 1 run out to the guest, 0 jobs in hand — waiting up to 1m for the guest to post back"
+      echo "  drained: the guest has posted back and no queue job is in hand"
+      ;;
+    *) echo "  drained: the guest has posted back and no queue job is in hand" ;;
+  esac
+  exit 0
+fi
 input=$(cat)
-case "$input" in *agent_runs*) echo 0 ;; *) exit 0 ;; esac
+printf '%s\\n---\\n' "$input" >> {py_log}
+exit 0
 """,
         encoding="utf-8",
     )
@@ -104,7 +149,7 @@ case "$input" in *agent_runs*) echo 0 ;; *) exit 0 ;; esac
     _git(repo, "config", "user.email", "test@example.invalid")
     _git(repo, "config", "user.name", "test")
 
-    def run(
+    def _prepare(
         *,
         v1_doctor: str,
         v2_doctor: str,
@@ -117,9 +162,13 @@ case "$input" in *agent_runs*) echo 0 ;; *) exit 0 ;; esac
         env_readonly: bool = False,
         deps_max_age_env: str | None = None,
         v1_deps_bucket: bool = True,
-    ) -> dict:
-        v1 = _commit(repo, message="v1", doctor=_doctor_stub(v1_doctor, doctor_count), deps_bucket=v1_deps_bucket)
-        v2 = _commit(repo, message="v2", doctor=_doctor_stub(v2_doctor, doctor_count))
+        queue_behaviour: str = "ok",
+        drain_timeout: str | None = None,
+        drain_timeout_env: str | None = None,
+        docker_behaviour_override: str | None = None,
+    ) -> tuple[dict, Path, str, str]:
+        v1 = _commit(repo, message="v1", doctor=_doctor_stub(v1_doctor, doctor_count, seq_log), deps_bucket=v1_deps_bucket)
+        v2 = _commit(repo, message="v2", doctor=_doctor_stub(v2_doctor, doctor_count, seq_log))
         if dirty:
             (repo / "f").write_text("dirty\n", encoding="utf-8")
         (repo / "db.sqlite3").touch()
@@ -130,26 +179,25 @@ case "$input" in *agent_runs*) echo 0 ;; *) exit 0 ;; esac
             env += "ARMARIUM_PORT=8790\n"
         if deps_max_age_env is not None:
             env += f"ARMARIUM_DEPS_MAX_AGE_DAYS={deps_max_age_env}\n"
+        if drain_timeout_env is not None:
+            env += f"ARMARIUM_DRAIN_TIMEOUT_S={drain_timeout_env}\n"
         (repo / ".env").write_text(env, encoding="utf-8")
         if env_readonly:
             (repo / ".env").chmod(0o444)
-        if queue_fails:
-            (bin_dir / "fakepy").write_text(
-                '#!/usr/bin/env bash\ninput=$(cat)\ncase "$input" in *agent_runs*) exit 1 ;; *) exit 0 ;; esac\n',
-                encoding="utf-8",
-            )
-        docker_behaviour.write_text("build_fail" if build_fails else "ok", encoding="utf-8")
+        queue_behaviour_file.write_text("fail" if queue_fails else queue_behaviour, encoding="utf-8")
+        py_log.write_text("", encoding="utf-8")
+        seq_log.write_text("", encoding="utf-8")
+        docker_behaviour.write_text(docker_behaviour_override or ("build_fail" if build_fails else "ok"), encoding="utf-8")
         env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHON": str(bin_dir / "fakepy")}
         # An ambient deps-age value would mask the .env/default behaviour under test.
         env.pop("ARMARIUM_DEPS_MAX_AGE_DAYS", None)
         env.pop("ARMARIUM_DEPS_BUCKET", None)
-        proc = subprocess.run(
-            ["bash", str(repo / "deploy" / "update.sh"), *args],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
-        )
+        env.pop("ARMARIUM_DRAIN_TIMEOUT_S", None)
+        if drain_timeout is not None:
+            env["ARMARIUM_DRAIN_TIMEOUT_S"] = drain_timeout
+        return env, repo, v1, v2
+
+    def _collect(*, proc, repo: Path, v1: str, v2: str) -> dict:
         return {
             "proc": proc,
             "repo": repo,
@@ -160,8 +208,43 @@ case "$input" in *agent_runs*) echo 0 ;; *) exit 0 ;; esac
             "buckets": bucket_log.read_text(encoding="utf-8").splitlines() if bucket_log.is_file() else [],
             "curl": curl_log.read_text(encoding="utf-8").splitlines() if curl_log.is_file() else [],
             "doctor_calls": int(doctor_count.read_text(encoding="utf-8")) if doctor_count.is_file() else 0,
+            "py": py_log.read_text(encoding="utf-8") if py_log.is_file() else "",
+            "seq": seq_log.read_text(encoding="utf-8").splitlines() if seq_log.is_file() else [],
         }
 
+    def run(**kwargs) -> dict:
+        env, repo, v1, v2 = _prepare(**kwargs)
+        proc = subprocess.run(
+            ["bash", str(repo / "deploy" / "update.sh"), *kwargs.get("args", ())],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        return _collect(proc=proc, repo=repo, v1=v1, v2=v2)
+
+    def start(*, v1_doctor: str, v2_doctor: str, sig: int, **kwargs) -> dict:
+        """Run with a slow build, signal the script once the build starts, and collect."""
+        env, repo, v1, v2 = _prepare(v1_doctor=v1_doctor, v2_doctor=v2_doctor, docker_behaviour_override="build_slow", **kwargs)
+        proc = subprocess.Popen(
+            ["bash", str(repo / "deploy" / "update.sh"), *kwargs.get("args", ())],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        deadline = time.time() + 10
+        while time.time() < deadline and not (docker_log.is_file() and "compose build" in docker_log.read_text(encoding="utf-8")):
+            time.sleep(0.05)
+        if proc.poll() is not None or not docker_log.is_file():
+            proc.kill()
+            raise AssertionError("the update never reached the build")
+        os.kill(proc.pid, sig)
+        stdout, stderr = proc.communicate(timeout=30)
+        done = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+        return _collect(proc=done, repo=repo, v1=v1, v2=v2)
+
+    run.start = start  # type: ignore[attr-defined]
     return run
 
 
@@ -188,6 +271,11 @@ def test_the_precondition_runs_the_running_images_doctor_not_the_checkouts(host)
     # Precondition from v1 passes, final doctor (v2) fails, rollback to v1 verifies.
     assert out["proc"].returncode == 4, out["proc"].stdout + out["proc"].stderr
     assert out["head"] == out["v1"]
+    # The hold stays through the final doctor, so the rollback re-holds (refreshing it) before its
+    # `up` and releases again once it has beaten.
+    assert "drain --hold" in out["py"], out["py"]
+    assert out["py"].index("drain --hold") < out["py"].rindex("drain --release"), out["py"]
+    assert sum(1 for call in out["docker"] if call.startswith("compose up")) == 2, out["docker"]
 
 
 def test_a_build_failure_is_exit_2_and_leaves_the_stack_untouched(host):
@@ -195,6 +283,7 @@ def test_a_build_failure_is_exit_2_and_leaves_the_stack_untouched(host):
     assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
     assert out["head"] == out["v2"]
     assert not any(call.startswith("compose up") for call in out["docker"])
+    assert "drain --release" in out["py"], "a failed build left the queue held"
 
 
 def test_a_build_failure_with_no_previous_image_is_exit_2_not_5(host):
@@ -220,6 +309,7 @@ def test_a_rollback_whose_doctor_warns_is_exit_4(host):
     assert out["head"] == out["v1"]
     assert out["doctor_calls"] == 3
     assert "WARN only" in out["proc"].stderr
+    assert "drain --release" in out["py"], "the rollback left the queue held for its doctor"
 
 
 def test_a_build_failure_with_a_ref_is_exit_2_and_leaves_the_stack_untouched(host):
@@ -231,15 +321,29 @@ def test_a_build_failure_with_a_ref_is_exit_2_and_leaves_the_stack_untouched(hos
 
 
 def test_a_dirty_checkout_is_exit_2_not_1(host):
-    """A checkout refused for a dirty tree is preflight (2), not the in-flight gate (1)."""
+    """A checkout refused for a dirty tree is preflight (2), not the in-flight gate (1) — and it is
+    refused before any drain, so the queue is never held or reaped on a rejected update."""
     out = host(v1_doctor="ok", v2_doctor="ok", args=("--ref", "HEAD~1"), dirty=True)
     assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
     assert out["head"] == out["v2"]
     assert not out["docker"]
+    assert "drain" not in out["py"], out["py"]
 
 
-def test_a_queue_read_failure_is_exit_2_not_1(host):
-    """A queue query that fails is preflight (2), not the in-flight gate (1)."""
+def test_the_hold_stays_through_the_final_doctor(host):
+    """Releasing after the heartbeat would let the new worker claim work the rollback recreate
+    orphans if the final doctor fails, so the first release comes after the last doctor."""
+    out = host(v1_doctor="ok", v2_doctor="ok")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    seq = out["seq"]
+    initial = next(i for i, line in enumerate(seq) if line.startswith("drain") and not line.startswith("drain --"))
+    last_doctor = len(seq) - 1 - seq[::-1].index("doctor")
+    assert initial < last_doctor, seq
+    assert seq.index("drain --release") > last_doctor, seq
+
+
+def test_a_queue_read_failure_is_exit_2(host):
+    """A queue this cannot read is preflight (2): nothing was touched, and not because of a drain."""
     out = host(v1_doctor="ok", v2_doctor="ok", queue_fails=True)
     assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
     assert out["head"] == out["v2"]
@@ -371,3 +475,61 @@ def test_dry_run_does_not_validate_the_deps_age(host):
     out = host(v1_doctor="ok", v2_doctor="ok", args=("--dry-run",), deps_max_age_env="bogus")
     assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
     assert not out["docker"]
+
+
+def test_an_in_flight_run_drains_instead_of_refusing(host):
+    """One run out, then the guest posts back: the queue is held, waited for, and released."""
+    out = host(v1_doctor="ok", v2_doctor="ok", queue_behaviour="drain_once", drain_timeout="60")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["head"] == out["v2"]
+    assert any(call.startswith("compose build") for call in out["docker"])
+    assert any(call.startswith("compose up") for call in out["docker"])
+    assert "drain " in out["py"], "the queue was never held"
+    assert "drain --release" in out["py"], "the queue was never let go"
+    assert "draining: 1 run out" in out["proc"].stdout, "the fake never simulated an in-flight run"
+    assert "drained" in out["proc"].stdout
+
+
+def test_a_drain_that_never_finishes_goes_on_rather_than_refusing(host):
+    """A run that never posts back is settled and the update carries on: the work goes back to the
+    queue either way, so a queue that will not empty is not a reason to stop."""
+    out = host(v1_doctor="ok", v2_doctor="ok", queue_behaviour="drain_never", drain_timeout="1")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["head"] == out["v2"]
+    assert any(call.startswith("compose build") for call in out["docker"])
+    assert "going on with" in out["proc"].stdout
+    assert "drain --release" in out["py"], "the queue was left held by an update that finished"
+
+
+def test_dry_run_reports_a_drain_without_holding_the_queue(host):
+    """--dry-run touches nothing: it says what a drain would do and sets no flag."""
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--dry-run",), queue_behaviour="drain_once")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert not out["docker"]
+    assert "drain --dry-run" in out["py"]
+    assert "drain --release" not in out["py"], "a dry run held the queue and let it go"
+    assert "would hold the queue" in out["proc"].stdout
+
+
+def test_a_caller_drain_timeout_beats_the_env_file(host):
+    """The panel's per-invocation 60s must survive an .env that sets a longer wait."""
+    out = host(v1_doctor="ok", v2_doctor="ok", drain_timeout="60", drain_timeout_env="1800")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert "drain-timeout=60" in out["py"], out["py"]
+    assert "drain-timeout=1800" not in out["py"], out["py"]
+
+
+def test_the_env_drain_timeout_is_used_when_the_caller_sets_none(host):
+    out = host(v1_doctor="ok", v2_doctor="ok", drain_timeout_env="1800")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert "drain-timeout=1800" in out["py"], out["py"]
+
+
+@pytest.mark.parametrize("sig, code", [(signal.SIGTERM, 143), (signal.SIGINT, 130)])
+def test_a_signal_during_the_build_releases_and_aborts(host, sig, code):
+    """A kill mid-build lets the queue go and stops the update, instead of resuming into the up."""
+    out = host.start(v1_doctor="ok", v2_doctor="ok", sig=sig)
+    assert out["proc"].returncode == code, out["proc"].stdout + out["proc"].stderr
+    assert any(call.startswith("compose build") for call in out["docker"])
+    assert not any(call.startswith("compose up") for call in out["docker"]), out["docker"]
+    assert "drain --release" in out["py"], out["py"]

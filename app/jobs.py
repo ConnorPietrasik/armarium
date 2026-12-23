@@ -30,6 +30,11 @@ METADATA_PRIORITY = 1
 DEFAULT_PRIORITY = 5
 AHEAD_OF_READER = 3
 ARCHIVED_PREFIX = "archived:"
+# `deploy/update.sh` sets this while it drains: `claim` refuses and `agent_dispatch.dispatch`
+# refuses to record a run while it is in force, so nothing new is dispatched to the guest while
+# the runs already out are posted back. A value whose `until` has passed is a stale flag from a
+# killed update, not a drain, so the flag expires on its own.
+DRAIN_KEY = "drain"
 
 
 @dataclass(frozen=True)
@@ -107,6 +112,26 @@ def enqueue(
     )
 
 
+def drain_flag(db: DB, *, ts: float | None = None) -> dict | None:
+    """The hold's flag, read once, if it is in force at `ts`; else None.
+
+    One read, so a caller reporting `until`/`by` cannot see a hold that was released
+    between a draining check and a second read of the setting.
+    """
+    flag = db.setting(DRAIN_KEY)
+    if not isinstance(flag, dict):
+        return None
+    until = flag.get("until")
+    if not isinstance(until, (int, float)) or isinstance(until, bool):
+        return None
+    return flag if (ts if ts is not None else now()) < float(until) else None
+
+
+def draining(db: DB, *, ts: float | None = None) -> bool:
+    """True while an update's drain is in force: claims are held, not taken."""
+    return drain_flag(db, ts=ts) is not None
+
+
 def claim(
     db: DB,
     worker: str,
@@ -132,6 +157,10 @@ def claim(
         where += " and type in (" + ",".join("?" for _ in types) + ")"
         args += list(types)
     with db.write_transaction():
+        # Inside the transaction, so a hold set between the check and the claim cannot be
+        # slipped past: the claim and the hold decision are one atomic step.
+        if draining(db, ts=ts):
+            return None
         row = db.conn.execute(
             f"select j.* from jobs j left join chapters c on c.id = j.chapter_id "
             f"where {where} order by j.priority asc, (c.number is null) asc, c.number asc, "
@@ -244,6 +273,22 @@ def release_slot_claims(db: DB, pattern: str, *, alive: Callable[[str], bool] | 
         f"update jobs set state = 'ready', claimed_by = null, claimed_at = null, not_before = null "
         f"where state = 'claimed' and id in ({marks})",
         tuple(ids),
+    )
+
+
+def redo(db: DB, job_id: int, *, reason: str) -> int:
+    """Hand one row back to the queue from the state a dispatch left it in, for work that runs again.
+
+    A dispatched run closes its queue row when it is *sent*, so the row of a run the guest never
+    answered for is `done` while the chapter has no answer at all. Only `done` and `claimed` rows
+    are handed back: a row already `ready`, `failed` or `parked` has been decided by someone else,
+    and re-queueing it would clobber that decision. `attempts` is kept: it is what bounds how many
+    times the guest gets to be silent about one chapter.
+    """
+    return db.changed(
+        "update jobs set state = 'ready', claimed_by = null, claimed_at = null, finished_at = null, "
+        "last_error = ?, not_before = null where id = ? and state in ('done', 'claimed')",
+        (reason, job_id),
     )
 
 

@@ -184,8 +184,28 @@ make image | down | ps | logs
 ```
 
 Dependencies float within the `>=x,<MAJOR` ranges in `pyproject.toml`;
-a new major is a deliberate edit. `make update` refuses to restart while
-an agent run is in flight.
+a new major is a deliberate edit. `make update` holds the queue (the
+loop claims no new work) before it rebuilds, waits for the guest to post
+back the agent runs already out, then closes and re-queues whatever the
+guest never answers for; it goes on either way — a queue that will not
+empty is no longer a reason to refuse the update.
+`ARMARIUM_DRAIN_TIMEOUT_S` is how long it waits, not when it gives up
+(default: one `agent_timeout_s`, floored at 1800s). An agent run the
+guest never answers is closed by the update, which runs where you watch
+— and only past the guest's own bound (`agent_timeout_s` plus a grace),
+where the guest has already killed its run. A run the update abandons young is left
+alone: an answer posting later is still applied, a job in hand is
+reclaimed by the new worker, and a chapter whose run never answers is
+waited on, re-dispatched and then parked by the loop that picks it up
+again, bounded by `agent_redispatch` (the loop closes the run only when
+it parks). No background timer closes a run: only the update's drain,
+and the loop when it picks the chapter up again. A held queue is visible
+in three places, because the loop goes on beating while the jobs go on
+waiting and a drain otherwise reads as a queue that has stopped: the
+update's own output, the doctor (`queue_drain`), and the Operations
+screen, which says the queue is held and how much of the hold is left.
+`python -m app.drain --release` clears a hold by hand; a hold from a
+killed update expires on its own.
 
 ## The API contract
 

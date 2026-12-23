@@ -157,6 +157,14 @@ pre.raw {
 .kv { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px; font-size: 13.5px; }
 .kv div:nth-child(odd) { color: var(--muted); }
 
+/* The update's hold on the queue. It is a warning, not an error: work is paused on purpose, and the
+   line has to read as "expected, here is how long" rather than as something broken. */
+.drain {
+  margin: 10px 0; padding: 10px 12px; font-size: 13.5px;
+  background: #2a2718; border: 1px solid #4a4029; border-left-width: 3px; border-radius: 6px;
+}
+.drain code { font-size: 12.5px; color: var(--ink); }
+
 /* The one destructive control in the SPA, on an archived novel only. It has to look different from
    "Re-queue failed work" because the two are not recoverable in the same way. */
 button.danger { color: var(--fail); border-color: #4a2c2c; }

@@ -677,7 +677,12 @@ class Worker:
         )
 
     def silent_run_guard(self, job: Job, role: str, in_flight: dict | None, *, subject: str) -> dict | None:
-        """Wait, re-dispatch, or stop: what to do with a run the box has not answered."""
+        """Wait, re-dispatch, close, or stop: what the newest run of this chapter+role owes the queue."""
+        if in_flight is not None and str(in_flight["state"]) == "done" and int(in_flight.get("queue_job_id") or 0) == int(job.id):
+            # This very row dispatched the run that answered it, and the loop that sent it died before
+            # it could close the row — an update, an OOM. The answer was applied when the guest
+            # posted, so the chapter is done and dispatching again would only translate it twice.
+            return {"ok": True, "status": f"{role}: run {str(in_flight['job_id'])[:12]} already answered this job"}
         if in_flight is None or in_flight["state"] != "dispatched":
             return None
         settings = dict(self.db.setting("provider") or {})

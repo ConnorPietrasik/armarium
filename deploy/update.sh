@@ -2,6 +2,13 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
+# The caller's drain wait beats .env: the panel sets it per-invocation (60s, under its own
+# 660s cap), and .env must not silently replace it with a longer wait.
+DRAIN_TIMEOUT_WAS_SET=0
+if [ -n "${ARMARIUM_DRAIN_TIMEOUT_S+x}" ]; then
+  DRAIN_TIMEOUT_WAS_SET=1
+  DRAIN_TIMEOUT_CALLER="$ARMARIUM_DRAIN_TIMEOUT_S"
+fi
 ENV_FILE="${ARMARIUM_ENV_FILE:-$REPO/.env}"
 if [ -f "$ENV_FILE" ]; then
   [ -r "$ENV_FILE" ] || { echo "cannot read $ENV_FILE: run this with sudo" >&2; exit 2; }
@@ -13,6 +20,9 @@ if [ -f "$ENV_FILE" ]; then
     v="${v%\"}"; v="${v#\"}"; v="${v%\'}"; v="${v#\'}"
     export "$n=$v"
   done < "$ENV_FILE"
+fi
+if [ "$DRAIN_TIMEOUT_WAS_SET" = "1" ]; then
+  export ARMARIUM_DRAIN_TIMEOUT_S="$DRAIN_TIMEOUT_CALLER"
 fi
 # The host venv is still needed: this script reads the queue out of the database directly, and the
 # doctor it ends with runs from this checkout.
@@ -27,13 +37,13 @@ while [ $# -gt 0 ]; do case "$1" in
     DEPS_MAX_AGE_ARG="$2"; shift 2;;
   --dry-run) DRY=1; shift;;
   --unit) echo "--unit is gone: the app is three compose services now, and 'docker compose up -d' recreates" \
-    "whichever changed. Roll back with --ref <previous sha>." >&2; exit 2;;
-  *) echo "unknown argument: $1 (try --ref, --dry-run, --deps-max-age)" >&2; exit 2;; esac; done
+    "whichever changed." >&2; exit 2;;
+  *) echo "unknown argument: $1 (try --dry-run, --deps-max-age)" >&2; exit 2;; esac; done
 if [ "$DRY" = "0" ]; then
   # Deps age floor (Servitor's IMAGE_MAX_AGE_DAYS, default 7): computed immediately after
-  # argument parsing, before the DB / in-flight / docker / --ref preflights, the precondition
+  # argument parsing, before the DB / docker / revision preflights, the precondition
   # doctor and any git checkout, so a bad value is reported as itself and the helper still
-  # exists when --ref moves to a sha that predates it. Exported before the first build so a
+  # exists when the checkout moves to a sha that predates it. Exported before the first build so a
   # rollback rebuild gets the same bucket. --deps-max-age beats .env/shell; otherwise .env
   # (loaded above) beats shell, then 7.
   if [ -n "$DEPS_MAX_AGE_ARG" ]; then ARMARIUM_DEPS_MAX_AGE_DAYS="$DEPS_MAX_AGE_ARG"; else ARMARIUM_DEPS_MAX_AGE_DAYS="${ARMARIUM_DEPS_MAX_AGE_DAYS:-7}"; fi
@@ -45,19 +55,42 @@ fi
 [ -f "$ARMARIUM_DB" ] || { echo "$ARMARIUM_DB does not exist: the stack has never run here. Start it" \
   "(docker compose up -d armarium-worker) — it creates its own database, and this script must not do it as root" >&2; exit 2; }
 
-RUNNING=$("$PY" - <<'PY'
-import os, sqlite3
-db = sqlite3.connect(os.environ["ARMARIUM_DB"], timeout=5)
-print(db.execute("select count(*) from agent_runs where state in ('dispatched','running')").fetchone()[0])
-PY
-) || { echo "cannot read agent_runs from $ARMARIUM_DB with $PY: preflight, not an in-flight gate (exit 2)" >&2; exit 2; }
-case "$RUNNING" in ''|*[!0-9]*) echo "cannot read agent_runs from $ARMARIUM_DB with $PY: unexpected reply $RUNNING (exit 2)" >&2; exit 2;; esac
-if [ "$RUNNING" != "0" ]; then
-  echo "$RUNNING agent run(s) in flight: an update would restart the app under a model that is " \
-       "still answering. Wait for the queue to drain (Operations -> queue), then run this again." >&2
-  exit 1
-fi
-# Usage/preflight validation, before the precondition doctor runs: a bad --ref or a missing docker
+# An update with work in flight drains instead of refusing. `app.drain` holds every claim (so the
+# build and the recreate cannot orphan a run that was only just started), waits for the guest to
+# post back, and then closes and re-queues whatever the guest will not answer for — the work goes
+# back to the queue either way, so a queue that will not empty is not a reason to stop. The hold
+# outlives the call, because the build and the recreate run under it: it is released once the
+# final doctor passes, and on every exit this script can make. The flag also expires on its own,
+# which is the backstop for the one exit no trap covers.
+drain_hold() { # a queue this cannot read, or a bad ARMARIUM_DRAIN_TIMEOUT_S, is preflight (exit 2)
+  if [ "$DRY" = "1" ]; then
+    "$PY" -m app.drain --dry-run || { echo "cannot read the queue in $ARMARIUM_DB with $PY: preflight, nothing was touched (exit 2)" >&2; exit 2; }
+    return
+  fi
+  # A drain that fails part-way may already have closed and re-queued runs (it releases the hold
+  # on its way out), so only the stack is untouched here: no rebuild has started.
+  "$PY" -m app.drain || { echo "cannot drain the queue in $ARMARIUM_DB with $PY: aborting before any rebuild (exit 2)" >&2; exit 2; }
+}
+drain_release() { "$PY" -m app.drain --release >/dev/null 2>&1 || true; }
+# Re-set the hold before a rollback `up`: the hold stays through the final doctor, but it may
+# have expired during verification, and without a hold the still-running stack could claim work
+# the rollback recreate would orphan. A failed re-hold must be said, not swallowed: the rollback
+# still proceeds, but unheld.
+drain_rehold() {
+  if ! "$PY" -m app.drain --hold >/dev/null 2>&1; then
+    echo "  warning: could not re-hold the queue before the rollback; continuing unheld" >&2
+    return 1
+  fi
+}
+# An INT/TERM trap that only releases lets the update resume once the foreground command
+# returns, so the handler must exit too. Disabling INT/TERM first stops a second signal
+# arriving while the release runs from re-entering it.
+stop_on_signal() { # stop_on_signal <128+signum>
+  trap - INT TERM
+  drain_release
+  exit "$1"
+}
+# Usage/preflight validation, before the precondition doctor runs: a bad revision or a missing docker
 # must be reported as itself, not masked by a slow doctor run (exit 2: nothing was touched).
 command -v docker >/dev/null || { echo "docker is not installed here: this box cannot run the app" >&2; exit 2; }
 if [ -n "$REF" ]; then
@@ -121,19 +154,29 @@ rollback_to() { # rollback_to <sha>: restore the previous checkout and its image
 }
 fail_update() { # the new code did not verify: restore what was running, then say so (4 = restored, doctor green or WARN only; 5 = not)
   echo "update to $(git_at) did not verify" >&2
+  # The hold is re-set before the rollback `up`: releasing it first would let the still-running
+  # stack claim work the rollback recreate would orphan. It is released after the rollback has
+  # beaten, and before any doctor runs — a held queue is not a fault of the stack being judged,
+  # and a WARN here would turn a clean rollback into a caveat.
   if [ "${STACK_TOUCHED:-0}" = "0" ]; then
     # Only `docker compose build` can fail before the up: nothing was started or stopped, so
-    # there is nothing to roll back to. Exit 2 (running stack untouched — the --ref checkout may
+    # there is nothing to roll back to. Exit 2 (running stack untouched — the checkout may
     # already have moved), not 5 (broken stack).
+    drain_release
     echo "  the image did not build: the running stack is untouched" >&2
     exit 2
   fi
   if [ -z "${PREV_SHA:-}" ]; then
     echo "  no previous image recorded in .env (ARMARIUM_IMAGE_TAG): cannot roll back" >&2
+    drain_release
     "$REPO/deploy/doctor.sh" || true
     exit 5
   fi
+  if ! drain_rehold; then
+    echo "  continuing the rollback without a hold (see warning above)" >&2
+  fi
   if rollback_to "$PREV_SHA"; then
+    drain_release
     echo "  rolled back to $PREV_SHA (health + heartbeat); running the doctor on it" >&2
     rb_rc=0; "$REPO/deploy/doctor.sh" || rb_rc=$?
     if [ "$rb_rc" -eq 0 ]; then
@@ -148,6 +191,7 @@ fail_update() { # the new code did not verify: restore what was running, then sa
     exit 5
   fi
   echo "  the rollback to $PREV_SHA did not verify either: docker compose ps / logs" >&2
+  drain_release
   "$REPO/deploy/doctor.sh" || true
   exit 5
 }
@@ -231,6 +275,9 @@ else
     exit 6
   fi
 fi
+# Checkout first, before any hold: a dirty tree is preflight, and discovering it only after a
+# drain has waited (and may have reaped runs) would make a rejected update touch the queue.
+# The precondition doctor above has already gated on FAIL, so nothing here has been held yet.
 git_at() { git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo "not a git checkout"; }
 git_where() {
   local ref
@@ -239,13 +286,24 @@ git_where() {
 }
 git_remote() { git -C "$REPO" remote get-url origin 2>/dev/null || printf 'no remote configured'; }
 if [ -z "$REF" ]; then
-  echo "  no --ref: rebuilding $(git_at) exactly as it stands. This script does not fetch, so if you"
-  echo "  expected new code, move the checkout first (git fetch, then git checkout <ref>) or pass --ref."
+  echo "  rebuilding $(git_at) exactly as it stands. This script does not fetch, so if you"
+  echo "  expected new code, move the checkout first (git fetch, then git checkout <ref>)."
 fi
 if [ -n "$REF" ]; then
   say "git checkout $REF"
   if [ "$DRY" = "0" ]; then git checkout --detach "$REF" || { echo "cannot check out $REF (dirty tree?): preflight, nothing was started (exit 2)" >&2; exit 2; }; fi
 fi
+# Now the first thing that holds: the build and the recreate run under it. A dry run holds
+# nothing, so it must not go and clear a hold that is not its own either. The traps go in before
+# the drain, so a `kill` or a Ctrl-C during it also aborts instead of resuming into the build: a
+# release-only trap would let the update carry on once the foreground command returned, and bash
+# defers the trap until then.
+if [ "$DRY" != "1" ]; then
+  trap drain_release EXIT
+  trap 'stop_on_signal 130' INT
+  trap 'stop_on_signal 143' TERM
+fi
+drain_hold
 # The image tag is the checkout's sha, so the running container always says which revision it is and
 # rollback is a checkout plus this script again. A dirty tree gets the same tag as a clean one, which
 # is why it is named here rather than left to be discovered.
@@ -253,8 +311,8 @@ DIRTY=""
 [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ] && DIRTY=" + local edits"
 echo "  checkout: $(git_at) ($(git_where))$DIRTY from $(git_remote)"
 # ARMARIUM_IMAGE_TAG comes from the checkout, not from .env: the tag that gets built is the tag that
-# describes the code just checked out, and an operator who re-runs this with --ref lands on the old
-# image without editing anything.
+# describes the code just checked out, and an operator who re-runs this on an older checkout lands
+# on the old image without editing anything.
 export ARMARIUM_IMAGE_TAG="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo dev)"
 say "docker compose build (deps float within pyproject.toml's ranges when the bucket rolls over or pyproject changes — see deploy/docker/Dockerfile)"
 if [ "$DRY" = "0" ]; then
@@ -273,6 +331,9 @@ if [ "$DRY" = "0" ]; then
   wait_healthz || fail_update
   say "and that the queue loop reported a heartbeat"
   heartbeat_ok || fail_update
+  # The hold stays through the final doctor: releasing it here would let the new worker claim
+  # work the rollback recreate would orphan if that doctor fails. It is released once the doctor
+  # passes (below), and the EXIT trap covers every other exit.
   echo "  worker heartbeat is fresh"
   echo "  update done: $(git_at) ($(git_where)) is running (deps re-resolved if the bucket rolled over or pyproject changed)"
 fi
@@ -280,8 +341,13 @@ say "doctor"
 if [ "$DRY" = "1" ]; then
   :
 else
-  final_rc=0; "$REPO/deploy/doctor.sh" || final_rc=$?
-  if [ "$final_rc" -eq 1 ]; then
+  # The hold is still set: tell the doctor it is expected, so a clean update is not reported
+  # as WARN only for the very hold this script put there.
+  final_rc=0; ARMARIUM_DOCTOR_EXPECT_DRAIN=1 "$REPO/deploy/doctor.sh" || final_rc=$?
+  if [ "$final_rc" -eq 0 ]; then
+    drain_release # the new worker may claim again
+  elif [ "$final_rc" -eq 1 ]; then
+    drain_release
     echo "doctor WARN only (exit 1): keeping $(git_at) — a warning is not a failure" >&2
     exit 3
   fi

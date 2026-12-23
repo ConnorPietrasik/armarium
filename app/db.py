@@ -199,7 +199,7 @@ create table if not exists agent_runs (
   library_digest text,
   job_path text,                                -- the job directory, as JSON, in the object store
   events_path text,                             -- pi's own JSONL: tool calls, retries, usage
-  state text not null default 'dispatched',     -- dispatched|done|refused
+  state text not null default 'dispatched',     -- dispatched|done|refused|timeout
   queue_job_id integer,                         -- the jobs row this run answers: closed by the answer
   translation_id integer references translations(id) on delete set null,
   files_json text not null default '[]',        -- what came back, before it was accepted or ignored
