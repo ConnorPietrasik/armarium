@@ -307,6 +307,28 @@ def test_a_scrape_job_that_names_its_pages_gets_those_pages(db, store, vm, vm_cl
     assert stored == [5, 6], f"a crawl with no position restarts at page 1 every visit: {stored}"
 
 
+def test_a_follow_up_dispatch_only_fetches_chapters_still_missing(db, store, vm, vm_client, submit_server, site):
+    """A follow-up's list was computed when the previous visit submitted; dispatch re-checks
+    what is stored now, so chapters an intervening visit fetched are not read again."""
+    db.set_setting("site_request_gap_s", 0)
+    novel_id = repo.create_novel(db, site.url("/read/27965/"))
+    worker = Worker(db, store, vm=vm_client, submit_url=submit_server.base_url, name="follow-up", types=("scrape",), purpose="scrape")
+    jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": site.url(BOOK_URL_TPL), "mode": "chapters", "chapters": [1, 2]})
+    worker.tick(max_jobs=1)
+    assert vm.dispatches[-1]["chapters"] == [1, 2]
+
+    db.write("delete from jobs where type = 'scrape'")
+    jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": site.url(BOOK_URL_TPL), "mode": "chapters", "chapters": [1, 2, 3]})
+    worker.tick(max_jobs=1)
+    assert vm.dispatches[-1]["chapters"] == [3], "1 and 2 already have their text"
+
+    db.write("delete from jobs where type = 'scrape'")
+    jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": site.url(BOOK_URL_TPL), "mode": "chapters", "chapters": [1, 2, 3]})
+    out = worker.tick(max_jobs=1)
+    assert len(vm.dispatches) == 2, "nothing is dispatched when every named chapter is stored"
+    assert "already stored" in out[0][1], out
+
+
 def test_site_change_parks_the_chapter_instead_of_guessing(db, store, vm, vm_client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     site.faults["truncated_bulk"] = True
@@ -536,12 +558,14 @@ def test_a_box_that_refuses_before_it_leaves_gives_the_site_its_wait_back(db, st
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
     worker = Worker(db, store, vm=Refusing(422), purpose="scrape")
 
-    out = worker.handle_scrape(jobs.claim(db, "test", ("scrape",)))
+    first = jobs.claim(db, "test", ("scrape",))
+    out = worker.handle_scrape(first)
     assert out is not None and not out.get("ok")
     assert repo.site_wait_s(db, url, 3600) <= 0, "the site was never asked, so the site does not wait"
     assert any("was not asked" in (e["message"] or "") for e in db.recent_events(20, novel_id)), (
         "and the ledger explains itself in the operations view rather than looking broken"
     )
+    jobs.finish(db, first.id, ok=False, park=True)  # the next scrape is claimable only once this one is done
 
     jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": url, "adapter": "shape_a"})
     blocked = Worker(db, store, vm=Refusing(409), purpose="scrape")

@@ -332,6 +332,30 @@ def test_claim_reports_the_attempt_it_just_made(db, novel):
     assert db.conn.execute("select attempts from jobs where id = ?", (job_id,)).fetchone()[0] == 2
 
 
+def test_a_scrape_follow_up_waits_unclaimed_until_the_visit_in_hand_finishes(db, novel):
+    """Ingest queues the follow-up while the producing job is still claimed. Claiming it early
+    only burned attempts on the site gate for the length of the first visit."""
+    first = jobs.enqueue(db, "scrape", novel_id=novel, payload={"chapters": [1, 2]})
+    claimed = jobs.claim(db, "w", ("scrape",))
+    assert claimed is not None and claimed.id == first
+    follow_up = jobs.enqueue(db, "scrape", novel_id=novel, payload={"chapters": [3, 4]})
+    assert follow_up is not None, "the follow-up is allowed past the claimed job that produced it"
+    assert jobs.claim(db, "other", ("scrape", "poll")) is None, "the follow-up waits, ready, not claimed"
+    assert db.conn.execute("select attempts from jobs where id = ?", (follow_up,)).fetchone()[0] == 0
+    jobs.finish(db, first, ok=True)
+    assert jobs.claim(db, "other", ("scrape", "poll")).id == follow_up
+
+    # A poll is held by a claimed scrape, and vice versa: one visit per novel at a time.
+    jobs.finish(db, follow_up, ok=True)
+    poll = jobs.enqueue(db, "poll", novel_id=novel)
+    assert jobs.claim(db, "w", ("poll",)).id == poll
+    scrape = jobs.enqueue(db, "scrape", novel_id=novel, payload={"chapters": [5]})
+    assert scrape is not None
+    assert jobs.claim(db, "other", ("scrape",)) is None, "the scrape waits behind the claimed poll"
+    jobs.finish(db, poll, ok=True)
+    assert jobs.claim(db, "other", ("scrape",)).id == scrape
+
+
 def test_queue_lists_broken_work_before_done(db, novel, chapter):
     """A capped listing must reach the `failed` row: `done` history used to fill it first."""
     _, chapter_id = chapter

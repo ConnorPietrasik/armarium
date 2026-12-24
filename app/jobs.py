@@ -103,7 +103,8 @@ def enqueue(
             return None
     elif novel_id is not None:
         # 'ready' only: a claimed job is mid-flight, and the follow-up a visit queues has to be
-        # allowed past the job that is producing it.
+        # allowed past the job that is producing it. `claim` holds a follow-up until that job
+        # finishes, so the early enqueue is harmless — it just waits, unclaimed.
         dup = db.conn.execute(
             "select id from jobs where type = ? and novel_id = ? and chapter_id is null and state = 'ready'",
             (type_, novel_id),
@@ -232,6 +233,17 @@ def claim(
         " and not (j.type = 'metadata' and exists ("
         "select 1 from jobs sibling where sibling.type = 'metadata' "
         "and sibling.novel_id = j.novel_id and sibling.chapter_id is null "
+        "and sibling.state = 'claimed' and sibling.id <> j.id))"
+    )
+    # Likewise a scrape/poll follow-up is not claimable while another scrape/poll for
+    # the same novel is claimed: the producing visit enqueues its follow-up from ingest,
+    # before the dispatch that produced it returns, and claiming it early only burned
+    # attempts on the site gate while the first visit was still fetching. It waits,
+    # ready, and is claimed once the visit in hand finishes.
+    where += (
+        " and not (j.type in ('scrape', 'poll') and j.novel_id is not null and exists ("
+        "select 1 from jobs sibling where sibling.type in ('scrape', 'poll') "
+        "and sibling.novel_id = j.novel_id "
         "and sibling.state = 'claimed' and sibling.id <> j.id))"
     )
     args: list = [now() if ts is None else ts, *POLL_HELD_STATES, *SCRAPE_HELD_STATES]

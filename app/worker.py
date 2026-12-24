@@ -883,17 +883,21 @@ class Worker:
                 status=status,
                 complete=True,
             )
-        have = db_max_number(self.db, int(job.novel_id))
+        # Missing means no stored text, not merely past the highest number: a visit
+        # that stopped short left middle chapters un-fetched, and a poll that only
+        # looks past the max would never pick them up.
+        stored = stored_numbers(self.db, int(job.novel_id))
+        latest = max(stored, default=0)
         new = [
             int(c["number"])
             for c in probe.get("chapters") or []
-            if c.get("number") and int(c["number"]) > have and c.get("kind") == "chapter"
+            if isinstance(c.get("number"), int) and int(c["number"]) not in stored and c.get("kind") == "chapter"
         ]
         if not new:
-            self.db.event("poll", f"no new chapters (latest {have})", job.novel_id)
+            self.db.event("poll", f"no new chapters (latest {latest})", job.novel_id)
             if now_complete:
                 repo.set_novel_state(self.db, int(job.novel_id), "up-to-date", progress="完结, nothing new")
-            return {"ok": True, "status": f"no new chapters (latest {have})"}
+            return {"ok": True, "status": f"no new chapters (latest {latest})"}
         self.db.event("poll", f"{len(new)} new chapter(s): {new[:10]}", job.novel_id)
         repo.set_novel_state(self.db, int(job.novel_id), "scraping", progress=f"poll: {len(new)} new")
         return self.dispatch(job, novel, mode="chapter", note="poll", chapters=new)
@@ -1041,8 +1045,38 @@ class Worker:
         paced = self.pace(job, url)
         if paced:
             return paced
-        repo.set_novel_state(self.db, int(job.novel_id), "scraping")
-        return self.dispatch(job, novel, chapters=job.payload.get("chapters"))
+        # Re-check what is already stored at dispatch time: a follow-up's chapter
+        # list was computed when the previous visit submitted, and an intervening
+        # visit may have fetched some of it since. Dispatching the stale list
+        # re-reads chapters that already have their text.
+        novel_id = int(job.novel_id)
+        rows = [
+            int(r["number"])
+            for r in self.db.conn.execute(
+                "select number from chapters where novel_id = ? and number is not null order by number", (novel_id,)
+            )
+        ]
+        stored = stored_numbers(self.db, novel_id)
+        wanted = job.payload.get("chapters")
+        if isinstance(wanted, list):
+            wanted = [n for n in dict.fromkeys(wanted) if isinstance(n, int) and not isinstance(n, bool) and n not in stored]
+            if not wanted:
+                return self._already_stored(job, url)
+        elif str(job.payload.get("mode") or "bulk") in ("chapters", "chapter"):
+            if rows:
+                wanted = [n for n in rows if n not in stored]
+                if not wanted:
+                    return self._already_stored(job, url)
+        elif rows and all(n in stored for n in rows):
+            return self._already_stored(job, url)
+        repo.set_novel_state(self.db, novel_id, "scraping")
+        return self.dispatch(job, novel, chapters=wanted)
+
+    def _already_stored(self, job: Job, url: str) -> dict:
+        """Nothing to fetch: the site was paced but not asked, so give the slot back."""
+        repo.release_site_wait(self.db, url)
+        self.db.event("scrape", "all chapters already have their text; nothing dispatched", job.novel_id)
+        return {"ok": True, "status": "already stored: nothing to fetch"}
 
 
 def _vm_transient(status: int | None) -> bool:
@@ -1067,6 +1101,12 @@ def role_for(job: Job) -> str:
     return translate_contract.JOB_ROLE.get(job.type, job.type)
 
 
-def db_max_number(db: DB, novel_id: int) -> int:
-    row = db.conn.execute("select coalesce(max(number), 0) n from chapters where novel_id = ?", (novel_id,)).fetchone()
-    return int(row["n"]) if row else 0
+def stored_numbers(db: DB, novel_id: int) -> set[int]:
+    """Chapter numbers that already have stored text (a revision), not just a row."""
+    return {
+        int(r["number"])
+        for r in db.conn.execute(
+            "select number from chapters where novel_id = ? and number is not null and current_revision is not null",
+            (novel_id,),
+        )
+    }
