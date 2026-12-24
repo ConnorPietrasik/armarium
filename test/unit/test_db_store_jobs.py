@@ -321,6 +321,43 @@ def test_finish_records_state_and_requeue_recovers(db, novel, chapter):
     assert jobs.counts(db)["ready"] == 1
 
 
+def test_claim_reports_the_attempt_it_just_made(db, novel):
+    """`claim` increments `attempts` in the DB; the returned Job must say so, not the old count."""
+    job_id = jobs.enqueue(db, "scrape", novel_id=novel)
+    first = jobs.claim(db, "w", ("scrape",))
+    assert first.attempts == 1, first
+    jobs.wait(db, first.id, until=0, reason="again")
+    second = jobs.claim(db, "w", ("scrape",))
+    assert second.attempts == 2, second
+    assert db.conn.execute("select attempts from jobs where id = ?", (job_id,)).fetchone()[0] == 2
+
+
+def test_queue_lists_broken_work_before_done(db, novel, chapter):
+    """A capped listing must reach the `failed` row: `done` history used to fill it first."""
+    _, chapter_id = chapter
+    for _ in range(3):
+        jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+        jobs.finish(db, jobs.claim(db, "w").id, ok=True)
+    failed = jobs.enqueue(db, "scrape", novel_id=novel)
+    jobs.finish(db, jobs.claim(db, "w", ("scrape",)).id, ok=False, error="dispatch: VM 502")
+    listed = [j["id"] for j in jobs.queue(db, 2)]
+    assert listed[0] == failed, listed
+
+
+def test_queue_orders_claimed_then_ready_then_failed_then_parked_then_done(db, novel, chapter):
+    _, chapter_id = chapter
+    done = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    jobs.finish(db, jobs.claim(db, "w", ("translate",)).id, ok=True)
+    parked = jobs.enqueue(db, "review", novel_id=novel, chapter_id=chapter_id)
+    jobs.finish(db, jobs.claim(db, "w", ("review",)).id, ok=False, error="nope", park=True)
+    failed = jobs.enqueue(db, "fix", novel_id=novel, chapter_id=chapter_id)
+    jobs.finish(db, jobs.claim(db, "w", ("fix",)).id, ok=False, error="nope")
+    ready = jobs.enqueue(db, "library", novel_id=novel, chapter_id=chapter_id)
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    claimed = jobs.claim(db, "w", ("translate",)).id
+    assert [j["id"] for j in jobs.queue(db, 10)] == [claimed, ready, failed, parked, done]
+
+
 def test_drain_holds_claims_until_it_expires(db, novel, chapter):
     _, chapter_id = chapter
     jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)

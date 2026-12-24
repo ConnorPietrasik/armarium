@@ -6,7 +6,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from app.db import DB, now
@@ -35,6 +35,9 @@ ARCHIVED_PREFIX = "archived:"
 # the runs already out are posted back. A value whose `until` has passed is a stale flag from a
 # killed update, not a drain, so the flag expires on its own.
 DRAIN_KEY = "drain"
+# Most claims a transient scrape/poll failure gets before it parks: `claim` reports the
+# incremented count, so a job at this count has already had its last try.
+SCRAPE_MAX_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -190,7 +193,8 @@ def claim(
         )
     if claimed != 1:
         return None
-    return Job.row(row)
+    # `attempts` was just incremented: report the count this claim made, not the row's old one.
+    return replace(Job.row(row), attempts=int(row["attempts"] or 0) + 1)
 
 
 def wait(db: DB, job_id: int, *, until: float, reason: str) -> None:
@@ -317,13 +321,39 @@ def requeue_failed(db: DB, novel_id: int | None = None, chapter_id: int | None =
     )
 
 
+def requeue_failed_scrapes(db: DB, *, max_attempts: int = SCRAPE_MAX_ATTEMPTS) -> int:
+    """Hand back scrape/poll jobs that failed on a guest dispatch or probe.
+
+    A dispatch that fails while the stack is going down (the guest cannot post
+    home, so it answers 502) used to land in `failed` for ever: `claim` never
+    sees it again, a completed novel is never polled, and only a manual resume
+    revived it. The scrape loop's first pass requeues these, bounded by
+    attempts so a job that keeps failing stays failed for a person: only a job
+    still below the bound has a claim left. Parked jobs and other types are
+    left alone: those are decisions, not accidents.
+    """
+    return db.changed(
+        "update jobs set state = 'ready', claimed_by = null, claimed_at = null, "
+        "finished_at = null, last_error = null, not_before = null where type in ('scrape', 'poll') "
+        "and state = 'failed' and attempts < ? "
+        "and (last_error like 'dispatch:%' or last_error like 'poll probe:%')",
+        (max_attempts,),
+    )
+
+
 def queue(db: DB, limit: int = 200, state: str | None = None) -> list[dict]:
     q = "select j.*, c.number chapter_number, c.state chapter_state from jobs j left join chapters c on c.id = j.chapter_id "
     args: list = []
     if state:
         q += "where j.state = ? "
         args.append(state)
-    q += "order by j.state, j.priority asc, (c.number is null) asc, c.number asc, j.created_at asc limit ?"
+    # Live and broken work first, done last: the panel renders a capped slice of this, and
+    # alphabetical order put every `done` row ahead of the `failed` ones it exists to show.
+    q += (
+        "order by case j.state when 'claimed' then 0 when 'ready' then 1 when 'failed' then 2 "
+        "when 'parked' then 3 else 4 end, j.priority asc, (c.number is null) asc, "
+        "c.number asc, j.created_at asc limit ?"
+    )
     args.append(limit)
     out = []
     for row in db.conn.execute(q, tuple(args)):

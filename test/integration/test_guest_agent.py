@@ -480,6 +480,46 @@ def test_a_probe_that_needs_a_browser_the_box_lacks_is_a_503_not_a_dead_connecti
         server.shutdown(), server.server_close()
 
 
+class _FetchErrorProbe:
+    site_id = "shape_a"
+    adapter_version = "1.0.0"
+    hosts = ("shape-a.example",)
+
+    def probe(self, fetch, url):
+        from adapters.base import FetchError
+
+        raise FetchError(url, None, "this page needs a browser and this box has no browser driver")
+
+
+class _BlockedProbe:
+    site_id = "shape_a"
+    adapter_version = "1.0.0"
+    hosts = ("shape-a.example",)
+
+    def probe(self, fetch, url):
+        from adapters.base import Blocked
+
+        raise Blocked(url, 403, "site blocked us")
+
+
+def test_a_probe_fetch_error_is_a_502_and_a_block_is_a_409(tmp_path, monkeypatch):
+    """A guest-side fetch failure must not look like the site refusing: the worker blocks
+    the novel only on 409, and retries 5xx."""
+    guest, server = _standalone_guest(tmp_path)
+    try:
+        client = VMClient("127.0.0.1", guest.port, "vm-token")
+        monkeypatch.setattr(guest_agent, "_adapter_for", lambda url, adapter_id=None: _FetchErrorProbe())
+        with pytest.raises(VMError) as got:
+            client.probe("https://shape-a.example/read/27965/")
+        assert got.value.status == 502, got.value.reason
+        monkeypatch.setattr(guest_agent, "_adapter_for", lambda url, adapter_id=None: _BlockedProbe())
+        with pytest.raises(VMError) as got:
+            client.probe("https://shape-a.example/read/27965/")
+        assert got.value.status == 409, got.value.reason
+    finally:
+        server.shutdown(), server.server_close()
+
+
 def _standalone_guest(tmp_path, **over):
     guest = Guest(token="vm-token", proxy=None, state_dir=tmp_path / "state", **over)
     server = guest_agent._Server(("127.0.0.1", 0), guest)

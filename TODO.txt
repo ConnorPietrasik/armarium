@@ -2,3 +2,5 @@ Maybe Novelupdates or similar checks for tags?
 Make the "what runs next" understandable
 Make the agents in flight thing configurable in the settings menu
 Add manual global pause buttons for scraping / translating
+Add an instant-kill method to avoid needing to wait for queue to drain; just cancel and requeue whatever they were doing.
+Add configurable providers per role

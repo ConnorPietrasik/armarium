@@ -19,6 +19,7 @@ from app.worker import (
     HEARTBEAT_PREFIX,
     PLAN_PREFIX,
     PRUNE_AFTER_S,
+    RETRY_S,
     RUN_WINDOW_BLOCKED,
     Sites,
     Worker,
@@ -632,3 +633,147 @@ def test_a_scrape_loop_queues_the_polls_that_are_due_and_an_agent_loop_does_not(
 
     Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape").run(once=True)
     assert [r["type"] for r in db.conn.execute("select type from jobs")] == ["poll"]
+
+
+# --- transient scrape failures: wait, bounded, then park (never terminal `failed`) ---
+
+
+class _DispatchVM:
+    """A guest that either raises on dispatch or answers `submitted: False`."""
+
+    def __init__(self, *, status=None, out=None):
+        self.status = status
+        self.out = out
+
+    def healthz(self):
+        return {}
+
+    def dispatch_scrape(self, **kwargs):
+        if self.out is not None:
+            return self.out
+        from app.vm_client import VMError
+
+        raise VMError("submit failed: ConnectTimeout: timed out", status=self.status)
+
+
+def _scrape_job(novel_id, attempts=1):
+    return jobs.Job(1, "scrape", novel_id, None, {"url": "https://shape-a.example/read/27965/", "mode": "chapters"}, attempts)
+
+
+def test_a_502_dispatch_waits_instead_of_failing(db, store, novel):
+    """The guest's post home failing (submit going down) is not the site refusing: re-claim it."""
+    worker = Worker(db=db, store=store, vm=_DispatchVM(status=502), purpose="scrape")
+    out = worker.dispatch(_scrape_job(novel))
+    assert not out["ok"] and out.get("wait_s") == RETRY_S and not out.get("park"), out
+
+
+def test_a_transport_dispatch_waits(db, store, novel):
+    worker = Worker(db=db, store=store, vm=_DispatchVM(), purpose="scrape")
+    out = worker.dispatch(_scrape_job(novel))
+    assert not out["ok"] and out.get("wait_s") == RETRY_S and not out.get("park"), out
+
+
+def test_a_422_dispatch_parks(db, store, novel):
+    worker = Worker(db=db, store=store, vm=_DispatchVM(status=422), purpose="scrape")
+    out = worker.dispatch(_scrape_job(novel))
+    assert not out["ok"] and out.get("park") and not out.get("wait_s"), out
+
+
+def test_a_transient_dispatch_parks_once_attempts_run_out(db, store, novel):
+    worker = Worker(db=db, store=store, vm=_DispatchVM(status=502), purpose="scrape")
+    out = worker.dispatch(_scrape_job(novel, attempts=jobs.SCRAPE_MAX_ATTEMPTS))
+    assert not out["ok"] and out.get("park") and not out.get("wait_s"), out
+    out = worker.dispatch(_scrape_job(novel, attempts=jobs.SCRAPE_MAX_ATTEMPTS - 1))
+    assert not out["ok"] and out.get("wait_s") == RETRY_S and not out.get("park"), out
+
+
+def test_a_submit_refused_without_a_status_parks(db, store, novel):
+    """A `submitted: False` with no HTTP status is not a guest 5xx: do not re-claim it."""
+    worker = Worker(db=db, store=store, vm=_DispatchVM(out={"submitted": False, "chapters": 0}), purpose="scrape")
+    out = worker.dispatch(_scrape_job(novel))
+    assert not out["ok"] and out.get("park") and not out.get("wait_s"), out
+
+
+def test_a_submit_refused_waits_on_5xx_and_parks_on_422(db, store, novel):
+    worker = Worker(db=db, store=store, vm=_DispatchVM(out={"submitted": False, "status": 500, "chapters": 0}), purpose="scrape")
+    out = worker.dispatch(_scrape_job(novel))
+    assert not out["ok"] and out.get("wait_s") == RETRY_S and not out.get("park"), out
+    worker = Worker(db=db, store=store, vm=_DispatchVM(out={"submitted": False, "status": 422, "chapters": 0}), purpose="scrape")
+    out = worker.dispatch(_scrape_job(novel))
+    assert not out["ok"] and out.get("park") and not out.get("wait_s"), out
+
+
+class _ProbeVM:
+    def __init__(self, status):
+        self.status = status
+
+    def healthz(self):
+        return {}
+
+    def probe(self, url):
+        from app.vm_client import VMError
+
+        raise VMError("probe failed", status=self.status)
+
+
+def test_a_transient_probe_waits_and_a_refusal_parks(db, store, novel):
+    db.set_setting("site_request_gap_s", 0)
+    worker = Worker(db=db, store=store, vm=_ProbeVM(502), purpose="scrape")
+    out = worker.handle_poll(jobs.Job(1, "poll", novel, None, {}))
+    assert not out["ok"] and out.get("wait_s") == RETRY_S and not out.get("park"), out
+    worker = Worker(db=db, store=store, vm=_ProbeVM(422), purpose="scrape")
+    out = worker.handle_poll(jobs.Job(1, "poll", novel, None, {}))
+    assert not out["ok"] and out.get("park") and not out.get("wait_s"), out
+
+
+def test_a_blocked_probe_blocks_the_novel_and_parks(db, store, novel):
+    """409 from the guest is a site refusal now that plain fetch failures answer 502."""
+    db.set_setting("site_request_gap_s", 0)
+    worker = Worker(db=db, store=store, vm=_ProbeVM(409), purpose="scrape")
+    out = worker.handle_poll(jobs.Job(1, "poll", novel, None, {}))
+    assert not out["ok"] and out.get("park") and not out.get("wait_s"), out
+    assert repo.get_novel(db, novel)["state"] == "blocked"
+
+
+def _failed_job(db, type_, last_error, attempts=1, state="failed"):
+    return db.insert(
+        "insert into jobs(type, payload_json, state, attempts, last_error, created_at) values(?,?,?,?,?,?)",
+        (type_, "{}", state, attempts, last_error, repo.now()),
+    )
+
+
+def test_requeue_failed_scrapes_only_requeues_dispatch_and_probe_failures(db):
+    scrape = _failed_job(db, "scrape", "dispatch: VM /dispatch/scrape (502): submit failed")
+    poll = _failed_job(db, "poll", "poll probe: VM unreachable")
+    translate = _failed_job(db, "translate", "dispatch: router 503")
+    tired = _failed_job(db, "scrape", "dispatch: VM 502", attempts=9)
+    at_bound = _failed_job(db, "scrape", "dispatch: VM 502", attempts=jobs.SCRAPE_MAX_ATTEMPTS)
+    below_bound = _failed_job(db, "poll", "poll probe: VM unreachable", attempts=jobs.SCRAPE_MAX_ATTEMPTS - 1)
+    parked = _failed_job(db, "scrape", "dispatch: VM 409 blocked", state="parked")
+    assert jobs.requeue_failed_scrapes(db) == 3
+    states = {
+        jid: db.conn.execute("select state from jobs where id = ?", (jid,)).fetchone()["state"]
+        for jid in (scrape, poll, translate, tired, at_bound, below_bound, parked)
+    }
+    assert states == {
+        scrape: "ready",
+        poll: "ready",
+        translate: "failed",
+        tired: "failed",
+        at_bound: "failed",
+        below_bound: "ready",
+        parked: "parked",
+    }, states
+    assert db.conn.execute("select last_error from jobs where id = ?", (scrape,)).fetchone()[0] is None
+
+
+def test_a_scrape_loop_takes_back_failed_dispatches_on_startup(db, store, novel):
+    jid = _failed_job(db, "scrape", "dispatch: VM /dispatch/scrape (502): submit failed")
+    Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape").run(once=True)
+    row = db.conn.execute("select state, not_before from jobs where id = ?", (jid,)).fetchone()
+    assert row["state"] == "ready" and row["not_before"] is not None, "requeued, then waited: no VM in this test"
+
+    jid = _failed_job(db, "scrape", "dispatch: VM /dispatch/scrape (502): submit failed")
+    Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent").run(once=True)
+    row = db.conn.execute("select state from jobs where id = ?", (jid,)).fetchone()
+    assert row["state"] == "failed", "an agent loop does not touch the scrape queue"

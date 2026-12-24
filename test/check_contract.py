@@ -93,7 +93,10 @@ def check_env_names(rep: Report) -> None:
 
 
 def check_env_loading(rep: Report) -> None:
-    shell: list[Path] = [ROOT / "Makefile", *sorted((ROOT / "deploy").rglob("*.sh"))]
+    shell: list[Path] = [
+        ROOT / "Makefile",
+        *sorted(p for p in ROOT.rglob("*.sh") if ".venv" not in p.parts and ".git" not in p.parts),
+    ]
     offenders: list[str] = []
     readers = 0
     for path in shell:

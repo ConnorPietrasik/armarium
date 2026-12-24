@@ -429,7 +429,7 @@ def test_submit_rejects_garbage_with_422_and_leaves_the_db_alone(submit_server):
     assert "Traceback" not in r.text and 'File "' not in r.text, "no stack traces over the wire"
 
 
-def test_vm_side_crash_surfaces_as_a_500_the_worker_parks(db, vm, vm_client, submit_server, site):
+def test_vm_side_crash_surfaces_as_a_500(db, vm, vm_client, submit_server, site):
     novel_id = repo.create_novel(db, site.url("/read/27965/"))
     vm.faults["fail_scrape"] = "crash"
     with pytest.raises(VMError) as exc:

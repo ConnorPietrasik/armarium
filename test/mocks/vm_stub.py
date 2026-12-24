@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from adapters.base import Blocked
+from adapters.base import Blocked, FetchError
 from adapters.registry import AdapterRejected, check_source
 from adapters.registry import sha256 as adapter_sha256
 from app import guest_evidence, scrape_contract, translate_contract
@@ -434,7 +434,9 @@ class MockVM:
         self.pacer.save(self.pacer_path)
 
         if self.faults["no_submit"]:
-            return {"submitted": False, "chapters": len(body["chapters"])}
+            # The real guest's post home failing is a 502 `GuestError`, never a bare
+            # `submitted: False`: a refused post always carries its status.
+            return {"submitted": False, "status": 502, "chapters": len(body["chapters"])}
         submit_to = (payload.get("submit_to") or "").rstrip("/") + "/machine/scrape"
         r = httpx.post(submit_to, json=body, headers={"Authorization": f"Bearer {self.token}"}, timeout=120.0)
         self.submit_statuses.append(r.status_code)
@@ -667,6 +669,9 @@ class _Handler(BaseHTTPRequestHandler):
         except Blocked as e:
             vm.journal.append({"ts": time.time(), "unit": "armarium-batch", "message": f"blocked: {e}"})
             return self._send(409, {"error": "blocked", "detail": str(e), "site_status": e.status})
+        except FetchError as e:
+            vm.journal.append({"ts": time.time(), "unit": "armarium-batch", "message": f"fetch failed: {e}"})
+            return self._send(502, {"error": "fetch failed", "detail": str(e)})
         except Exception as e:
             vm.journal.append({"ts": time.time(), "unit": "armarium-batch", "message": f"crash: {e}"})
             return self._send(500, {"error": f"{type(e).__name__}: {e}"})

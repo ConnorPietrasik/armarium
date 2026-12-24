@@ -54,6 +54,11 @@ RUN_WINDOW_BLOCKED = {"start": "00:00", "end": "00:00"}
 POLL_META_BITS = {"title": 1, "author": 2, "synopsis": 4}
 
 RETRY_S = 60.0
+# Transient guest/submit failures wait and are re-claimed up to `jobs.SCRAPE_MAX_ATTEMPTS`
+# claims in total, then park: a 502 from the guest is usually its post home failing (the submit
+# container going down), not the site refusing, and the visit is idempotent to redo. Past the
+# bound it is a person, not a loop. `claim` reports the incremented attempt count, so a job at
+# the bound has already had its last try.
 
 HEARTBEAT_PREFIX = "worker_heartbeat:"
 # A beat older than this belongs to a loop that is gone (a live loop beats every HEARTBEAT_S),
@@ -521,6 +526,12 @@ class Worker:
         mine = jobs.release_slot_claims(self.db, self.claim_pattern, alive=owner_alive)
         if mine:
             self.db.event("worker", f"{self.name}: took back {mine} job(s) whose owner process is gone")
+        if self.purpose == "scrape":
+            # Failed dispatches from before this restart (e.g. a shutdown that took the
+            # submit listener with it) are the only scrape work `claim` can never see again.
+            requeued = jobs.requeue_failed_scrapes(self.db)
+            if requeued:
+                self.db.event("worker", f"{self.name}: took back {requeued} failed scrape/poll job(s) from the queue")
         self.heartbeat()
         stop = threading.Event()
         keeper = threading.Thread(target=self._keep_claims, args=(stale_s, stop), name=f"armarium-{self.name}-lease", daemon=True)
@@ -706,7 +717,9 @@ class Worker:
                 "waiting": (f"{role} run {str(in_flight['job_id'])[:12]} is still in the box ({age:.0f}s of {limit:.0f}s) for {subject}"),
             }
         again = int(settings.get("agent_redispatch") or translate_contract.DEFAULT_REDISPATCH)
-        if job.attempts > again:
+        # `claim` reports the incremented count, so the runs already spent are one fewer.
+        previous = max(0, job.attempts - 1)
+        if previous > again:
             said = (
                 f"{role} run {str(in_flight['job_id'])[:12]} answered nothing for {age:.0f}s, "
                 f"and {again} re-dispatch{'es' if again != 1 else ''} before this one"
@@ -716,7 +729,7 @@ class Worker:
             return {"ok": False, "park": True, "reason": said}
         self.db.event(
             "agent",
-            f"{role} run {str(in_flight['job_id'])[:12]} silent for {age:.0f}s; dispatching again ({job.attempts} of {again})",
+            f"{role} run {str(in_flight['job_id'])[:12]} silent for {age:.0f}s; dispatching again ({previous} of {again})",
             job.novel_id,
             job.chapter_id,
         )
@@ -822,7 +835,12 @@ class Worker:
             probe = self.vm.probe(url)
         except VMError as e:
             self.db.event("poll", f"probe failed: {e.reason}", job.novel_id)
-            return {"ok": False, "reason": f"poll probe: {e.reason}"}
+            if e.status == 409:
+                repo.set_novel_state(self.db, int(job.novel_id), "blocked", error=e.reason)
+                return {"ok": False, "park": True, "reason": f"poll probe: {e.reason}"}
+            if _vm_transient(e.status):
+                return _scrape_retry(job, f"poll probe: {e.reason}")
+            return {"ok": False, "park": True, "reason": f"poll probe: {e.reason}"}
         # Stamped only once the site was actually asked: a probe that never landed must not spend
         # this novel's whole poll window. Which source fields a poll probe has recorded is
         # `poll_meta_recorded` (a bitmask over POLL_META_BITS), not `last_poll`: ingest stamps
@@ -972,12 +990,21 @@ class Worker:
                 )
             if e.status == 409:
                 repo.set_novel_state(self.db, int(job.novel_id), "blocked", error=e.reason)
-            return {"ok": False, "reason": f"dispatch: {e.reason}", "park": e.status in (401, 409)}
-        return {
-            "ok": bool(out.get("submitted")),
-            "status": f"{note or mode}: submitted {out.get('chapters')} chapter(s)",
-            "reason": None if out.get("submitted") else "VM did not submit",
-        }
+            if _vm_transient(e.status):
+                return _scrape_retry(job, f"dispatch: {e.reason}")
+            return {"ok": False, "reason": f"dispatch: {e.reason}", "park": True}
+        if out.get("submitted"):
+            return {
+                "ok": True,
+                "status": f"{note or mode}: submitted {out.get('chapters')} chapter(s)",
+                "reason": None,
+            }
+        status = out.get("status")
+        # Only a real HTTP status from the guest's post home can be transient; a reply without
+        # one (or with a non-int) is not a guest/submit 5xx and must not be re-claimed.
+        if type(status) is int and _vm_transient(status):
+            return _scrape_retry(job, f"VM did not submit (status {status})")
+        return {"ok": False, "park": True, "reason": f"VM did not submit (status {status})"}
 
     def sync_adapters(self) -> dict | None:
         """Push every active adapter the guest is missing or holding stale."""
@@ -1013,6 +1040,18 @@ class Worker:
             return paced
         repo.set_novel_state(self.db, int(job.novel_id), "scraping")
         return self.dispatch(job, novel, chapters=job.payload.get("chapters"))
+
+
+def _vm_transient(status: int | None) -> bool:
+    """A guest/submit failure worth re-claiming: no answer at all, or a 5xx/429."""
+    return status is None or status == 429 or status >= 500
+
+
+def _scrape_retry(job: Job, reason: str) -> dict:
+    """Wait out a transient scrape failure, bounded by attempts, then park it."""
+    if job.attempts < jobs.SCRAPE_MAX_ATTEMPTS:
+        return {"ok": False, "wait_s": RETRY_S, "reason": reason}
+    return {"ok": False, "park": True, "reason": f"{reason} (after {job.attempts} attempts)"}
 
 
 def _minutes(seconds: float) -> str:

@@ -913,8 +913,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(e.status, {"error": e.reason})
         except (NoBrowser, BrowserBusy) as e:
             self._send(503, {"error": str(e)})
-        except (Blocked, FetchError) as e:
+        # `Blocked` is the site refusing (409, the novel is blocked); a plain `FetchError` is
+        # this box failing to fetch (502, transient) — the same split `scrape()` makes, so a
+        # probe cannot turn a missing browser driver into a blocked novel. `Blocked` subclasses
+        # `FetchError`, so it must be caught first.
+        except Blocked as e:
             self._send(409, {"error": str(e)})
+        except FetchError as e:
+            self._send(502, {"error": str(e)})
 
 
 class _Server(ThreadingHTTPServer):
