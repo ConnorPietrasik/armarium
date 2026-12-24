@@ -188,7 +188,7 @@ def seeded(db, store, novel, chapter, router, monkeypatch):
 
     lib = for_novel(Config(db_path=str(db.path), store_root=str(store.root)), novel_id, title="例书")
     lib.ensure()
-    entry = Entry(term="西稚", target="Xizhi", gender="female", locked=("target",))
+    entry = Entry(term="西稚", kind="person", target="Xizhi", gender="female", locked=("target",))
     digest = write(lib.entry_path(entry.slug), entry)
     lib_index.sync(db, novel_id, entry, digest=digest, path=str(lib.entry_path(entry.slug)))
 

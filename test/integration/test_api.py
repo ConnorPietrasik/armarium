@@ -30,6 +30,7 @@ ROUTES = [
     ("get", "/api/novels/1/notes"),
     ("get", "/api/queue"),
     ("post", "/api/chapters/1/retry"),
+    ("post", "/api/novels/1/pause"),
     ("post", "/api/novels/1/resume"),
     ("post", "/api/novels/1/archive"),
     ("get", "/api/novels/1/space"),
@@ -235,6 +236,51 @@ def test_retry_and_resume_requeue_work(ui_client, seeded, db):
     jobs.finish(seeded["db"], int(job.id), ok=False, error="boom", park=True)
     out = ui_client.post(f"/api/novels/{seeded['novel_id']}/resume").json()
     assert out["requeued"] >= 1 and jobs.counts(seeded["db"])["ready"] >= 1
+
+
+def test_pause_holds_the_novels_work_until_the_resume(ui_client, seeded, db):
+    """Pause is a person's stop: the ready chapter work is no longer claimed, and nothing is
+    taken off the queue; the resume releases it. This is the quiet window a retranslate in
+    the middle of a book waits for."""
+    novel_id = seeded["novel_id"]
+    jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": "https://shape-a.example/", "mode": "bulk"})
+    assert ui_client.post(f"/api/novels/{novel_id}/pause").json() == {"ok": True, "held": 2}
+    assert repo.get_novel(db, novel_id)["state"] == "paused"
+    assert jobs.claim(db, "w", ("translate",)) is None, "held work is not claimed"
+    assert jobs.claim(db, "w", ("scrape",)) is None, "a scrape is held with the book, not just its chapters"
+    assert jobs.counts(db).get("ready") == 2, "…and it is not lost"
+    ui_client.post(f"/api/novels/{novel_id}/resume")
+    assert jobs.claim(db, "w", ("translate",)) is not None, "the resume releases it"
+    assert jobs.claim(db, "w", ("scrape",)) is not None, "the resume releases the scrape too"
+
+
+def test_pause_held_counts_only_work_claimable_now(ui_client, seeded, db):
+    """`held` is the work that just stopped being claimable: a ready job still
+    waiting out its `not_before` was not claimable either way, so it is not
+    counted — but it stays on the queue, held like the rest."""
+    novel_id = seeded["novel_id"]
+    delayed = jobs.enqueue(db, "scrape", novel_id=novel_id, payload={"url": "https://shape-a.example/", "mode": "bulk"})
+    db.write("update jobs set not_before = ? where id = ?", (repo.now() + 3600, delayed))
+    assert ui_client.post(f"/api/novels/{novel_id}/pause").json() == {"ok": True, "held": 1}
+    assert jobs.counts(db).get("ready") == 2, "the delayed job is held, not dropped"
+    ui_client.post(f"/api/novels/{novel_id}/resume")
+    assert jobs.claim(db, "w", ("translate",)) is not None, "resuming releases the due work"
+    assert jobs.claim(db, "w", ("scrape",)) is None, "the delayed scrape waits out its own delay"
+
+
+def test_pause_and_resume_refuse_drafting_and_archived(ui_client, seeded, db):
+    """Pause/resume flip the state, so they refuse a `drafting` novel (whose adapter
+    pipeline already holds its work) and an archived one (off the shelf)."""
+    novel_id = seeded["novel_id"]
+    repo.set_novel_state(db, novel_id, "drafting")
+    assert ui_client.post(f"/api/novels/{novel_id}/pause").status_code == 409
+    assert ui_client.post(f"/api/novels/{novel_id}/resume").status_code == 409
+    assert repo.get_novel(db, novel_id)["state"] == "drafting", "a refusal moves nothing"
+    repo.set_novel_state(db, novel_id, "translating")
+    repo.set_novel_archived(db, novel_id, True)
+    assert ui_client.post(f"/api/novels/{novel_id}/pause").status_code == 409
+    assert ui_client.post(f"/api/novels/{novel_id}/resume").status_code == 409
+    assert repo.get_novel(db, novel_id)["state"] == "translating"
 
 
 def test_archiving_takes_a_novel_off_the_shelf_without_deleting_it(ui_client, seeded, db):

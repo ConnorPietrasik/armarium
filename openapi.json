@@ -1278,13 +1278,96 @@
         }
       }
     },
+    "/api/novels/{novel_id}/pause": {
+      "post": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "A person's stop: the novel's chapter work and its `scrape`/`metadata` jobs are",
+        "description": "A person's stop: the novel's chapter work and its `scrape`/`metadata` jobs are\nno longer claimed (a held state holds them all; polls finish without probing), so\nin-flight runs drain and nothing new is dispatched. The work is not taken off the\nqueue \u2014 it waits for the resume. Refuses an archived novel (off the shelf) and a\n`drafting` one, whose adapter pipeline already holds its work and which a resume\nwould flip to `scraping`.",
+        "operationId": "pause_api_novels__novel_id__pause_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Paused"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The state refuses this act: a site whose adapter is out of service, a novel still on the shelf, an edit that would rename a decided name, a name another entry already owns.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/novels/{novel_id}/resume": {
       "post": {
         "tags": [
           "shelf"
         ],
-        "summary": "Re-queue this novel's failed jobs and set it scraping again.",
-        "description": "Re-queue this novel's failed jobs and set it scraping again.",
+        "summary": "Re-queue this novel's failed jobs and set it scraping again. Refuses an",
+        "description": "Re-queue this novel's failed jobs and set it scraping again. Refuses an\narchived novel (off the shelf) and a `drafting` one, which this would flip to\n`scraping` out from under its adapter pipeline.",
         "operationId": "resume_api_novels__novel_id__resume_post",
         "parameters": [
           {
@@ -1340,6 +1423,99 @@
           },
           "404": {
             "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The state refuses this act: a site whose adapter is out of service, a novel still on the shelf, an edit that would rename a decided name, a name another entry already owns.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/novels/{novel_id}/retranslate": {
+      "post": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "Retranslate the novel from its scraped source: every translation, finding, run and job",
+        "description": "Retranslate the novel from its scraped source: every translation, finding, run and job\ngoes, the library (style.md included) is wiped and re-seeded, and every chapter with\nstored source is re-queued. The raw and extracted bytes are kept: nothing is scraped\nagain.",
+        "operationId": "retranslate_route_api_novels__novel_id__retranslate_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Retranslated"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The state refuses this act: a site whose adapter is out of service, a novel still on the shelf, an edit that would rename a decided name, a name another entry already owns.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5343,6 +5519,26 @@
         ],
         "title": "Ok"
       },
+      "Paused": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "held": {
+            "type": "integer",
+            "title": "Held"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "held"
+        ],
+        "title": "Paused",
+        "description": "A person's stop: the state is set and the novel's chapter work and its\n`scrape`/`metadata` jobs are held from new claims; in-flight runs still drain.\n`held` is the ready work that just stopped being claimable \u2014 it is not work taken off\nthe queue, it is work waiting on the resume."
+      },
       "PinnedName": {
         "properties": {
           "term": {
@@ -5812,6 +6008,84 @@
           "requeued"
         ],
         "title": "Resumed"
+      },
+      "Retranslated": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "novel_id": {
+            "type": "integer",
+            "title": "Novel Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "chapters": {
+            "type": "integer",
+            "title": "Chapters"
+          },
+          "queued": {
+            "type": "integer",
+            "title": "Queued"
+          },
+          "translations": {
+            "type": "integer",
+            "title": "Translations"
+          },
+          "runs": {
+            "type": "integer",
+            "title": "Runs"
+          },
+          "library_files": {
+            "type": "integer",
+            "title": "Library Files"
+          },
+          "store_files": {
+            "type": "integer",
+            "title": "Store Files"
+          },
+          "store_bytes": {
+            "type": "integer",
+            "title": "Store Bytes"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "metadata_queued": {
+            "type": "boolean",
+            "title": "Metadata Queued"
+          },
+          "kept": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Kept"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "novel_id",
+          "title",
+          "chapters",
+          "queued",
+          "translations",
+          "runs",
+          "library_files",
+          "store_files",
+          "store_bytes",
+          "state",
+          "metadata_queued",
+          "kept"
+        ],
+        "title": "Retranslated",
+        "description": "The novel is back to its scraped source: the translations, the runs, the jobs and the\nwhole library (style.md included) are gone, and every chapter with stored source is\nre-queued. `kept` says what the act deliberately did not touch."
       },
       "Retried": {
         "properties": {
@@ -6391,8 +6665,8 @@
             "type": "string"
           },
           "kind": {
-            "default": "term",
-            "description": "one of the library's `kinds`; an unknown one is kept as written",
+            "default": "",
+            "description": "one of the library's `kinds`: person|place|org|technique|item \u2014 a named thing only",
             "title": "Kind",
             "type": "string"
           },
@@ -6624,7 +6898,7 @@
   "tags": [
     {
       "name": "shelf",
-      "description": "The shelf: what is being translated, what arrived, what to do about it \u2014 list, add, inspect, archive, resume, delete, and where the reader is"
+      "description": "The shelf: what is being translated, what arrived, what to do about it \u2014 list, add, inspect, archive, pause, resume, retranslate from source, delete, and where the reader is"
     },
     {
       "name": "cast",

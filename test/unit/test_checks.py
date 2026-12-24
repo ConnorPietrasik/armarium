@@ -102,7 +102,7 @@ def test_ingest_does_not_park_a_chapter_that_mentions_only_some_known_names(db, 
     from app.library.entries import Entry
 
     for i in range(10):
-        entry = Entry(term=f"名字{i}")
+        entry = Entry(term=f"名字{i}", kind="person")
         lib_index.sync(db, novel, entry, digest="0" * 64, path=entry.slug + ".md")
     # Only 名字0 appears: 1 of 10 known names, below the old coverage floor.
     text = "名字0走进山里，看见一条小河，坐在石头上休息。" * 12

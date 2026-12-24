@@ -33,6 +33,7 @@ ignore = [
 "app/adapters_runtime.py" = ["T20"]
 "app/guest/**" = ["T20"]
 "app/library/reconcile.py" = ["T20"]
+"app/retranslate.py" = ["T20"]
 "app/metadata.py" = ["T20"]
 
 [lint.isort]

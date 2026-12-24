@@ -18,22 +18,29 @@ STYLE_SEED = """# Style
 Register and rules for this novel, read by every agent that touches it.
 
 - Keep the narrator's register; do not polish a flat line into a literary one.
-- Do not domesticate: food, clothing, ranks, forms of address and measurements stay Chinese.
-- Address terms carry hierarchy — 哥哥/哥/大哥 are different words and must not collapse into
-  "brother".
+- Foods, dishes and specific garments keep their Chinese names
+  (饺子 → jiaozi, not 'dumpling'; 包子 → baozi; 麻婆豆腐 → Mapo Tofu; 汉服 → hanfu, 旗袍 →
+  qipao, not 'a silk robe'); materials are translated (丝绸 → silk); measurements keep
+  their unit (one li).
+- Familiar forms of address and nicknames are rendered naturally — 哥哥 → gege,
+  老赵 → Lao Zhao, a 小名 as Miao'er. There is no fixed scheme for them; only a person's
+  canonical name is pinned.
 
 Names. The per-entry `target` pins one name; this is the pattern that makes a name seen for the
 first time come out shaped like the ones already decided.
 
-- Proper element transliterated, generic element translated: 青云宗 → Qingyun Sect, 天材阁 → Tiancai
-  Pavilion, 落霞谷 → Luoxia Valley. Never translate the proper element: 青云 becomes Qingyun, never
-  "Blue Cloud" or "Azure Cloud" — one sect, one English name, for the whole book.
-- Record what the name literally means in the entry's `literal` field (天材阁 → "Heavenly Material").
-  It is not used in the prose; it is how a reader, and the next chapter, knows what was chosen and
-  what was given up.
-- Techniques, pills and artefacts: translate the meaning when it is a phrase (控鹤功 → Crane-Control
-  Art) and transliterate when it is a title (葵花宝典 → Kuihua Baodian). Pick one per novel, here.
-- Ranks, offices and forms of address stay Chinese and are annotated on first use, not replaced.
+- Persons are transliterated: 明野 → Ming Ye. Every other name is judged once, on its own —
+  including a 绰号 whose meaning the story leans on (剑魔 → Sword Demon, 及时雨 → Timely Rain):
+  translate it when the meaning reads naturally in English and says something about the thing
+  (天材阁 → Heavenly Material Pavilion, a shop named for what it sells), transliterate it when
+  it is a poetic name and a translation would read worse (青云宗 → Qingyun Sect, 落霞谷 →
+  Luoxia Valley, 玄天剑 → Xuantian Sword). When in doubt, transliterate: it never
+  misleads, and a bad translation is worse than a transliteration.
+- Record what the name literally means in the entry's `literal` field: 天材阁's literal is
+  "Heavenly Material". It is not used in the prose; it is how a reader, and the
+  next chapter, knows what was chosen and what was given up.
+- Ranks and offices are translated, not transliterated: 掌门 → sect leader, 长老 → elder,
+  弟子 → disciple.
 """
 
 QUESTIONS_SEED = """# Open questions

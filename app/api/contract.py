@@ -133,9 +133,9 @@ def _chapter_subtree(*leaves: str) -> tuple[str, ...]:
 SURFACES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
         "shelf",
-        ("/api/novels",) + _novel_subtree("archive", "resume", "space", "read", "seen"),
+        ("/api/novels",) + _novel_subtree("archive", "pause", "resume", "retranslate", "space", "read", "seen"),
         "The shelf: what is being translated, what arrived, what to do about it — "
-        "list, add, inspect, archive, resume, delete, and where the reader is",
+        "list, add, inspect, archive, pause, resume, retranslate from source, delete, and where the reader is",
     ),
     (
         "cast",

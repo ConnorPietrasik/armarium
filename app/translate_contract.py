@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 from app import agent_config
 from app.library import index as library_index
+from app.library.entries import KINDS
 from app.library.layout import CAST as _CAST_DIR_NAME
 from app.library.layout import Library
 
@@ -398,8 +399,9 @@ def brief(job: Job, *, task_note: str = "") -> str:
         lines.append(
             "- Your draft is prose. The only `>` lines it may carry are `> note:`, `> new:` and"
             " `> unclear:`; a title, a digest or a signature is not a paragraph and will be read as"
-            " one. A `> new:` line names a term and a spelling, one on each side of `→`"
-            " (`青云门 → Qingyun Gate`); anything else is a question, not a name."
+            " one. A `> new:` line names a *named thing* — its kind in brackets, the term and the"
+            " spelling on each side of `→` (`[org] 青云门 → Qingyun Gate`); anything else is a"
+            " question, not a name. Idioms, phrases and common nouns never get a `> new:` line."
         )
     lines.append("")
     if task_note:
@@ -508,7 +510,7 @@ def read_back(job: Job, produced: dict[str, str], *, source: str | None = None) 
     return out
 
 
-NEW_NAME = re.compile(r"^\s*([^\s→:，,。]+)\s*(?:→|->|=>|:)\s*(.+?)\s*$")
+NEW_NAME = re.compile(r"^\s*(?:\[([a-zA-Z]+)\]\s*)?([^\s→:，,。]+)\s*(?:→|->|=>|:)\s*(.+?)\s*$")
 
 
 def new_names(directives: list[dict]) -> tuple[list[dict], list[str]]:
@@ -522,12 +524,13 @@ def new_names(directives: list[dict]) -> tuple[list[dict], list[str]]:
         if not detail:
             continue
         m = NEW_NAME.match(detail)
-        term = m.group(1).strip() if m else ""
-        target = m.group(2).strip() if m else ""
-        if not term or not target or _CJK.search(target):
+        kind = (m.group(1) or "").lower() if m else ""
+        term = m.group(2).strip() if m else ""
+        target = m.group(3).strip() if m else ""
+        if kind not in KINDS or not term or not target or _CJK.search(target):
             loose.append(detail)
             continue
-        named.append({"term": term, "target": target, "detail": detail})
+        named.append({"term": term, "kind": kind, "target": target, "detail": detail})
     return named, loose
 
 

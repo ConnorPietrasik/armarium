@@ -48,6 +48,7 @@ def cast(lib: Library, **fields) -> Entry:
 def test_an_entry_survives_being_written_and_read(lib):
     entry = Entry(
         term="西稚",
+        kind="person",
         target="Xi Zhi",
         aliases=("Xizhi", "小秋"),
         gender="female",
@@ -86,7 +87,7 @@ def test_a_term_that_cannot_be_a_file_name_folds_and_digests():
 def test_an_unparseable_file_is_reported_not_dropped(lib):
     """An invisible name is how a novel quietly loses consistency, so a corrupt entry surfaces."""
     (lib.cast_dir / "broken.md").write_text("---\ntarget: Nobody\n---\nbody\n", encoding="utf-8")
-    cast(lib, term="明野", target="Ming Ye", gender="male")
+    cast(lib, term="明野", kind="person", target="Ming Ye", gender="male")
     found, broken = lib.read_all()
     assert [e.term for _p, e, _d in found] == ["明野"]
     assert broken and "broken.md" in broken[0]
@@ -96,7 +97,7 @@ def test_an_unparseable_file_is_reported_not_dropped(lib):
 
 
 def test_there_is_no_unlock(lib):
-    entry = cast(lib, term="容珏", target="Rong Jue")
+    entry = cast(lib, term="容珏", kind="person", target="Rong Jue")
     path = lib.entry_path(entry.slug)
     with pytest.raises(EntryError, match="no unlock"):
         patch(path, unlock=True)
@@ -104,7 +105,7 @@ def test_there_is_no_unlock(lib):
 
 
 def test_a_decided_field_refuses_an_agent_write(lib):
-    entry = cast(lib, term="例书", target="Landlord Cat", role="pet", body="A fat orange cat.")
+    entry = cast(lib, term="例书", kind="person", target="Landlord Cat", role="pet", body="A fat orange cat.")
     path = lib.entry_path(entry.slug)
     patch(path, force=True, locked=["target", "gender"])
     with pytest.raises(EntryError, match="target"):
@@ -119,7 +120,7 @@ def test_a_decided_field_refuses_an_agent_write(lib):
 
 
 def test_a_write_that_races_a_human_is_refused(lib):
-    entry = cast(lib, term="杜杰", target="Du Jie", gender="male")
+    entry = cast(lib, term="杜杰", kind="person", target="Du Jie", gender="male")
     path = lib.entry_path(entry.slug)
     _old, digest = read(path)
     write(path, patch(path, role="senior disciple")[0])
@@ -140,9 +141,9 @@ def test_the_index_says_who_is_in_a_chapter(db, novel):
     seeded(
         db,
         novel,
-        Entry(term="西稚", target="Xi Zhi", aliases=("Xizhi",), gender="female", mentions=40),
-        Entry(term="明野", target="Ming Ye", gender="male", mentions=80),
-        Entry(term="never", target="Nobody Here", gender="unknown"),
+        Entry(term="西稚", kind="person", target="Xi Zhi", aliases=("Xizhi",), gender="female", mentions=40),
+        Entry(term="明野", kind="person", target="Ming Ye", gender="male", mentions=80),
+        Entry(term="never", kind="person", target="Nobody Here", gender="unknown"),
     )
     text = "明野 watched Xi Zhi wave. 西稚 waved, and 西稚 laughed."
     hits = lib_index.occurring(db, novel, text)
@@ -153,7 +154,7 @@ def test_the_index_says_who_is_in_a_chapter(db, novel):
 
 def test_a_latin_alias_is_matched_whole_not_as_a_substring(db, novel):
     """No word boundaries in CJK, but "Al" must not be sighted inside "Alice"."""
-    lib_index.sync(db, novel, Entry(term="阿良", target="Al", gender="male"), digest="0" * 64)
+    lib_index.sync(db, novel, Entry(term="阿良", kind="person", target="Al", gender="male"), digest="0" * 64)
     assert lib_index.occurring(db, novel, "Alice looked up.") == []
     assert len(lib_index.occurring(db, novel, "Al looked up.")) == 1
 
@@ -181,7 +182,7 @@ def test_the_index_block_is_an_index_not_the_library(db, novel):
 
 
 def test_counters_stay_out_of_locked_files(lib, db, novel):
-    entry = cast(lib, term="西稚", target="Xi Zhi", gender="female")
+    entry = cast(lib, term="西稚", kind="person", target="Xi Zhi", gender="female")
     path = lib.entry_path(entry.slug)
     patch(path, force=True, locked=["gender"])
     lib_index.sync(db, novel, entry, digest="0" * 64, path=path)
@@ -195,8 +196,8 @@ def test_counters_stay_out_of_locked_files(lib, db, novel):
 
 def test_rebuild_is_the_files_talking(lib, db, novel):
     """The index is a cache: delete every row, or move to a new machine, and the files rebuild it."""
-    cast(lib, term="西稚", target="Xi Zhi", gender="female")
-    cast(lib, term="明野", target="Ming Ye", gender="male")
+    cast(lib, term="西稚", kind="person", target="Xi Zhi", gender="female")
+    cast(lib, term="明野", kind="person", target="Ming Ye", gender="male")
     lib_index.rebuild(db, novel, lib)
     assert sorted(r["term"] for r in lib_index.rows(db, novel)) == ["明野", "西稚"]
 
@@ -253,6 +254,7 @@ def two_names(cfg, novel) -> Library:
     for entry in (
         Entry(
             term="西稚",
+            kind="person",
             target="Xi Zhi",
             aliases=("Xizhi",),
             gender="female",
@@ -261,6 +263,7 @@ def two_names(cfg, novel) -> Library:
         ),
         Entry(
             term="明野",
+            kind="person",
             target="Ming Ye",
             gender="male",
             body="## who\nThe protagonist. Never, ever she.",
@@ -326,7 +329,7 @@ def test_the_library_lives_beside_the_store_unless_told_otherwise(cfg, tmp_path)
 
 
 def test_a_decided_field_still_answers_to_the_human_who_decided_it(lib):
-    entry = cast(lib, term="容珏", target="Rong Jue", body="## who\nElder brother.")
+    entry = cast(lib, term="容珏", kind="person", target="Rong Jue", body="## who\nElder brother.")
     path = lib.entry_path(entry.slug)
     patch(path, force=True, locked=["gender"])
     merged, _digest = patch(path, force=True, gender="male", slots={"who": "Elder brother. Settled: he/him."})
@@ -384,7 +387,7 @@ def test_the_cli_says_so_when_there_is_nothing_to_do(monkeypatch, cfg, capsys):
 
 def test_sections_replace_and_do_not_append(lib):
     """A librarian that appends turns every entry into a log of agreement. It replaces a heading."""
-    entry = cast(lib, term="西稚", target="Xi Zhi", body="## who\nRoommate.")
+    entry = cast(lib, term="西稚", kind="person", target="Xi Zhi", body="## who\nRoommate.")
     path = lib.entry_path(entry.slug)
     merged, _digest = patch(path, slots={"who": "Roommate of 明野, at National Defense Student College."})
     assert merged.slot("who").startswith("Roommate of 明野")
@@ -398,7 +401,7 @@ def test_sections_replace_and_do_not_append(lib):
 
 def test_a_note_the_preamble_and_an_unknown_heading_are_a_humans(lib):
     body = "Written by hand.\n\n## habits\nTall, quiet.\n\n## note\nShe/her from ch 4 evidence."
-    entry = cast(lib, term="西稚", target="Xi Zhi", body=body)
+    entry = cast(lib, term="西稚", kind="person", target="Xi Zhi", body=body)
     path = lib.entry_path(entry.slug)
     for name in ("note", "habits", "preamble"):
         with pytest.raises(EntryError, match="not yours to write"):
@@ -413,7 +416,7 @@ def test_a_note_the_preamble_and_an_unknown_heading_are_a_humans(lib):
 
 def test_an_agents_write_is_measured(lib):
     """A long write is a fact about the card, not a refusal: nothing in the translation path is capped."""
-    entry = cast(lib, term="吴敏", target="Wu Min", body="## who\nTall.")
+    entry = cast(lib, term="吴敏", kind="person", target="Wu Min", body="## who\nTall.")
     path = lib.entry_path(entry.slug)
     long = " ".join("word" for _ in range(ENTRY_WORDS + 1))
     merged, _ = patch(path, slots={"who": long})
@@ -425,7 +428,7 @@ def test_an_agents_write_is_measured(lib):
 
 def test_only_a_human_changes_what_is_decided(lib):
     """An agent that can lift a lock has no lock."""
-    entry = cast(lib, term="明野", target="Ming Ye", gender="male")
+    entry = cast(lib, term="明野", kind="person", target="Ming Ye", gender="male")
     path = lib.entry_path(entry.slug)
     patch(path, force=True, locked=["gender"])
     with pytest.raises(EntryError, match="only a human"):
@@ -447,26 +450,26 @@ def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
             first_seen=2,
             mentions=12,
         ),
-        Entry(term="天材阁", kind="org", target="Tiancai Pavilion", literal="Heavenly Material", mentions=3),
+        Entry(term="天材阁", kind="org", target="Heavenly Material Pavilion", literal="Heavenly Material", mentions=3),
         Entry(term="控鹤功", kind="technique", target="Crane-Control Art", mentions=5),
-        Entry(term="灵石", target="spirit stones", mentions=9),
+        Entry(term="灵石", kind="item", target="spirit stones", mentions=9),
         Entry(term="明野", kind="person", target="Ming Ye", gender="male", mentions=80),
     )
     block = lib_index.index_block(lib_index.occurring(db, novel, "青云宗 and 天材阁 and 控鹤功 and 灵石 and 明野"))
     assert "gender" not in block.split("明野")[0], block
     assert "- 青云宗 → Qingyun Sect · organisation · the protagonist's sect" in block
-    assert '- 天材阁 → Tiancai Pavilion (lit. "Heavenly Material") · organisation' in block
+    assert '- 天材阁 → Heavenly Material Pavilion (lit. "Heavenly Material") · organisation' in block
     assert "- 控鹤功 → Crane-Control Art · technique" in block
-    assert "- 灵石 → spirit stones — read" in block, "`term` is the neutral default and gets no label"
+    assert "- 灵石 → spirit stones · item — read" in block, "every non-person kind gets its label"
     assert "明野 → Ming Ye · he" in block
 
     rendered = lib_index.index_block(lib_index.rows(db, novel, order="mentions"))
     assert rendered.splitlines()[0].startswith("- 明野 → Ming Ye · he"), rendered
-    assert {r["kind"] for r in lib_index.rows(db, novel)} == {"person", "org", "technique", "term"}
+    assert {r["kind"] for r in lib_index.rows(db, novel)} == {"person", "org", "technique", "item"}
 
 
 def test_the_other_form_of_a_name_is_recorded_and_indexed(db, novel, lib):
-    entry = cast(lib, term="天材阁", kind="org", target="Tiancai Pavilion", literal="Heavenly Material", role="shop")
+    entry = cast(lib, term="天材阁", kind="org", target="Heavenly Material Pavilion", literal="Heavenly Material", role="shop")
     path = lib.entry_path(entry.slug)
     assert 'literal: "Heavenly Material"' in path.read_text(encoding="utf-8")
     assert read(path)[0].literal == "Heavenly Material"
@@ -474,7 +477,7 @@ def test_the_other_form_of_a_name_is_recorded_and_indexed(db, novel, lib):
     row = lib_index.get(db, novel, entry.slug)
     assert row["literal"] == "Heavenly Material" and row["kind"] == "org"
 
-    hits = lib_index.annotations(db, novel, "He bought a pill at the Tiancai Pavilion.")
+    hits = lib_index.annotations(db, novel, "He bought a pill at the Heavenly Material Pavilion.")
     assert len(hits) == 1 and hits[0]["term"] == "天材阁"
     assert hits[0]["literal"] == "Heavenly Material" and hits[0]["kind"] == "org"
     assert lib_index.annotations(db, novel, "nothing pinned here") == []
@@ -506,11 +509,20 @@ def test_the_public_name_survives_being_lazy():
 
 
 def test_a_bare_alias_is_one_name_and_not_one_name_per_character():
-    assert entries.from_text("---\nterm: 明野\naliases: 青云门\n---\n").aliases == ("青云门",)
-    assert entries.from_text('---\nterm: 明野\naliases: 老明, "Old Zhou"\n---\n').aliases == (
+    assert entries.from_text("---\nterm: 明野\nkind: person\naliases: 青云门\n---\n").aliases == ("青云门",)
+    assert entries.from_text('---\nterm: 明野\nkind: person\naliases: 老明, "Old Zhou"\n---\n').aliases == (
         "老明",
         "Old Zhou",
     )
-    assert entries.from_text("---\nterm: 明野\naliases: [老明, 老明]\n---\n").aliases == ("老明",)
+    assert entries.from_text("---\nterm: 明野\nkind: person\naliases: [老明, 老明]\n---\n").aliases == ("老明",)
     assert entries.name_list(None) == () and entries.name_list("") == ()
     assert entries.name_list(["青云门"]) == ("青云门",)
+
+
+def test_a_kind_is_coerced_to_lower_case_not_rejected():
+    """`Person` names a person: the kind is normalised, not a bad body."""
+    assert Entry(term="明野", kind="Person").kind == "person"
+    assert Entry(term="青云宗", kind=" ORG ").kind == "org"
+    assert entries.from_text("---\nterm: 青云宗\nkind: Org\n---\n").kind == "org"
+    with pytest.raises(EntryError):
+        Entry(term="色厉内荏", kind="Term")

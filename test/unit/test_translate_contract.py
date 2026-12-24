@@ -20,6 +20,7 @@ from app.translate_contract import (
     compare,
     kept_spans,
     model_error,
+    new_names,
     parse_findings,
     read_back,
     split_directives,
@@ -135,10 +136,10 @@ def test_the_task_card_is_facts_and_the_role_brief_is_the_instructions(tmp_path)
 def test_the_library_that_travels_is_the_chapter_s_not_the_whole_cast(tmp_path):
     db = _db(tmp_path)
     novel_id, lib = _novel(db, tmp_path)
-    other = from_text("---\nterm: 天材阁\nkind: org\ntarget: Tiancai Pavilion\n---\n\n## who\nA shop.\n")
+    other = from_text("---\nterm: 天材阁\nkind: org\ntarget: Heavenly Material Pavilion\n---\n\n## who\nA shop.\n")
     lib.write_text(
         f"cast/{other.slug}.md",
-        "---\nterm: 天材阁\nkind: org\ntarget: Tiancai Pavilion\n---\n\n## who\nA shop.\n",
+        "---\nterm: 天材阁\nkind: org\ntarget: Heavenly Material Pavilion\n---\n\n## who\nA shop.\n",
     )
     sync(db, novel_id, other, digest="", path=f"cast/{other.slug}.md")
     job = assemble(db, role="translator", novel_id=novel_id, chapter_id=7, source=SOURCE, style_text="", library=lib)
@@ -543,3 +544,47 @@ def test_a_title_written_over_a_source_that_has_none_is_removed(tmp_path):
     assert any("removed a title" in n for n in result.notes), result.notes
     heading_only = read_back(_job(tmp_path), {"draft.md": "# Chapter One"}, source=source)
     assert not heading_only.ok and any(p["kind"] == "paragraphs" for p in heading_only.problems), heading_only.problems
+
+
+def test_a_new_line_names_a_kind_and_a_spelling(tmp_path):
+    """Only a named thing becomes an entry: `[kind]` is what says so."""
+    named, loose = new_names(
+        [
+            {"kind": "new", "detail": "[item] 玄天剑 → Xuantian Sword"},
+            {"kind": "new", "detail": "小猫 → Kitty"},
+            {"kind": "new", "detail": "[term] 色厉内荏 → fierce in countenance, feeble within"},
+            {"kind": "new", "detail": "a wandering cultivator at the market"},
+        ]
+    )
+    assert named == [{"term": "玄天剑", "kind": "item", "target": "Xuantian Sword", "detail": "[item] 玄天剑 → Xuantian Sword"}], named
+    assert loose == ["小猫 → Kitty", "[term] 色厉内荏 → fierce in countenance, feeble within", "a wandering cultivator at the market"], (
+        loose
+    )
+
+
+def test_a_kind_is_case_insensitive(tmp_path):
+    """`[Person]` names a person just as `[person]` does; the kind is normalised."""
+    named, loose = new_names(
+        [
+            {"kind": "new", "detail": "[Person] 明野 → Ming Ye"},
+            {"kind": "new", "detail": "[PERSON] 西稚 → Xi Zhi"},
+            {"kind": "new", "detail": "[Org] 青云门 → Qingyun Gate"},
+        ]
+    )
+    assert [n["kind"] for n in named] == ["person", "person", "org"], named
+    assert loose == [], loose
+
+
+def test_a_kind_that_is_not_a_named_thing_is_not_an_entry(tmp_path):
+    named, loose = new_names([{"kind": "new", "detail": "[idiom] 马首是瞻 → to follow one's lead"}])
+    assert named == [] and loose == ["[idiom] 马首是瞻 → to follow one's lead"]
+
+
+def test_the_reviewer_briefs_example_finding_parses():
+    """The brief is the contract: its example finding must survive `parse_findings`, or a
+    reviewer that follows its brief produces a clean verdict on a dirty chapter."""
+    brief = (pathlib.Path(__file__).resolve().parents[2] / "agent-config/roles/reviewer.md").read_text(encoding="utf-8")
+    example = next(line.strip() for line in brief.splitlines() if line.strip().startswith("- [blocking]"))
+    rows = parse_findings(example)
+    assert len(rows) == 1, f"the brief's example did not parse: {example!r}"
+    assert rows[0]["severity"] == "blocking" and rows[0]["paragraph"] == 12 and rows[0]["kind"] == "wrong_name", rows

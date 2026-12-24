@@ -39,6 +39,8 @@ __all__ = [
     "ProbeFailed",
     "Archived",
     "Resumed",
+    "Paused",
+    "Retranslated",
     "Seen",
     "Space",
     "Purged",
@@ -268,6 +270,36 @@ class Archived(Payload):
 class Resumed(Payload):
     ok: bool
     requeued: int
+
+
+class Paused(Payload):
+    """A person's stop: the state is set and the novel's chapter work and its
+    `scrape`/`metadata` jobs are held from new claims; in-flight runs still drain.
+    `held` is the ready work that just stopped being claimable — it is not work taken off
+    the queue, it is work waiting on the resume."""
+
+    ok: bool
+    held: int
+
+
+class Retranslated(Payload):
+    """The novel is back to its scraped source: the translations, the runs, the jobs and the
+    whole library (style.md included) are gone, and every chapter with stored source is
+    re-queued. `kept` says what the act deliberately did not touch."""
+
+    ok: bool
+    novel_id: int
+    title: str
+    chapters: int
+    queued: int
+    translations: int
+    runs: int
+    library_files: int
+    store_files: int
+    store_bytes: int
+    state: str
+    metadata_queued: bool
+    kept: list[str]
 
 
 class Seen(Payload):
@@ -579,7 +611,7 @@ class CastLibrary(Payload):
     be read — the index is rebuilt around it, never over it."""
 
     path: str
-    #: what `kind` may be: person|place|org|technique|item|term|other
+    #: what `kind` may be: person|place|org|technique|item (a named thing only)
     kinds: list[str]
     #: what `locked` may name
     lockable: list[str]

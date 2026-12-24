@@ -24,7 +24,10 @@ to be able to tell a rule the operator wrote from a pattern you guessed.
 
 - A name that appeared and has no entry: new file in `out/library/cast/`, with `term`, `kind`,
   the `target` the accepted draft actually used, `literal` if the name means something, and a
-  `## who` section of what this chapter proves — not what you infer from the name.
+  `## who` section of what this chapter proves — not what you infer from the name. `kind` is
+  one of `person`, `place`, `org`, `technique`, `item`: the library holds named things only.
+  An idiom, a phrase or a common noun gets no entry, however often it recurs — recurring
+  vocabulary is a one-line pattern in `style.md`, not a cast file.
 - An alias: a new surface form for an existing entry goes in that entry's `aliases`, never in a
   new file. Two files for one sect is the failure this library exists to prevent.
 - A change of state: a rank, an injury, a death, a name someone is given mid-book. Update the

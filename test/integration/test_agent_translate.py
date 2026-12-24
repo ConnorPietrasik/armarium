@@ -862,7 +862,7 @@ def test_a_cast_file_the_index_never_heard_of_still_reaches_the_chapter(agents):
     """The index is a cache; a job is built from the files it is rebuilt from."""
     lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
     lib.ensure()
-    entry = Entry(term="山门", target="the Mountain Gate", role="the sect's gate")
+    entry = Entry(term="山门", kind="place", target="the Mountain Gate", role="the sect's gate")
     write(lib.entry_path(entry.slug), entry)
 
     job = _job(agents)
@@ -1090,7 +1090,9 @@ def test_the_fix_loop_stops_when_the_novels_round_budget_runs_out(agents):
 
 def test_a_name_the_translator_invents_becomes_an_entry_and_never_a_second_file(agents):
     files = _draft()
-    files["draft.md"] += "\n\n> new: 玄天剑 → Xuantian Sword\n> new: 青云门 → Qingyun Gate\n> new: a wandering cultivator at the market\n"
+    files["draft.md"] += (
+        "\n\n> new: [item] 玄天剑 → Xuantian Sword\n> new: [org] 青云门 → Qingyun Gate\n> new: 小猫 → Kitty\n> new: a wandering cultivator at the market\n"
+    )
     agents["vm"].pi_script.update(_script(files, role="translator"))
     lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
     hero_before = (lib.cast_dir / "明野.md").read_text(encoding="utf-8")
@@ -1099,21 +1101,25 @@ def test_a_name_the_translator_invents_becomes_an_entry_and_never_a_second_file(
 
     fresh = (lib.cast_dir / "玄天剑.md").read_text(encoding="utf-8")
     assert "Xuantian Sword" in fresh, fresh
+    assert "kind: item" in fresh, "the entry carries the kind the `> new:` line named"
     assert "locked: []" in fresh, "an auto-created entry is a proposal, not a decision"
     assert "chapter 1" in fresh and "unreviewed" in fresh, fresh
     assert (lib.cast_dir / "明野.md").read_text(encoding="utf-8") == hero_before, "a name another entry owns was written into that entry"
     assert sorted(p.stem for p in lib.cast_dir.glob("*.md")) == sorted(["青云宗", "明野", "玄天剑"]), (
         "two files for one name is two English names for it in the book"
     )
-    assert "a wandering cultivator at the market" in (lib.root / "open-questions.md").read_text(encoding="utf-8"), (
-        "a proposal nobody can parse is still a proposal somebody should see"
-    )
+    questions = (lib.root / "open-questions.md").read_text(encoding="utf-8")
+    assert "a wandering cultivator at the market" in questions, "a proposal nobody can parse is still a proposal somebody should see"
+    assert "小猫 → Kitty" in questions, "a common noun with no kind is a question, not a cast entry"
+    assert not (lib.cast_dir / "小猫.md").exists(), "an idiom/common noun must not become an entry"
     events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'agent' order by id")]
     assert any("玄天剑 → Xuantian Sword added to the cast" in m for m in events), events
     assert any("1 name(s) already owned by another entry, skipped" in m for m in events), events
-    assert any("1 note(s) written to open-questions.md" in m for m in events), events
+    assert any("2 note(s) written to open-questions.md" in m for m in events), events
 
-    again = library_ledger.note_new_names(agents["db"], agents["novel_id"], lib, [{"term": "玄天剑", "target": "Xuantian Sword"}])
+    again = library_ledger.note_new_names(
+        agents["db"], agents["novel_id"], lib, [{"term": "玄天剑", "kind": "Item", "target": "Xuantian Sword"}]
+    )
     assert again["created"] == [] and again["owned"], again
 
 

@@ -356,6 +356,85 @@ def test_the_providers_run_window_stops_translation_and_not_scraping(db, store, 
     assert scrape.tick(), "a scrape loop fetches through the router's quiet hours"
 
 
+def test_a_held_state_holds_the_novels_chapter_work_not_just_its_polls(db, store, novel, chapter):
+    """`paused`/`blocked` are a person's stop: a stop the agent loops slip past gives a paused
+    book nowhere to stop — it keeps translating under the old policy, and there is no quiet
+    window to drain and retranslate in. The job waits, and resuming releases it."""
+    _, chapter_id = chapter
+    agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id, payload={"revision": 1})
+    claimed = jobs.claim(db, "w", agent.types)
+    assert claimed is not None, "a queued novel's work is claimable"
+    db.write("update jobs set state = 'ready', claimed_by = null, claimed_at = null, not_before = null where id = ?", (claimed.id,))
+    for state in jobs.POLL_HELD_STATES:
+        db.write("update novels set state = ? where id = ?", (state, novel))
+        assert jobs.claim(db, "w", agent.types) is None, f"{state} holds the chapter work"
+        assert jobs.counts(db)["ready"] == 1, "the job is waiting, not lost"
+    db.write("update novels set state = 'scraping' where id = ?", (novel,))
+    assert jobs.claim(db, "w", agent.types) is not None, "resuming releases the work"
+
+
+def test_a_held_state_holds_scrape_and_metadata_but_not_adapter_work(db, store, novel, chapter):
+    """A scrape job is novel-scoped, not chapter-scoped: without it in the gate, a paused
+    book's scrape loop resets the state to `scraping` and dispatches to the guest. Adapter
+    jobs stay claimable — `drafting` is the adapter pipeline's working state."""
+    _, chapter_id = chapter
+    jobs.enqueue(db, "scrape", novel_id=novel, payload={"url": "https://shape-a.example/", "mode": "bulk"})
+    jobs.enqueue(db, "metadata", novel_id=novel)
+    jobs.enqueue(db, "adapter_draft", novel_id=novel, payload={"url": "https://shape-a.example/"})
+    db.write("update novels set state = 'paused' where id = ?", (novel,))
+    for types in (("scrape",), ("metadata",)):
+        assert jobs.claim(db, "w", types) is None, f"{types[0]} is held with the book"
+    adapter_job = jobs.claim(db, "w", ("adapter_draft",))
+    assert adapter_job is not None, "the adapter pipeline is not the book's work"
+    db.write("update jobs set state = 'ready', claimed_by = null, claimed_at = null where id = ?", (adapter_job.id,))
+    db.write("update novels set state = 'drafting' where id = ?", (novel,))
+    assert jobs.claim(db, "w", ("scrape",)) is None, "drafting holds the scrape too"
+    assert jobs.claim(db, "w", ("adapter_draft",)) is not None, "drafting is when adapter work runs"
+    db.write("update novels set state = 'scraping' where id = ?", (novel,))
+    assert jobs.claim(db, "w", ("scrape",)) is not None, "resuming releases the scrape"
+
+
+def test_a_held_state_waits_in_handle_agent_too(db, store, novel, chapter):
+    """The `claim` gate is not enough: a job claimed just before the hold landed must not
+    dispatch a new run. `handle_agent` waits, like `handle_metadata` and `handle_scrape`."""
+    _, chapter_id = chapter
+    agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id, payload={"revision": 1})
+    claimed = jobs.claim(db, "w", agent.types)
+    assert claimed is not None
+    for state in jobs.POLL_HELD_STATES:
+        db.write("update novels set state = ? where id = ?", (state, novel))
+        out = agent.handle_agent(claimed)
+        assert out.get("ok") is False and out.get("wait_s"), (state, out)
+        assert out.get("reason") == f"novel is {state}", (state, out)
+        assert any(
+            f"agent skipped ({state})" in str(r["message"]) for r in db.conn.execute("select message from events where type = 'agent'")
+        )
+    db.write("update novels set state = 'scraping' where id = ?", (novel,))
+    out = agent.handle_agent(claimed)
+    assert out.get("reason") == "no scraper VM configured", "past the hold, the guard lets the handler run"
+
+
+def test_a_held_state_waits_in_handle_scrape_even_with_a_stale_novel(db, store, novel, chapter):
+    """`handle` hands `handle_scrape` the novel it fetched at claim time; a pause landing
+    after that fetch must still hold the scrape, so the handler re-reads the row instead
+    of trusting the snapshot and resetting the state to `scraping`."""
+    _, chapter_id = chapter
+    scrape = Worker(db=db, store=store, vm=object(), name="host:1:1:scrape:1", purpose="scrape")
+    jobs.enqueue(db, "scrape", novel_id=novel, payload={"url": "https://shape-a.example/", "mode": "bulk"})
+    claimed = jobs.claim(db, "w", ("scrape",))
+    assert claimed is not None
+    stale = repo.get_novel(db, novel)
+    assert str(stale["state"]) not in jobs.SCRAPE_HELD_STATES
+    db.write("update novels set state = 'paused' where id = ?", (novel,))
+    out = scrape.handle_scrape(claimed, novel=stale)
+    assert out.get("ok") is False and out.get("wait_s"), out
+    assert out.get("reason") == "novel is paused", out
+    assert repo.get_novel(db, novel)["state"] == "paused", "the hold is not reset to scraping"
+    assert any("scrape skipped (paused)" in str(r["message"]) for r in db.conn.execute("select message from events where type = 'scrape'"))
+
+
 def test_run_window_survives_a_database_error(db, store, monkeypatch):
     import sqlite3
 

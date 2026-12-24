@@ -43,7 +43,7 @@ test/mocks/synthetic_site.py     # generated sample pages; no site capture is co
 Library layout, one directory per novel:
 
 ```
-cast/          one file per person, term, place or technique
+cast/          one file per named thing: person, place, org, technique or item
   <slug>.md
 synopsis/
   NNNN.md      one rolling synopsis per chapter (named by chapter number)
@@ -62,25 +62,28 @@ open-questions.md   the ambiguity ledger a human should read
   belong to the agents; `## note` belongs to a human, as does the
   preamble (any text before the first heading) and any heading nobody
   recognises. `set_slot(..., agent=True)` refuses everything else.
-- `kind` is `person`, `place`, `org`, `technique`, `item`, `term`, or
-  `other` (default `term`). A clan, a mountain, a sword technique, a
-  pill and a shop are all entries exactly like a person is. `gender` is
+- `kind` is `person`, `place`, `org`, `technique`, or `item` — a named
+  thing, nothing else. There is no `term` catch-all: an idiom, a phrase
+  or a common noun gets no entry, however often it recurs (recurring
+  vocabulary is a one-line pattern in `style.md`), and a `> new:` line
+  without a kind in brackets is an open question, not an entry. A clan,
+  a mountain, a sword technique, a pill and a shop are all entries
+  exactly like a person is. `gender` is
   stored on any entry, but it is only acted on while `kind` is
   `person`: the index line renders a pronoun only for persons.
-- `literal` records what the name actually means — 天材阁 is pinned as
-  "Tiancai Pavilion" and literally "Heavenly Material". Translating a
-  name outright is often a better choice ("Heavenly Treasure Pavilion"
-  reads better than a transliteration). So the choice is up to the
-  operator, per name, and `literal` is what makes the cost of that
-  choice visible instead of lost. It is serialised quoted because a
-  value that contains a colon would otherwise break `key: value`.
+- `literal` records what the name actually means, word for word —
+  天材阁's literal is "Heavenly Material". The target is the rendering
+  the book uses (a freer one, when a strict gloss reads badly);
+  `literal` keeps the strict gloss visible instead of lost. It is
+  serialised quoted because a value that contains a colon would
+  otherwise break `key: value`.
 - Example entry:
 
 ```
 ---
 term: 天材阁
 kind: org
-target: Tiancai Pavilion
+target: Heavenly Material Pavilion
 aliases: []
 literal: "Heavenly Material"
 role: shop
@@ -94,7 +97,7 @@ mentions: 4
 a shop the protagonist visits
 
 ## note
-The operator pinned the transliteration; the literal meaning is kept
+The target translates the name outright; the strict gloss is kept
 in `literal` for the reader.
 ```
 
@@ -107,13 +110,16 @@ in `literal` for the reader.
   for the entry are read by the UI to say a card is long. An agent's
   write is not capped.
 - The naming *pattern* lives in `style.md`, which is seeded with it:
-  the proper element transliterated, the generic translated (青云宗 →
-  Qingyun Sect, 落霞谷 → Luoxia Valley), never the proper element
-  translated — one sect gets one English name for the whole book.
-  Techniques and pills: translated when they are a phrase,
-  transliterated when they are a title, one way per novel. A locked
-  `target` pins one instance; the pattern is what makes a name seen for
-  the first time come out shaped like the ones already decided.
+  persons are transliterated (明野 → Ming Ye); every other name is
+  judged on its own — a 绰号 whose meaning the story leans on (剑魔 → Sword Demon,
+  及时雨 → Timely Rain) included — translated when the meaning reads naturally in
+  English and says something about the thing (天材阁 → Heavenly Material
+  Pavilion), transliterated when it is a poetic name and a translation
+  would read worse (青云宗 → Qingyun Sect, 落霞谷 → Luoxia Valley,
+  玄天剑 → Xuantian Sword). A locked `target` pins the first rendering,
+  so one sect still gets one English name for the whole book; the
+  pattern is what makes a name seen for the first time come out shaped
+  like the ones already decided.
 - Name uniqueness: 青云宗 and 青云门 are one sect written two ways. A
   new entry, or a new alias, whose name another entry already owns is
   refused and the error names the file to edit — the name belongs
@@ -124,6 +130,32 @@ in `literal` for the reader.
   file's counters with the row's (`min`/`max`), so index-only counts
   survive a rebuild; the row is a cache of the files, not a second
   source of decisions.
+
+## When the book and the library must start over
+
+Retranslating a novel from its scraped source — the shelf's retranslate
+act, `python -m app.retranslate --novel N` — is the door for a book whose
+names must be decided under a policy it was not translated with. It
+wipes everything the translation produced — the translations, findings,
+agent runs, jobs, the stored English title/synopsis/chapter titles, and
+the whole library directory, `style.md` included — and re-seeds it, so
+the seed carries the current policy. Then it puts
+every chapter with stored source back to `extracted` (a chapter with
+no stored source goes back to `discovered`, its failure cleared) and
+queues a translate job per stored chapter, and re-queues the metadata, so a 完结 novel
+(which never polls again) still gets its English title back. What it does
+not touch: the raw and extracted
+bytes, the revisions, the chapter list, the site's adapter, the event
+log. The novel starts fresh: its state, error, progress and last poll
+are cleared, so the re-queued work is claimable at once and a poll is
+due for chapters with no stored source yet, and any scrape or adapter
+work the old queue owed is re-queued fresh, ready — a parked scrape
+after a block is a fresh attempt, not a preserved failure. The act refuses while a job of the
+novel is claimed or a run of it is still dispatched — to get the quiet
+window, pause the novel: a held state holds its chapter work as well as
+its polls, so no new run is dispatched and the in-flight ones (at most
+`agent_concurrency`) drain in minutes. The act itself resets the state
+and re-queues the work, so no resume is needed afterwards.
 
 ## The reader's other form of a name
 
@@ -155,7 +187,7 @@ The job directory for one chapter:
 * `chapter.md`: the whole source chapter, cleaned
 * `index.md`: for every name that actually occurs in this chapter, one
   line — `term → target (lit. "...")`, a pronoun for persons (a kind
-  label for other non-`term` kinds), role when set, first-seen/mention
+  label for every other kind), role when set, first-seen/mention
   counts when `first_seen` is set, and a pointer to its cast file when
   it has a slug. A few hundred tokens, not the whole library
 * `style.md`: the novel's register rules and naming pattern
@@ -226,7 +258,8 @@ These are the teeth. The reviewer is for what a check cannot see.
    marks conflicts for a human)
 
 Independently, the translator's `> new:` lines are turned into
-unlocked cast entries (or open questions, when unparseable) by
+unlocked cast entries (or open questions, when they name no kind
+  of named thing) by
 `library/ledger.py` as soon as the draft is accepted — so a name
 decided in chapter 5 is already on the shelf for chapter 6, before
 the librarian has seen either.

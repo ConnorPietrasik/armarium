@@ -14,8 +14,8 @@ from app import repo
 def library_dir(ui_client: TestClient, db, novel: int) -> str:
     """Two cast entries written through the guarded API, as the operator's own writes leave them."""
     for body in (
-        {"term": "西稚", "target": "Xi Zhi", "gender": "female"},
-        {"term": "明野", "target": "Ming Ye", "gender": "male", "body": "## who\nThe protagonist."},
+        {"term": "西稚", "kind": "person", "target": "Xi Zhi", "gender": "female"},
+        {"term": "明野", "kind": "person", "target": "Ming Ye", "gender": "male", "body": "## who\nThe protagonist."},
     ):
         r = ui_client.post(f"/api/novels/{novel}/library", json=body)
         assert r.status_code == 200, r.text
@@ -127,21 +127,40 @@ def test_an_edit_based_on_stale_bytes_is_refused_not_merged(ui_client: TestClien
 def test_a_new_entry_is_written_and_a_duplicate_is_refused(ui_client: TestClient, novel: int, library_dir: str):
     r = ui_client.post(
         f"/api/novels/{novel}/library",
-        json={"term": "吴敏", "target": "Wu Min", "gender": "female", "role": "classmate", "body": "Tall."},
+        json={"term": "吴敏", "kind": "person", "target": "Wu Min", "gender": "female", "role": "classmate", "body": "Tall."},
     )
     assert r.status_code == 200, r.text
     slug = r.json()["slug"]
     assert Path(library_dir, "cast", f"{slug}.md").exists()
-    again = ui_client.post(f"/api/novels/{novel}/library", json={"term": "吴敏", "target": "Other"})
+    again = ui_client.post(f"/api/novels/{novel}/library", json={"term": "吴敏", "kind": "person", "target": "Other"})
     assert again.status_code == 409 and "already exists" in again.json()["error"]
     assert ui_client.get(f"/api/novels/{novel}/library/{slug}").json()["target"] == "Wu Min"
 
 
 def test_an_entry_needs_a_term_and_an_unknown_slug_is_404(ui_client: TestClient, novel: int, library_dir: str):
     assert ui_client.post(f"/api/novels/{novel}/library", json={"target": "X"}).status_code == 422
+    assert ui_client.post(f"/api/novels/{novel}/library", json={"term": "吴敏", "target": "Wu Min"}).status_code == 422, "no kind, no entry"
+    assert (
+        ui_client.post(
+            f"/api/novels/{novel}/library", json={"term": "色厉内荏", "kind": "term", "target": "fierce in countenance, feeble within"}
+        ).status_code
+        == 422
+    ), "an idiom is not a named thing"
+    assert ui_client.put(f"/api/novels/{novel}/library/西稚", json={"kind": "term"}).status_code == 422, (
+        "an edit to a non-kind is a bad body, not a conflict"
+    )
     assert ui_client.get(f"/api/novels/{novel}/library/nobody").status_code == 404
     assert ui_client.put(f"/api/novels/{novel}/library/nobody", json={"target": "X"}).status_code == 404
     assert ui_client.get("/api/novels/9999/library").status_code == 404
+
+
+def test_a_kind_in_any_case_is_coerced_not_rejected(ui_client: TestClient, novel: int, library_dir: str):
+    r = ui_client.post(f"/api/novels/{novel}/library", json={"term": "赵四", "kind": "Person", "target": "Zhao Si"})
+    assert r.status_code == 200, r.text
+    assert ui_client.get(f"/api/novels/{novel}/library/{r.json()['slug']}").json()["kind"] == "person"
+    edited = ui_client.put(f"/api/novels/{novel}/library/{r.json()['slug']}", json={"kind": " ORG "})
+    assert edited.status_code == 200, edited.text
+    assert ui_client.get(f"/api/novels/{novel}/library/{r.json()['slug']}").json()["kind"] == "org"
 
 
 def test_style_and_questions_are_editable_and_nothing_else_is(ui_client: TestClient, novel: int, library_dir: str):
@@ -185,7 +204,7 @@ def test_a_second_surface_form_of_a_name_is_an_alias_not_an_entry(ui_client: Tes
         json={"term": "青云宗", "kind": "org", "target": "Qingyun Sect", "aliases": ["青云门"]},
     )
     assert ok.status_code == 200, ok.text
-    dup = ui_client.post(f"/api/novels/{novel}/library", json={"term": "青云门", "target": "Azure Cloud Sect"})
+    dup = ui_client.post(f"/api/novels/{novel}/library", json={"term": "青云门", "kind": "org", "target": "Qingyun Sect"})
     assert dup.status_code == 409 and "青云宗.md" in dup.json()["error"]
     steal = ui_client.put(f"/api/novels/{novel}/library/明野", json={"aliases": ["青云门"]})
     assert steal.status_code == 409 and "青云宗" in steal.json()["error"]
@@ -199,7 +218,7 @@ def test_a_second_surface_form_of_a_name_is_an_alias_not_an_entry(ui_client: Tes
 def test_a_name_carries_its_kind_and_what_it_means(ui_client: TestClient, novel: int, library_dir: str):
     ui_client.post(
         f"/api/novels/{novel}/library",
-        json={"term": "天材阁", "kind": "org", "target": "Tiancai Pavilion", "literal": "Heavenly Material"},
+        json={"term": "天材阁", "kind": "org", "target": "Heavenly Material Pavilion", "literal": "Heavenly Material"},
     )
     got = ui_client.get(f"/api/novels/{novel}/library/天材阁").json()
     assert got["kind"] == "org" and got["literal"] == "Heavenly Material"
@@ -287,14 +306,14 @@ def test_the_reader_can_ask_what_a_pinned_name_means(ui_client: TestClient, db, 
     chapter_id, rev_id = chapter
     ui_client.post(
         f"/api/novels/{novel}/library",
-        json={"term": "天材阁", "kind": "org", "target": "Tiancai Pavilion", "literal": "Heavenly Material"},
+        json={"term": "天材阁", "kind": "org", "target": "Heavenly Material Pavilion", "literal": "Heavenly Material"},
     )
     ui_client.post(f"/api/novels/{novel}/library", json={"term": "青云宗", "kind": "org", "target": "Qingyun Sect"})
-    text = "He bought a pill at the Tiancai Pavilion, outside the gates of the Qingyun Sect."
+    text = "He bought a pill at the Heavenly Material Pavilion, outside the gates of the Qingyun Sect."
     _digest, path = store.put_text("txt", novel, text)
     tid = repo.add_translation(db, chapter_id, rev_id, model="m", prompt_version="agent:000000000000", target_path=path)
     names = ui_client.get(f"/api/translations/{tid}/names").json()["names"]
-    assert [n["target"] for n in names] == ["Tiancai Pavilion", "Qingyun Sect"]
+    assert [n["target"] for n in names] == ["Heavenly Material Pavilion", "Qingyun Sect"]
     assert names[0]["term"] == "天材阁" and names[0]["literal"] == "Heavenly Material"
     assert names[1]["literal"] == ""
     assert ui_client.get("/api/translations/424242/names").status_code == 404

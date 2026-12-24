@@ -404,8 +404,8 @@ Chinese pronouns (他/她/它) are ambiguous in context, and sometimes the
 source does not decide at all. English has to pick; Chinese did not.
 
 1. `gender` is stored on any entry, but only a `person` is rendered
-   with a pronoun in the index line (other non-`term` kinds get their
-   kind label, `term` gets neither); `locked: gender` is how a
+   with a pronoun in the index line (every other kind gets its
+   kind label); `locked: gender` is how a
    decision stops being re-litigated by the next chapter.
 2. The reviewer flags a name spelled two ways or a pronoun switch with
    a citation, as a finding, and the fixer edits it.
@@ -431,10 +431,14 @@ the chapter is parked (`rejected`) and the novel flagged, for a human.
 
 ## Accuracy over readability — contract
 
-Semantic fidelity beats fluency. Idioms, proverbs, cultivation and
-register terms, measure words, and culturally loaded terms are rendered
-literally and annotated, not replaced with English equivalents.
-Honorific register changes are preserved and annotated. No smoothing,
+Semantic fidelity beats fluency. Idioms, proverbs and
+culturally loaded terms are rendered for their meaning in context — no
+fixed scheme, and not domesticated into English equivalents that carry a
+different social meaning; the reviewer's side-by-side read is what catches
+a wrong one. Measurements keep their own units (one li).
+Familiar forms of address are rendered naturally (哥哥 → gege, Lao Zhao, Miao'er); the canonical
+name is what the library pins. Ranks and
+offices are translated (掌门 → sect leader), not transliterated. No smoothing,
 no "naturalising" rewrites, no added explanation.
 
 The `annotations` table and the reader's annotation display exist, and

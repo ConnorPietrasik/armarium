@@ -267,6 +267,30 @@ async function purgeNovel(id, title) {
   } catch (e) { alert(e.message); }
 }
 
+async function retranslateNovel(id, title) {
+  const lines = [
+    `Retranslate “${title}” from its scraped source?`,
+    "",
+    "Wiped: every translation, finding and run, the stored English title/synopsis, and the whole library — the cast cards are hand-written and exist nowhere else,",
+    "and style.md comes back as the fresh seed. Re-queued: every chapter that has stored source, and the metadata.",
+    "",
+    "Kept: the raw and extracted bytes, the site's adapter. Nothing is scraped again.",
+    "",
+    "Type the novel's id to confirm.",
+  ].join("\n");
+  const typed = window.prompt(lines, "");
+  if (typed === null) return;
+  if (typed.trim() !== String(id)) { alert(`type “${id}” to retranslate it, or nothing to leave it alone`); return; }
+  try {
+    const r = await api(`/api/novels/${id}/retranslate`, { method: "POST" });
+    alert(
+      `re-queued ${r.queued} chapter(s); wiped ${r.translations} translation(s), ${r.runs} run(s), ` +
+        `${r.library_files} library file(s), ${r.store_files} stored object(s)`
+    );
+    location.hash = "#/library";
+  } catch (e) { alert(e.message); }
+}
+
 async function novel(id, tab = "chapters") {
   const n = await api(`/api/novels/${id}`);
   const chapters = n.chapters.filter((c) => c.kind === "chapter");
@@ -281,17 +305,37 @@ async function novel(id, tab = "chapters") {
     location.hash = `#/novel/${id}${which === "chapters" ? "" : "/" + which}`;
   };
 
+  // Re-fetch the whole page: `show` re-renders the tab from the `n` captured above,
+  // so a state change (pause/resume) would leave the header chip showing the old state.
+  const refresh = async () => {
+    view().replaceChildren(await novel(id, tab));
+  };
+
   const node = h("section", {},
     h("div", { style: "display:flex;gap:12px;align-items:baseline;flex-wrap:wrap" },
       h("h1", {}, n.title_en || n.title || n.url), chip(n.state),
       h("div", { class: "spacer" }),
-      h("button", {
+      !n.archived && n.state !== "drafting" && n.state !== "paused" ? h("button", {
+        class: "mini",
+        title: "a person's stop: the novel's work is no longer claimed, so in-flight runs drain and nothing new is dispatched; Re-queue failed work resumes it",
+        onclick: async () => {
+          try {
+            const r = await api(`/api/novels/${id}/pause`, { method: "POST" });
+            alert(`paused: ${r.held} job(s) held from the queue, in-flight runs still drain`);
+            await refresh();
+          } catch (e) { alert(e.message); }
+        },
+      }, "Pause") : null,
+      !n.archived && n.state !== "drafting" ? h("button", {
         class: "mini",
         onclick: async () => {
-          const r = await api(`/api/novels/${id}/resume`, { method: "POST" });
-          alert(`re-queued ${r.requeued} job(s)`); show(tab);
+          try {
+            const r = await api(`/api/novels/${id}/resume`, { method: "POST" });
+            alert(`re-queued ${r.requeued} job(s)`);
+            await refresh();
+          } catch (e) { alert(e.message); }
         },
-      }, "Re-queue failed work"),
+      }, "Re-queue failed work") : null,
       !n.archived ? h("button", {
         class: "mini",
         title: "retranslate the title, author, synopsis and chapter titles, even when unchanged",
@@ -302,6 +346,11 @@ async function novel(id, tab = "chapters") {
           } catch (err) { alert(err.message); }
         },
       }, "Redo metadata") : null,
+      !n.archived ? h("button", {
+        class: "mini danger",
+        title: "wipe every translation, finding, run and the whole library (style.md re-seeded); the scraped source stays, every stored chapter is re-queued",
+        onclick: () => retranslateNovel(id, n.title || n.url),
+      }, "Retranslate from source") : null,
       h("button", {
         class: "mini",
         onclick: async () => {
@@ -422,7 +471,7 @@ async function tabBody(which, n, chapters) {
 
 function addForm(novelId, kinds) {
   const term = h("input", { placeholder: "天材阁 (the name in the book)", required: "" });
-  const target = h("input", { placeholder: "Tiancai Pavilion (what the translation uses)", required: "" });
+  const target = h("input", { placeholder: "Heavenly Material Pavilion (what the translation uses)", required: "" });
   const literal = h("input", { placeholder: "Heavenly Material (what it means)" });
   const kind = h("select", {}, (kinds || []).map((k) => h("option", { value: k }, k)));
   return h("form", {
@@ -458,7 +507,7 @@ function entryBlock(novelId, e) {
     h("summary", {},
       h("code", {}, e.term), " → ", e.target || "?",
       e.literal ? ` (lit. "${e.literal}")` : "",
-      e.kind === "person" ? " · " + e.gender : e.kind !== "term" ? " · " + e.kind : "",
+      e.kind === "person" ? " · " + e.gender : e.kind ? " · " + e.kind : "",
       e.role ? " · " + e.role : "",
       e.locked.length ? " · decided: " + e.locked.join(", ") : "",
       h("span", { class: "muted small" }, ` · ${e.mentions} mention(s)` +

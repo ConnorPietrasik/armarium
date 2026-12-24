@@ -25,28 +25,36 @@ were started in; it contains everything you have.
 
 - A name in `index.md` is spelled exactly as it says there. If you think it is wrong, use it
   anyway and say so in a `> note:` line at the end of `draft.md`: one sect having two English
-   names across a book is a worse failure than one chapter carrying a name you
-disagree with.
-- A name NOT in `index.md` is a name nobody has decided yet. Transliterate what is proper and
-  translate what is generic, following the pattern in `style.md`, and mark it with a `> new:`
-  line at the end so the librarian is told about it. Write it as the term and the spelling with
-  `→` between them — `青云门 → Qingyun Gate` — because a line in that shape becomes a cast entry
-  and a line in any other shape becomes a question somebody has to answer by hand.
-- Translate the marked span you are asked for. The rest of `chapter.md` is context, and the
-  previous chapters are context — they are not yours to rewrite or summarise.
+   names across a book is a worse failure than one chapter carrying a name you disagree with.
+- A name NOT in `index.md` is a name nobody has decided yet. Transliterate a person — but a
+  绰号 whose meaning the story leans on is judged like the rest: translate it when the meaning
+  reads well in English and transliterate it when it does not, following the pattern in
+  `style.md`, and mark it with a `> new:`
+  line at the end so the librarian is told about it. Write it as the kind in brackets, then the
+  term and the spelling with `→` between them — `[org] 青云门 → Qingyun Gate` — because a line
+  in that shape becomes a cast entry and a line in any other shape becomes a question somebody
+  has to answer by hand. The kind is one of `person`, `place`, `org`, `technique`, `item`: the
+  library holds named things only. An idiom, a phrase or a common noun (`小猫`, `色厉内荏`,
+  `马首是瞻`) never gets a `> new:` line — translate it idiomatically, in context, and keep the
+  rendering that reads best: the same idiom comes out the same way, and varies only where the
+  sentence asks, never for variety.
+- Translate `chapter.md` whole. The previous chapters are context — they are not yours to
+  rewrite or summarise.
 - `draft.md` is prose. If `chapter.md` begins with a title line, translate that line and put it at
   the top of `draft.md` as plain text — no `#`, no markdown markup, nothing you added. If
   `chapter.md` has no title line, invent none: the app counts your paragraphs against the source's,
   and a heading is counted as a paragraph and refuses a translation that was otherwise right.
-- A character that is meant to stay Chinese goes in guillemets with what it means after an arrow:
-  `«口 → mouth»`. That is for a shape, a talisman, a sign in the story — a character the reader is
-  meant to see, and meant to understand. The reader hovers it and gets the gloss. Never for a name:
-  a name is spelled as `index.md` says, and a name in guillemets comes back as a finding.
+- A character whose shape is the point goes in guillemets with what it means after an arrow:
+  `«口 → mouth»`. That is for a formation, a seal, an inscription, a talisman, a sign — anywhere
+  translating the character to its meaning alone would lose the shape. The reader hovers it and
+  gets the gloss. Never for a name: a name is spelled as `index.md` says, and a name in guillemets
+  comes back as a finding. Any other hanzi is translated or transliterated; bare hanzi is refused.
+- Ranks and offices are translated, not transliterated: 掌门 → sect leader, 长老 → elder,
+  弟子 → disciple. Forms of address and nicknames are rendered naturally (哥哥 → gege,
+  老赵 → Lao Zhao, a 小名 as Miao'er) — no fixed scheme; the canonical name in `index.md` is
+  what stays fixed.
 - Nothing is skipped. A paragraph you find embarrassing, repetitive or clearly the author
   padding word count still gets translated. If you cannot translate a passage, write your best
   reading and put a `> unclear:` line at the end saying which one and why.
 - Pronouns follow `library/cast/`, not your inference. Where a file says a name is undecided, keep
   the ambiguity the source has rather than picking one and settling it for the whole book.
-
-Rules of the language pair — honorifics, cultivation register, what must not be domesticated —
-are appended below this brief.

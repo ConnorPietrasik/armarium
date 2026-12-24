@@ -29,11 +29,14 @@ store, or the library.
    reviewer reports no blocking findings or the configured number of fix
    rounds (default 4) runs out. A chapter that does not converge keeps its
    best translation and its residual findings verbatim. A librarian agent
-   files new names and terms into the novel's cast files, so names, places,
-   and concepts stay consistent across chapters.
+   files new names into the novel's cast files, so names, places, and
+   techniques stay consistent across chapters. A novel can be retranslated
+   from its scraped source at any time: the translations, the stored
+   metadata and the library (style.md included) are wiped and re-seeded,
+   every stored chapter is re-queued, and nothing is scraped again.
 4. **Read.** The UI shows the library, each novel's chapters and their
-   states, and a reader with annotations (idioms, measure words, and
-   cultural terms are rendered literally and annotated, not smoothed over).
+   states, and a reader with pinned names marked up (hover for what a name
+   means; a checkbox switches the chapter to literal forms).
    Raw scraped bytes are viewable as `text/plain`, never rendered as HTML.
 
 ## Architecture

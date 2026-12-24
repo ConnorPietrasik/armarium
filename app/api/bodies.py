@@ -58,7 +58,7 @@ class SettingsBody(Body):
 class CastCreateBody(Body):
     term: str = Field(description="the source-language name, which is also the file's slug")
     target: str = ""
-    kind: str = Field("term", description="one of the library's `kinds`; an unknown one is kept as written")
+    kind: str = Field("", description="one of the library's `kinds`: person|place|org|technique|item — a named thing only")
     aliases: list[str] = []
     gender: str = Field("unknown", description="male|female|neutral|unknown")
     role: str = ""

@@ -163,7 +163,7 @@ create table if not exists library_index (
   novel_id integer not null references novels(id) on delete cascade,
   term text not null,                            -- the source-language name
   target text,                                   -- the spelling the translation must use
-  kind text not null default 'term',             -- person|place|org|technique|item|term|other
+  kind text not null,                             -- person|place|org|technique|item; always named by the writer
   literal text,                                  -- what the name means: 天材阁 → "Heavenly Material"
   aliases_json text not null default '',         -- comma joined: what else the chapter calls them
   slug text not null,                            -- cast/<slug>.md, the file that owns this entry

@@ -388,8 +388,8 @@ def test_context_falls_back_to_seed_on_undecodable_style_but_keeps_spellings(db,
     library.root.mkdir(parents=True, exist_ok=True)
     library.style_path.write_bytes(b"\xff\xfe not utf-8")
     db.write(
-        "insert into library_index(novel_id, term, target, slug, updated_at) values(?,?,?,?,?)",
-        (novel_id, "示例作者", "Sample Author", "sample", repo.now()),
+        "insert into library_index(novel_id, term, target, kind, slug, updated_at) values(?,?,?,?,?,?)",
+        (novel_id, "示例作者", "Sample Author", "person", "sample", repo.now()),
     )
 
     ctx = metadata._context(db, store, novel_id, "示例作者")
@@ -705,8 +705,8 @@ def test_force_run_clears_translations_whose_source_is_gone(db, store, router, l
 def test_context_falls_back_when_library_or_spellings_fail(db, store, monkeypatch):
     novel_id = repo.create_novel(db, "https://shape-a.example/read/27965/", title="例书", author="示例作者")
     db.write(
-        "insert into library_index(novel_id, term, target, slug, updated_at) values(?,?,?,?,?)",
-        (novel_id, "示例作者", "Sample Author", "sample", repo.now()),
+        "insert into library_index(novel_id, term, target, kind, slug, updated_at) values(?,?,?,?,?,?)",
+        (novel_id, "示例作者", "Sample Author", "person", "sample", repo.now()),
     )
 
     def broken_library(*args, **kwargs):

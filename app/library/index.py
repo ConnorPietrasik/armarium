@@ -6,7 +6,7 @@ import re
 import time
 from pathlib import Path
 
-from app.library.entries import DEFAULT_KIND, Entry
+from app.library.entries import Entry
 
 PRONOUN = {"male": "he", "female": "she", "neutral": "they", "unknown": "gender unconfirmed"}
 
@@ -15,7 +15,6 @@ KIND_LABELS = {
     "org": "organisation",
     "technique": "technique",
     "item": "item",
-    "other": "name",
 }
 
 CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
@@ -67,10 +66,10 @@ def index_block(rows: list[dict], *, limit: int = 0, cast_dir: str = "cast") -> 
         if literal:
             name += f' (lit. "{literal}")'
         bits = [name]
-        kind = str(r.get("kind") or DEFAULT_KIND)
+        kind = str(r.get("kind") or "")
         if kind == "person":
             bits.append(PRONOUN.get(str(r.get("gender") or "unknown"), "gender unconfirmed"))
-        elif kind != DEFAULT_KIND:
+        elif kind:
             bits.append(KIND_LABELS.get(kind, kind))
         if r.get("role"):
             bits.append(str(r["role"]))
@@ -122,7 +121,7 @@ def annotations(db, novel_id: int, text: str) -> list[dict]:
                     "term": str(row["term"]),
                     "target": display,
                     "literal": str(row["literal"] or ""),
-                    "kind": str(row["kind"] or DEFAULT_KIND),
+                    "kind": str(row["kind"] or ""),
                     "role": str(row["role"] or ""),
                     "slug": str(row["slug"] or ""),
                     "length": len(display),

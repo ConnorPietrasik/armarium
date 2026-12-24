@@ -116,19 +116,22 @@ def test_a_2xx_body_is_the_model_the_document_names(ui_client_with_vm, seeded):
         ("GET", "/api/settings", {}),
         ("GET", "/api/events", {"params": {"limit": 5}}),
         ("POST", "/api/chapters/{chapter}/retry", {}),
+        ("POST", "/api/novels/{novel}/pause", {}),
         ("POST", "/api/novels/{novel}/resume", {}),
         ("POST", "/api/novels/{novel}/read/2", {}),
         ("POST", "/api/novels/{novel}/seen", {}),
         ("GET", "/api/novels/{novel}/space", {}),
         ("GET", "/api/novels/{novel}/library", {}),
         ("POST", "/api/novels/{novel}/library/rebuild", {}),
-        ("POST", "/api/novels/{novel}/library", {"json": {"term": "张三", "target": "Zhang San"}}),
+        ("POST", "/api/novels/{novel}/library", {"json": {"term": "张三", "kind": "person", "target": "Zhang San"}}),
         ("GET", "/api/novels/{novel}/library/张三", {}),
         ("PUT", "/api/novels/{novel}/library/张三", {"json": {"gender": "male"}}),
         ("PUT", "/api/novels/{novel}/library/text", {"json": {"name": "style.md", "text": "# Style"}}),
         ("PUT", "/api/settings", {"json": {"fix_rounds": 3}}),
         ("PUT", "/api/settings", {"json": {"quiet_window": None}}),
         ("POST", "/api/novels/{novel}/archive", {"json": {"archived": True}}),
+        ("POST", "/api/novels/{novel}/archive", {"json": {"archived": False}}),  # retranslate refuses an archived novel
+        ("POST", "/api/novels/{novel}/retranslate", {}),  # last: the act wipes what the calls above checked
     ]
     for method, template, kw in calls:
         url = url_for(template, seeded)
@@ -161,6 +164,7 @@ def test_a_2xx_body_is_the_model_the_document_names(ui_client_with_vm, seeded):
         ("PUT", "/api/novels/{novel}/library/西稚", "422", {"json": {"locked": True}}),
         ("PUT", "/api/settings", "400", {"json": {"quiet_window": {"start": "noon"}}}),
         ("DELETE", "/api/novels/{novel}", "409", {}),
+        ("POST", "/api/novels/{missing}/pause", "404", {}),
         ("POST", "/api/novels/{missing}/resume", "404", {}),
         ("GET", "/api/agent-runs/no-such-run/artifact", "422", {}),
     ],

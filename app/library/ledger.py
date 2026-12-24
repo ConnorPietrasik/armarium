@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from app.db import DB
 from app.library import entries, index
+from app.library.entries import KINDS
 from app.library.layout import Library
 
 PROPOSED = "## who\n\nFirst named in chapter {chapter}; spelling proposed by the translator, unreviewed.\n"
@@ -24,22 +25,27 @@ def note_new_names(
     chapter_number: int | None = None,
     unparsed: list[str] | None = None,
 ) -> dict:
-    """Turn a role's `> new:` lines into unlocked entries, and the rest into an open question."""
+    """Turn a role's `> new:` lines into unlocked entries, and the rest into an open question.
+
+    Only a named thing becomes an entry: a line without a kind in `KINDS` is not one, however
+    well-formed its spelling looks."""
     out: dict = {"created": [], "owned": [], "unparsed": []}
     chapter = "?" if chapter_number is None else str(int(chapter_number))
     for item in names:
         term = str(item.get("term") or "").strip()
+        kind = str(item.get("kind") or "").strip().lower()
         target = str(item.get("target") or "").strip()
-        if not term or not target:
+        if kind not in KINDS or not term or not target:
             out["unparsed"].append(str(item.get("detail") or term or target))
             continue
         owned = index.claims(db, novel_id, [term])
         slug = entries.slug_of(term)
         if owned.get(term) or lib.entry_path(slug).exists():
-            out["owned"].append({"term": term, "target": target, "slug": owned.get(term) or slug})
+            out["owned"].append({"term": term, "kind": kind, "target": target, "slug": owned.get(term) or slug})
             continue
         entry = entries.Entry(
             term=term,
+            kind=kind,
             target=target,
             body=PROPOSED.format(chapter=chapter),
         )
@@ -50,7 +56,7 @@ def note_new_names(
             out["unparsed"].append(f"{term} → {target} ({type(e).__name__}: {e})")
             continue
         index.sync(db, novel_id, entry, digest=digest, path=lib.relative(path))
-        out["created"].append({"term": term, "target": target, "slug": slug})
+        out["created"].append({"term": term, "kind": kind, "target": target, "slug": slug})
 
     if unparsed:
         out["unparsed"].extend(str(u) for u in unparsed)

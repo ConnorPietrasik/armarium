@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from app.library.entries import (
     AGENT_SLOTS,
-    DEFAULT_KIND,
     DEFAULT_LOCKED,
     KINDS,
     LOCKABLE,
@@ -30,7 +29,6 @@ from app.library.layout import Library, LibraryPath, for_novel, root_for
 
 __all__ = [
     "AGENT_SLOTS",
-    "DEFAULT_KIND",
     "DEFAULT_LOCKED",
     "KINDS",
     "LOCKABLE",

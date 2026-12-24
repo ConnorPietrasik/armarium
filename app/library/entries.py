@@ -26,8 +26,9 @@ FIELDS = (
     "mentions",
 )
 
-KINDS = ("person", "place", "org", "technique", "item", "term", "other")
-DEFAULT_KIND = "term"
+# The library holds named things only. An idiom, a phrase or a common noun has no
+# entry: it is translated in context, and recurring vocabulary is a `style.md` line.
+KINDS = ("person", "place", "org", "technique", "item")
 
 LOCKABLE = ("target", "literal", "aliases", "gender", "role", "kind")
 
@@ -87,7 +88,10 @@ def lock_fields(value) -> tuple[str, ...]:
 @dataclass
 class Entry:
     term: str
-    kind: str = DEFAULT_KIND
+    # Required: the library holds named things only, and the kind says which. Every door that
+    # builds an entry (`> new:` parsing, the ledger, the API, the files) names one, and
+    # `__post_init__` refuses the rest.
+    kind: str
     target: str = ""
     literal: str = ""
     aliases: tuple[str, ...] = ()
@@ -111,8 +115,13 @@ class Entry:
         if not self.slug:
             self.slug = slug_of(self)
         self.gender = self.gender if self.gender in GENDERS else "unknown"
+        if isinstance(self.kind, str):
+            self.kind = self.kind.strip().lower()
         if self.kind not in KINDS:
-            self.gender = "unknown"
+            raise EntryError(
+                f"{self.term}: kind {self.kind!r} is not a named thing ({', '.join(KINDS)}); "
+                "idioms, phrases and common nouns do not go in the library"
+            )
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -288,7 +297,7 @@ def from_text(text: str, *, slug: str = "", term: str = "") -> Entry:
         raise EntryError(f"{slug or 'entry'}: frontmatter has no term")
     return Entry(
         term=name,
-        kind=known.get("kind", DEFAULT_KIND),
+        kind=known.get("kind") or "",
         target=known.get("target", ""),
         literal=known.get("literal", ""),
         aliases=known.get("aliases", ()),

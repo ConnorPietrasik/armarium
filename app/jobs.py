@@ -144,6 +144,21 @@ def claim(
     if window and window_blocks(window, ts if ts is not None else now()):
         return None
     where = "j.state = 'ready' and (j.not_before is null or j.not_before <= ?)"
+    # A held state holds the novel's chapter work and its `metadata` work, and `scrape`
+    # work except when `blocked`: a stop the scrape loop slips past resets the state to
+    # `scraping` and dispatches to the guest, so there is no quiet window to drain and
+    # retranslate in. `blocked` is the exception — the parked scrape job retried after the
+    # site unblocks is how the block clears, so holding it would strand the retry. Polls
+    # keep their own gate (`poll_due` never queues one, `handle_poll` finishes one queued
+    # before the hold). Adapter jobs stay exempt: `drafting` is the adapter pipeline's
+    # working state, and holding its jobs would deadlock the draft.
+    held = ",".join("?" for _ in POLL_HELD_STATES)
+    scrape_held = ",".join("?" for _ in SCRAPE_HELD_STATES)
+    where += (
+        " and not (exists (select 1 from novels n where n.id = j.novel_id and ("
+        f"((j.chapter_id is not null or j.type = 'metadata') and n.state in ({held})) "
+        f"or (j.type = 'scrape' and n.state in ({scrape_held})))) )"
+    )
     # A metadata follow-up queued behind a claimed run is not claimable until
     # that run finishes: two loops must not translate the same novel at once.
     where += (
@@ -152,7 +167,7 @@ def claim(
         "and sibling.novel_id = j.novel_id and sibling.chapter_id is null "
         "and sibling.state = 'claimed' and sibling.id <> j.id))"
     )
-    args: list = [now() if ts is None else ts]
+    args: list = [now() if ts is None else ts, *POLL_HELD_STATES, *SCRAPE_HELD_STATES]
     if types:
         where += " and type in (" + ",".join("?" for _ in types) + ")"
         args += list(types)
@@ -381,8 +396,15 @@ POLL_JITTER_S = 2 * 24 * 3600
 # (resume moves it back), and `paused`/`blocked` are a person's stop. `probing` is not here: it
 # passes to the adapter gate, which skips it only if its named adapter is not yet in service.
 # `handle_poll` holds the same states, so a poll queued before the state changed is
-# skipped there instead of probed.
+# skipped there instead of probed. `claim` holds the same states for chapter-scoped and
+# novel-scoped work (`scrape`, `metadata`): a person's stop must stop the agent and
+# scrape loops too, or a paused book keeps translating under the old policy and there is no
+# quiet window to drain and retranslate in.
 POLL_HELD_STATES = ("paused", "blocked", "drafting", "failed")
+
+# States that hold a `scrape` job: `blocked` is not among them, because the parked scrape
+# job retried after the site unblocks is how a block clears (see `claim`).
+SCRAPE_HELD_STATES = ("paused", "drafting", "failed")
 
 
 def poll_offset(novel_id: int) -> float:

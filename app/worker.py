@@ -614,6 +614,11 @@ class Worker:
         """Translate one novel's metadata with the translator model, in this process."""
         if job.novel_id is None:
             return {"ok": False, "reason": "metadata job has no novel"}
+        novel = repo.get_novel(self.db, int(job.novel_id))
+        if novel is not None and str(novel["state"]) in jobs.POLL_HELD_STATES:
+            # Claimed before the hold landed: wait, do not spend a model call on a held book.
+            self.db.event("metadata", f"metadata skipped ({novel['state']})", job.novel_id)
+            return {"ok": False, "wait_s": RETRY_S, "reason": f"novel is {novel['state']}"}
         try:
             client = self.llm()
         except sqlite3.Error as e:
@@ -640,6 +645,12 @@ class Worker:
 
     def handle_agent(self, job: Job) -> dict:
         """Dispatch one chapter-role to the agent runner in the guest."""
+        if job.novel_id is not None:
+            novel = repo.get_novel(self.db, int(job.novel_id))
+            if novel is not None and str(novel["state"]) in jobs.POLL_HELD_STATES:
+                # Claimed before the hold landed: wait, do not dispatch a new run on a held book.
+                self.db.event("agent", f"agent skipped ({novel['state']})", job.novel_id, job.chapter_id)
+                return {"ok": False, "wait_s": RETRY_S, "reason": f"novel is {novel['state']}"}
         if self.vm is None:
             return {"ok": False, "wait_s": RETRY_S, "reason": "no scraper VM configured"}
         if not self.submit_url:
@@ -983,8 +994,15 @@ class Worker:
             return {"ok": False, "wait_s": RETRY_S, "reason": "no scraper VM configured"}
         if job.novel_id is None:
             return {"ok": False, "reason": "scrape job has no novel"}
-        if novel is None:
-            novel = repo.get_novel(self.db, int(job.novel_id))
+        # Re-read, never trust the snapshot `handle` fetched: a pause landing between
+        # the claim and this check must hold the scrape, like `handle_agent` and
+        # `handle_metadata` re-read theirs.
+        novel = repo.get_novel(self.db, int(job.novel_id))
+        if novel is not None and str(novel["state"]) in jobs.SCRAPE_HELD_STATES:
+            # Claimed before the hold landed: wait, and do not reset the state to `scraping`.
+            # `blocked` is not held here: the retried scrape is how the block clears.
+            self.db.event("scrape", f"scrape skipped ({novel['state']})", job.novel_id)
+            return {"ok": False, "wait_s": RETRY_S, "reason": f"novel is {novel['state']}"}
         url = self.scrape_url(job, novel)
         not_ready = self.guest_is_ready_for(self.adapter_for(job, novel), url)
         if not_ready:

@@ -41,7 +41,7 @@ def chapter_with_text(db, store, cfg, novel_id, chapter, text, *, state="final",
 
 
 def test_spellings_are_longest_first_and_in_a_stable_order():
-    entry = Entry(term="风", target="Feng", aliases=("Feng Lord", "Lord Feng"))
+    entry = Entry(term="风", kind="person", target="Feng", aliases=("Feng Lord", "Lord Feng"))
     assert rename.spellings(entry) == ["Feng Lord", "Lord Feng", "Feng"]
     assert rename.spellings(entry) == rename.spellings(entry)
 
@@ -56,6 +56,7 @@ def test_a_rename_stores_a_new_object_and_moves_the_pointer(db, store, tmp_path,
         novel,
         Entry(
             term="西稚",
+            kind="person",
             target="Xi Zhi",
             aliases=("Xizhi",),
             gender="female",
@@ -84,9 +85,9 @@ def test_a_rename_stores_a_new_object_and_moves_the_pointer(db, store, tmp_path,
 def test_a_two_word_name_is_not_left_half_renamed(db, store, tmp_path, novel, chapter):
     cfg = Config(db_path=str(db.path), store_root=str(store.root))
     chapter_id, _tid = chapter_with_text(db, store, cfg, novel, chapter, "Feng Lord greeted Feng at the gate. Feng Lord again.\n")
-    cast(db, cfg, novel, Entry(term="风", target="Feng", aliases=("Feng Lord",)))
+    cast(db, cfg, novel, Entry(term="风", kind="person", target="Feng", aliases=("Feng Lord",)))
 
-    rename.re_render(db, store, novel, rename.spellings(Entry(term="风", target="Feng", aliases=("Feng Lord",))), "Vane")
+    rename.re_render(db, store, novel, rename.spellings(Entry(term="风", kind="person", target="Feng", aliases=("Feng Lord",))), "Vane")
     new_id = int(repo.get_chapter(db, chapter_id)["current_translation"])
     text = store.text_of(repo.get_translation(db, new_id)["target_path"])
     assert text == "Vane greeted Vane at the gate. Vane again.\n", text
@@ -98,7 +99,7 @@ def test_a_chapter_still_being_worked_on_is_queued_not_rewritten(db, store, tmp_
 
     cfg = Config(db_path=str(db.path), store_root=str(store.root))
     chapter_id, tid = chapter_with_text(db, store, cfg, novel, chapter, "Xi Zhi waited.\n", state="candidate")
-    lib = cast(db, cfg, novel, Entry(term="西稚", target="Xi Zhi"))
+    lib = cast(db, cfg, novel, Entry(term="西稚", kind="person", target="Xi Zhi"))
 
     out = rename.rename_target(db, store, lib, "西稚", "Sai")
     assert out["requeued"] == [1] and out["re_rendered"] == []
@@ -132,7 +133,7 @@ def test_annotations_follow_the_rename(db, store, tmp_path, novel, chapter):
             },
         ],
     )
-    lib = cast(db, cfg, novel, Entry(term="西稚", target="Xi Zhi", aliases=("Xi-Zhi",)))
+    lib = cast(db, cfg, novel, Entry(term="西稚", kind="person", target="Xi Zhi", aliases=("Xi-Zhi",)))
 
     out = rename.rename_target(db, store, lib, "西稚", "Sai")
     assert out["re_rendered"] == [1]
@@ -161,7 +162,7 @@ def test_an_annotation_that_cannot_follow_is_dropped_and_counted(db, store, tmp_
 def test_a_rename_that_changes_nothing_is_refused(db, store, tmp_path, novel, chapter):
     cfg = Config(db_path=str(db.path), store_root=str(store.root))
     chapter_id, tid = chapter_with_text(db, store, cfg, novel, chapter, "Xi Zhi waited.\n")
-    lib = cast(db, cfg, novel, Entry(term="西稚", target="Xi Zhi"))
+    lib = cast(db, cfg, novel, Entry(term="西稚", kind="person", target="Xi Zhi"))
 
     assert not rename.rename_target(db, store, lib, "西稚", "")["ok"]
     assert not rename.rename_target(db, store, lib, "西稚", "Xi Zhi")["ok"]

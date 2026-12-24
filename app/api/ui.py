@@ -16,7 +16,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from adapters.registry import sha256
-from app import adapter_loop, adapters_runtime, jobs, metadata, purge, repo, scrape_contract
+from app import adapter_loop, adapters_runtime, jobs, metadata, purge, repo, retranslate, scrape_contract
 from app import worker as worker_mod
 from app.api.bodies import (
     ArchiveBody,
@@ -51,12 +51,14 @@ from app.api.models import (
     NovelAdded,
     NovelRow,
     Ok,
+    Paused,
     Preflight,
     ProbeFailed,
     Purged,
     Quarantined,
     Queue,
     Resumed,
+    Retranslated,
     Retried,
     Seen,
     Settings,
@@ -650,15 +652,64 @@ def create_ui_app(
         )
         return {"ok": True}
 
-    @app.post("/api/novels/{novel_id}/resume", **responds(Resumed, refuses=(404,)))
-    async def resume(novel_id: int):
-        """Re-queue this novel's failed jobs and set it scraping again."""
-        if repo.get_novel(db, novel_id) is None:
+    @app.post("/api/novels/{novel_id}/pause", **responds(Paused, refuses=(404, 409)))
+    async def pause(novel_id: int):
+        """A person's stop: the novel's chapter work and its `scrape`/`metadata` jobs are
+        no longer claimed (a held state holds them all; polls finish without probing), so
+        in-flight runs drain and nothing new is dispatched. The work is not taken off the
+        queue — it waits for the resume. Refuses an archived novel (off the shelf) and a
+        `drafting` one, whose adapter pipeline already holds its work and which a resume
+        would flip to `scraping`."""
+        novel = repo.get_novel(db, novel_id)
+        if novel is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
+        if novel["archived"]:
+            return JSONResponse({"error": "novel is archived: un-archive it to pause it"}, status_code=409)
+        if str(novel["state"]) == "drafting":
+            return JSONResponse({"error": "novel is drafting an adapter: drafting already holds its chapter work"}, status_code=409)
+        # Flip and count in one transaction: a claim cannot slip between them,
+        # and only work that was claimable *now* counts as held — a job waiting
+        # out its `not_before` was not claimable either way.
+        with db.write_transaction():
+            repo.set_novel_state(db, novel_id, "paused")
+            held = int(
+                db.conn.execute(
+                    "select count(*) from jobs where novel_id = ? and state = 'ready'"
+                    " and (not_before is null or not_before <= ?)"
+                    " and (chapter_id is not null or type in ('scrape', 'metadata'))",
+                    (novel_id, repo.now()),
+                ).fetchone()[0]
+            )
+        db.event("pause", f"paused: {held} job(s) held from the queue; in-flight runs still drain", novel_id=novel_id)
+        return {"ok": True, "held": held}
+
+    @app.post("/api/novels/{novel_id}/resume", **responds(Resumed, refuses=(404, 409)))
+    async def resume(novel_id: int):
+        """Re-queue this novel's failed jobs and set it scraping again. Refuses an
+        archived novel (off the shelf) and a `drafting` one, which this would flip to
+        `scraping` out from under its adapter pipeline."""
+        novel = repo.get_novel(db, novel_id)
+        if novel is None:
+            return JSONResponse({"error": "no such novel"}, status_code=404)
+        if novel["archived"]:
+            return JSONResponse({"error": "novel is archived: un-archive it to resume it"}, status_code=409)
+        if str(novel["state"]) == "drafting":
+            return JSONResponse({"error": "novel is drafting an adapter: resume would flip it to scraping"}, status_code=409)
         repo.set_novel_state(db, novel_id, "scraping")
         n = jobs.requeue_failed(db, novel_id=novel_id)
         db.event("resume", f"re-queued {n} job(s)", novel_id=novel_id)
         return {"ok": True, "requeued": n}
+
+    @app.post("/api/novels/{novel_id}/retranslate", **responds(Retranslated, refuses=(404, 409)))
+    def retranslate_route(novel_id: int):
+        """Retranslate the novel from its scraped source: every translation, finding, run and job
+        goes, the library (style.md included) is wiped and re-seeded, and every chapter with
+        stored source is re-queued. The raw and extracted bytes are kept: nothing is scraped
+        again."""
+        try:
+            return retranslate.retranslate_novel(db, store, novel_id, library_base=library_base)
+        except retranslate.RetranslateError as e:
+            return JSONResponse({"error": e.message}, status_code=e.status)
 
     @app.post("/api/novels/{novel_id}/metadata/redo", **responds(Ok, refuses=(404, 409)))
     async def redo_metadata(novel_id: int):
@@ -830,7 +881,7 @@ def create_ui_app(
         try:
             entry = cast_entries.Entry(
                 term=term,
-                kind=str(body.get("kind") or cast_entries.DEFAULT_KIND),
+                kind=str(body.get("kind") or ""),
                 target=str(body.get("target") or ""),
                 literal=str(body.get("literal") or ""),
                 aliases=tuple(body.get("aliases") or ()),
@@ -938,6 +989,12 @@ def create_ui_app(
                     "that name, or the novel gets two spellings for one thing"
                 },
                 status_code=409,
+            )
+        if "kind" in changes:
+            changes["kind"] = str(changes["kind"]).strip().lower()
+        if "kind" in changes and changes["kind"] not in cast_entries.KINDS:
+            return JSONResponse(
+                {"error": f"kind {changes['kind']!r} is not a named thing ({', '.join(cast_entries.KINDS)})"}, status_code=422
             )
         if "slots" in body and not isinstance(body["slots"], dict):
             return JSONResponse({"error": "slots must be an object of section: text"}, status_code=422)
