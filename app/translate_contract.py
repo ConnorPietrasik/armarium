@@ -78,9 +78,23 @@ DIRECTIVE = re.compile(r"^>\s*(note|new|unclear)\s*:\s*(.+)$", re.M)
 
 DISPATCH_PATH = "/guest/translate"
 SUBMIT_PATH = "/machine/translate"
-DEFAULT_TIMEOUT_S = 900
+DEFAULT_TIMEOUT_S = 3600
 DEFAULT_REDISPATCH = 2
 DEFAULT_CONCURRENCY = 2
+
+
+def redispatches(provider) -> int:
+    """How many more tries a silent run gets. `0` is a real setting (no re-dispatches);
+    only a missing or unusable value falls back to the default."""
+    if not isinstance(provider, dict):
+        return DEFAULT_REDISPATCH
+    raw = provider.get("agent_redispatch")
+    if raw is None:
+        return DEFAULT_REDISPATCH
+    try:
+        return max(0, int(raw))
+    except TypeError, ValueError:
+        return DEFAULT_REDISPATCH
 
 
 class Contract(Exception):
@@ -119,6 +133,14 @@ class Job:
         return h.hexdigest()
 
 
+def _timeout_s(provider: dict) -> int:
+    """The run's bound from the provider: unusable values fall back, `0` means the default."""
+    try:
+        return int(provider.get("agent_timeout_s") or DEFAULT_TIMEOUT_S)
+    except TypeError, ValueError:
+        return DEFAULT_TIMEOUT_S
+
+
 def dispatch_payload(job: Job, *, provider: dict, submit_to: str, tools: list[str]) -> dict:
     if not submit_to:
         raise Contract("no submit address: the guest has nowhere to send the result")
@@ -141,7 +163,7 @@ def dispatch_payload(job: Job, *, provider: dict, submit_to: str, tools: list[st
         "system_prompt": f"{agent_config.GUEST_ROOT}/roles/{job.role}.md",
         "provider": {k: v for k, v in provider.items() if "key" not in str(k).lower()},
         "submit_to": submit_to,
-        "timeout_s": int(provider.get("agent_timeout_s") or DEFAULT_TIMEOUT_S),
+        "timeout_s": _timeout_s(provider),
     }
 
 

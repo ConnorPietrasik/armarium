@@ -97,7 +97,6 @@ def live(tmp_path_factory):
             "roles": roles,
             "api_key_env": "ARMARIUM_LLM_API_KEY",
             "extra_headers": {},
-            "concurrency": 1,
             "agent_concurrency": 2,
             "agent_timeout_s": AGENT_TIMEOUT_S,
             "adapter_rounds": int(_env("ARMARIUM_LIVE_ADAPTER_ROUNDS", "3")),

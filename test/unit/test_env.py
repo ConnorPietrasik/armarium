@@ -105,10 +105,11 @@ def test_a_route_dialling_the_wrong_port_or_a_placeholder_fails(tmp_path):
 
 
 def test_the_queue_loop_counts_come_from_the_environment():
-    """Both halves, and never zero: a loop count of 0 would be a worker process that runs nothing."""
+    """Scrape loops come from the environment, never zero; agent loops come from the box's
+    `agent_concurrency`, so with no database to read they fall back to the default of 2."""
     base = {"ARMARIUM_DB": "/tmp/a.sqlite3", "ARMARIUM_STORE": "/tmp/store"}
-    cfg = Config.from_env({**base, "ARMARIUM_SCRAPE_LOOPS": "3", "ARMARIUM_AGENT_LOOPS": "1"})
-    assert cfg.loop_counts() == {"scrape": 3, "agent": 1}
+    cfg = Config.from_env({**base, "ARMARIUM_SCRAPE_LOOPS": "3"})
+    assert cfg.loop_counts() == {"scrape": 3, "agent": 2}
 
     for junk in ("", "many", "2.5"):
         assert Config.from_env({**base, "ARMARIUM_SCRAPE_LOOPS": junk}).loop_counts() == {"scrape": 2, "agent": 2}, junk

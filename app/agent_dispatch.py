@@ -93,8 +93,16 @@ def dispatch(
     # file stored only once the claim exists: a full box must not litter the store on every retry.
     digest = store.digest(text.encode("utf-8"))
     path = str(store.path_for("agent_jobs", int(job.novel_id or 0), digest, "md"))
-    limit = float(provider.get("agent_timeout_s") or 0) or translate_contract.DEFAULT_TIMEOUT_S
-    room = int(provider.get("agent_concurrency") or translate_contract.DEFAULT_CONCURRENCY)
+    try:
+        limit = float(provider.get("agent_timeout_s") or 0) or float(translate_contract.DEFAULT_TIMEOUT_S)
+    except TypeError, ValueError:
+        limit = float(translate_contract.DEFAULT_TIMEOUT_S)
+    try:
+        room = int(provider.get("agent_concurrency") or 0)
+    except TypeError, ValueError:
+        room = 0
+    if room <= 0:
+        room = translate_contract.DEFAULT_CONCURRENCY
     # The count and the record are one transaction, so two loops never both see the last free slot.
     # The drain hold is checked in the same transaction: a loop that claimed just before an update
     # held the queue must not record a run the restart would orphan, so it waits instead.
@@ -106,7 +114,7 @@ def dispatch(
                 "waiting": "the queue is held by an update's drain",
             }
         busy = len(repo.runs_in_flight(db, limit))
-        if busy >= max(1, room):
+        if busy >= room:
             return {
                 "ok": True,
                 "wait_s": BOX_FULL_RETRY_S,

@@ -708,7 +708,10 @@ class Worker:
         if in_flight is None or in_flight["state"] != "dispatched":
             return None
         settings = dict(self.db.setting("provider") or {})
-        limit = float(settings.get("agent_timeout_s") or 0) or float(translate_contract.DEFAULT_TIMEOUT_S)
+        try:
+            limit = float(settings.get("agent_timeout_s") or 0) or float(translate_contract.DEFAULT_TIMEOUT_S)
+        except TypeError, ValueError:
+            limit = float(translate_contract.DEFAULT_TIMEOUT_S)
         age = time.time() - float(in_flight["dispatched_at"] or 0)
         if age < limit:
             return {
@@ -716,7 +719,7 @@ class Worker:
                 "wait_s": RETRY_S,
                 "waiting": (f"{role} run {str(in_flight['job_id'])[:12]} is still in the box ({age:.0f}s of {limit:.0f}s) for {subject}"),
             }
-        again = int(settings.get("agent_redispatch") or translate_contract.DEFAULT_REDISPATCH)
+        again = translate_contract.redispatches(settings)
         # `claim` reports the incremented count, so the runs already spent are one fewer.
         previous = max(0, job.attempts - 1)
         if previous > again:

@@ -218,7 +218,7 @@ def create_ui_app(
     )
     library_base = Path(library_root) if library_root.strip() else root_beside(store.root)
     cfg = Config.from_env()
-    expect = loop_counts if loop_counts is not None else cfg.loop_counts()
+    expect = loop_counts if loop_counts is not None else cfg.loop_counts(db)
 
     # Nothing is loaded here: this process never executes an adapter, so there is no registry to keep
     # warm. The table is the app's whole knowledge of an adapter, and the guest holds the code. What is

@@ -102,7 +102,6 @@ class Guest:
     jobs_dir: Path | None = None
     agent_root: Path | None = None
     api_key: str = ""
-    agent_concurrency: int = 2
     pi_env_extra: Mapping[str, str] = field(default_factory=dict)
     browser: Chromium | None = None
 
@@ -123,7 +122,10 @@ class Guest:
         self.dispatches: list[dict] = []
         self.probes: list[str] = []
         self.agent_runs: list[dict] = []
-        self._agent_slots = threading.Semaphore(max(1, int(self.agent_concurrency)))
+        # Admission is counted, not semaphore-sized: the cap travels with each dispatch
+        # (`provider.agent_concurrency`), so it can move without a guest rebuild.
+        self._agent_cond = threading.Condition()
+        self._agent_active = 0
         self.jobs_dir = Path(self.jobs_dir or self.state_dir / "jobs")
         self.refused_adapters: dict[str, list[str]] = REGISTRY.load_dir(self.state_dir / "adapters")["refused"]
         for site_id, problems in self.refused_adapters.items():
@@ -406,7 +408,6 @@ class Guest:
                 )
                 if self.router.get("addrs")
                 else "",
-                "concurrency": self.agent_concurrency,
                 "runs": len(self.agent_runs),
                 "last": self.agent_runs[-1] if self.agent_runs else None,
             },
@@ -425,11 +426,31 @@ class Guest:
 
     # --- translation agents ------------------------------------------------
 
+    def _agent_cap(self, payload: dict) -> int:
+        """How many `pi` runs may be inside at once, as this dispatch's provider says."""
+        provider = payload.get("provider") if isinstance(payload.get("provider"), dict) else {}
+        try:
+            cap = int(provider.get("agent_concurrency") or 0)
+        except TypeError, ValueError:
+            cap = 0
+        return cap if cap > 0 else translate_contract.DEFAULT_CONCURRENCY
+
+    def _take_agent_slot(self, cap: int) -> None:
+        with self._agent_cond:
+            while self._agent_active >= cap:
+                self._agent_cond.wait()
+            self._agent_active += 1
+
+    def _give_agent_slot(self) -> None:
+        with self._agent_cond:
+            self._agent_active -= 1
+            self._agent_cond.notify_all()
+
     def run_agent(self, payload: dict) -> dict:
         """Answer one dispatched translation job with a real `pi` run, and post the result home."""
         job_id = str(payload.get("job_id") or "")
         role = str(payload.get("role") or "")
-        self._agent_slots.acquire()
+        self._take_agent_slot(self._agent_cap(payload))
         try:
             try:
                 bound = float(payload.get("timeout_s") or translate_contract.DEFAULT_TIMEOUT_S) or 0.0
@@ -439,7 +460,7 @@ class Guest:
             started = time.time()
             run = self._agent_run(job_id, payload)
         finally:
-            self._agent_slots.release()
+            self._give_agent_slot()
         run["seconds"] = round(time.time() - started, 1)
         run["job_id"] = job_id[:12]
         run["role"] = role
@@ -944,10 +965,6 @@ def from_env() -> Guest:
     proxy = (os.environ.get("ARMARIUM_GUEST_PROXY") or "").strip() or None
     router_file = (os.environ.get("ARMARIUM_ROUTER_EXCEPTION") or "").strip()
     config = (os.environ.get("ARMARIUM_GUEST_AGENT_CONFIG") or "").strip()
-    try:
-        concurrency = int(os.environ.get("ARMARIUM_GUEST_CONCURRENCY") or 2)
-    except ValueError as e:
-        raise SystemExit("ARMARIUM_GUEST_CONCURRENCY is not a number") from e
     return Guest(
         token=(os.environ.get("ARMARIUM_SUBMIT_TOKEN") or "").strip(),
         router_conf=Path(router_file) if router_file else None,
@@ -957,7 +974,6 @@ def from_env() -> Guest:
         pi_bin=(os.environ.get("ARMARIUM_GUEST_PI_BIN") or "pi").strip() or "pi",
         config_root=Path(config) if config else Path(GUEST_AGENT_CONFIG),
         api_key=(os.environ.get("ARMARIUM_LLM_API_KEY") or "").strip(),
-        agent_concurrency=max(1, concurrency),
     )
 
 

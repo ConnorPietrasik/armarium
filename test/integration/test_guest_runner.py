@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import threading
+import time
 from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
@@ -158,6 +159,67 @@ def _no_stale_behaviour():
     os.environ.pop("FAKE_PI_BEHAVIOUR", None)
     yield
     os.environ.pop("FAKE_PI_BEHAVIOUR", None)
+
+
+def test_agent_cap_comes_from_the_dispatch_not_the_guest_default(guest, monkeypatch):
+    """`provider.agent_concurrency` on the dispatch is the cap; the contract default is only
+    the fallback for a payload that carries none."""
+    entered, release = threading.Event(), threading.Event()
+    inside = []
+
+    def stub(job_id, payload):
+        inside.append(job_id)
+        entered.set()
+        release.wait(10)
+        return {"ok": True, "state": "done"}
+
+    monkeypatch.setattr(guest, "_agent_run", stub)
+    payload = _payload(
+        provider={"base_url": "https://router.example.test/v1", "model": "workhorse", "agent_concurrency": 1},
+        submit_to="",
+    )
+    first = threading.Thread(target=guest.run_agent, args=(payload,), daemon=True)
+    first.start()
+    assert entered.wait(5), "the first run never started"
+    second = threading.Thread(target=guest.run_agent, args=(payload,), daemon=True)
+    second.start()
+    threading.Event().wait(0.3)
+    assert len(inside) == 1, "a cap of 1 on the dispatch must hold the second run out"
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert inside == [payload["job_id"], payload["job_id"]]
+
+
+def test_agent_cap_above_the_default_admits_that_many(guest, monkeypatch):
+    """A dispatch cap above the contract default (2) admits that many runs, not two."""
+    release = threading.Event()
+    inside = []
+
+    def stub(job_id, payload):
+        inside.append(job_id)
+        release.wait(10)
+        return {"ok": True, "state": "done"}
+
+    monkeypatch.setattr(guest, "_agent_run", stub)
+    payload = _payload(
+        provider={"base_url": "https://router.example.test/v1", "model": "workhorse", "agent_concurrency": 3},
+        submit_to="",
+    )
+    threads = [threading.Thread(target=guest.run_agent, args=(payload,), daemon=True) for _ in range(4)]
+    for t in threads[:3]:
+        t.start()
+    deadline = time.time() + 5
+    while len(inside) < 3 and time.time() < deadline:
+        threading.Event().wait(0.05)
+    assert len(inside) == 3, "a cap of 3 must admit three runs"
+    threads[3].start()
+    threading.Event().wait(0.3)
+    assert len(inside) == 3, "a cap of 3 must hold the fourth run out"
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert len(inside) == 4
 
 
 # --- the invocation ---------------------------------------------------------
@@ -433,7 +495,7 @@ def test_healthz_answers_whether_agents_could_run_now(guest):
     ).json()
     agents = out["agents"]
     assert agents["pi"].endswith("/pi") and agents["key"] is True
-    assert agents["briefs"] == ["translator"] and agents["concurrency"] == 2
+    assert agents["briefs"] == ["translator"] and "concurrency" not in agents
     assert agents["runs"] == 0 and agents["last"] is None
     assert agents["router"]["pushed"] is True and agents["router"]["addrs"] == ["203.0.113.9"]
 

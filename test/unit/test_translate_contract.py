@@ -12,17 +12,20 @@ from app.library.entries import from_text
 from app.repo import create_novel
 from app.translate_contract import (
     CAST_DIR,
+    DEFAULT_TIMEOUT_S,
     PI_TOOLS,
     ROLE_OUTPUTS,
     Contract,
     Job,
     assemble,
     compare,
+    dispatch_payload,
     kept_spans,
     model_error,
     new_names,
     parse_findings,
     read_back,
+    redispatches,
     split_directives,
     usage,
 )
@@ -578,6 +581,23 @@ def test_a_kind_is_case_insensitive(tmp_path):
 def test_a_kind_that_is_not_a_named_thing_is_not_an_entry(tmp_path):
     named, loose = new_names([{"kind": "new", "detail": "[idiom] 马首是瞻 → to follow one's lead"}])
     assert named == [] and loose == ["[idiom] 马首是瞻 → to follow one's lead"]
+
+
+def test_redispatches_keeps_zero_and_falls_back_only_on_missing_or_unusable():
+    assert redispatches({"agent_redispatch": 0}) == 0, "0 means no re-dispatches, not the default"
+    assert redispatches({"agent_redispatch": 3}) == 3
+    assert redispatches({"agent_redispatch": -1}) == 0
+    assert redispatches({}) == 2
+    assert redispatches({"agent_redispatch": None}) == 2
+    assert redispatches({"agent_redispatch": "many"}) == 2
+    assert redispatches(None) == 2
+    assert DEFAULT_TIMEOUT_S == 3600, "the fallback bound is the seeded default, not 900"
+
+
+def test_dispatch_payload_timeout_falls_back_on_an_unusable_setting():
+    job = Job(role="translator", novel_id=1, chapter_id=2, revision_id=1)
+    assert dispatch_payload(job, provider={"agent_timeout_s": "many"}, submit_to="http://x/y", tools=["read"])["timeout_s"] == 3600
+    assert dispatch_payload(job, provider={"agent_timeout_s": 120}, submit_to="http://x/y", tools=["read"])["timeout_s"] == 120
 
 
 def test_the_reviewer_briefs_example_finding_parses():

@@ -70,7 +70,6 @@ class Provider:
     api_key_env: str = "ARMARIUM_LLM_API_KEY"
     timeout_s: float = 1800.0
     extra_headers: dict[str, str] = field(default_factory=dict)
-    concurrency: int = 3
     run_window: dict | None = None
     retries: int = 3
     extra_body: dict[str, Any] = field(default_factory=dict)
@@ -87,7 +86,6 @@ class Provider:
             api_key_env=str(p.get("api_key_env", "ARMARIUM_LLM_API_KEY")),
             timeout_s=float(p.get("timeout_s", 1800)),
             extra_headers=dict(p.get("extra_headers") or {}),
-            concurrency=int(p.get("concurrency", 3)),
             run_window=p.get("run_window"),
             retries=int(p.get("retries", 3)),
             extra_body=dict(p.get("extra_body") or {}),

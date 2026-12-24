@@ -203,7 +203,7 @@ agent_runs (job_id, role, novel_id, chapter_id, revision_id,
 ```
 
 The provider settings (base URL, model, `api_key_env`, extra headers,
-timeouts, concurrency, run window, per-role model/base-URL/output-token
+timeouts, agent concurrency, run window, per-role model/base-URL/output-token
 overrides) are one `provider` row in `settings`, edited through the UI
 Settings view — never env. There is no per-novel provider override.
 
@@ -232,11 +232,10 @@ The guest is sized by `deploy/guest/pins.json`: 8 vCPU, 16 GB RAM,
 `/etc/systemd/system/armarium-agent.service.d/30-memory.conf` with
 `MemoryMax` = guest RAM minus 1 GB, covering the whole
 `armarium-agent.service`. With `agent_concurrency` at 2 (the provider
-setting default, mirrored by `ARMARIUM_GUEST_CONCURRENCY` in the
-image), each `pi` run gets half of it, and a chromium render from the
-browser tier shares the same ceiling. The three numbers have to move
-together: raising concurrency without memory is a run the OOM killer
-takes.
+setting default, carried on every dispatch), each `pi` run gets half of
+it, and a chromium render from the browser tier shares the same
+ceiling. The numbers have to move together: raising concurrency without
+memory is a run the OOM killer takes.
 
 ## Pipeline
 
@@ -252,8 +251,8 @@ atomically. Fetching and translating are separate *purposes*
 (`--purpose scrape|agent`), because they block on different things: a
 fetch waits on a novel site for the length of a visit, an agent role
 waits on a `pi` run. `--role worker` runs several of each side by side
-(`ARMARIUM_SCRAPE_LOOPS`, `ARMARIUM_AGENT_LOOPS`, two apiece), each on
-its own connection. Two novels on the *same* site do not fetch at once:
+(`ARMARIUM_SCRAPE_LOOPS` scrape loops; one agent loop per run the box
+may hold, `agent_concurrency`), each on its own connection. Two novels on the *same* site do not fetch at once:
 the site ledger (`site_request_gap_s`) puts a job back when its site
 was asked recently — in every worker, this process or another — and
 within one process the loops additionally gate a site between
@@ -355,8 +354,8 @@ Translation runs on a manually configured, OpenAI-compatible
 chat-completions endpoint, chosen in the Settings view at any time (no
 redeploy). The `provider` settings row carries: base URL, model,
 `api_key_env` (the env var holding the key — the key itself is never in
-the settings), extra headers, timeouts, `concurrency` (default 3),
-`agent_concurrency` (default 2), and an optional `run_window` — the
+the settings), extra headers, timeouts, `agent_concurrency` (default 2),
+and an optional `run_window` — the
 latter holds agent work only, because it says when the router will
 serve and a novel site has no opinion about that. Per-role overrides
 (`roles`: model, base URL, max output tokens) sit on the same row.

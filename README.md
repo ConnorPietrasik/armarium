@@ -71,9 +71,9 @@ the file's directory):
 | `armarium-submit` | Machine submit listener for the guest | `ARMARIUM_SUBMIT_PORT` (default 8791), published to `ARMARIUM_SUBMIT_HOST` only — the guest's segment |
 | `armarium-worker` | Queue loops (`--purpose scrape\|agent` narrows one process to one half) | nothing |
 
-The worker runs `ARMARIUM_SCRAPE_LOOPS` scrape loops and
-`ARMARIUM_AGENT_LOOPS` agent loops (2 each by default), each on its own
-database connection. The SQLite database is the job queue: jobs are claimed
+The worker runs `ARMARIUM_SCRAPE_LOOPS` scrape loops (2 by default) and
+one agent loop per run the box may hold (`agent_concurrency`, 2 by
+default), each on its own database connection. The SQLite database is the job queue: jobs are claimed
 atomically, claims are renewed while a loop works, and a stale sweep hands
 back jobs whose owner process is gone. State lives under
 `/models/armarium/` — the SQLite DB and content-addressed store, the

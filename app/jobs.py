@@ -38,6 +38,13 @@ DRAIN_KEY = "drain"
 # Most claims a transient scrape/poll failure gets before it parks: `claim` reports the
 # incremented count, so a job at this count has already had its last try.
 SCRAPE_MAX_ATTEMPTS = 3
+# Job types whose work is a guest run, bounded by `provider.agent_concurrency`. `metadata`
+# runs in the worker process, so it is not bounded by the box and stays claimable when it is full.
+GUEST_TYPES = ("translate", "review", "fix", "library", "adapter_draft", "adapter_review")
+# Fallbacks for a provider setting that does not say: the same numbers `translate_contract`
+# and `app.db.DEFAULT_SETTINGS` seed, so a box with no setting reads the same either way.
+DEFAULT_AGENT_CONCURRENCY = 2
+DEFAULT_AGENT_TIMEOUT_S = 3600.0
 
 
 @dataclass(frozen=True)
@@ -135,6 +142,56 @@ def draining(db: DB, *, ts: float | None = None) -> bool:
     return drain_flag(db, ts=ts) is not None
 
 
+def agent_loop_count(db: DB) -> int:
+    """Agent loops to run: the `agent_concurrency` setting, one loop per run the box may hold,
+    so the loops can always refill it.
+
+    A loop only claims and dispatches, and the box decides how many runs exist, so there
+    is no separate loop count: extra loops beyond the box only ever claimed work the
+    dispatch gate refused. `metadata` needs no extra loop either — it stays claimable
+    while the box is full, and outranks chapter work in the claim order."""
+    try:
+        provider = db.setting("provider")
+    except sqlite3.Error, ValueError, TypeError:
+        return DEFAULT_AGENT_CONCURRENCY
+    if isinstance(provider, dict):
+        try:
+            n = int(provider.get("agent_concurrency") or 0)
+        except TypeError, ValueError:
+            n = 0
+        if n > 0:
+            return n
+    return DEFAULT_AGENT_CONCURRENCY
+
+
+def _box_full(db: DB, *, ts: float) -> bool:
+    """True while the guest already holds `agent_concurrency` runs inside their bound.
+
+    Unusable values fall back to the same defaults the dispatch gate uses, so the
+    pre-filter and the gate agree; an unreadable setting leaves the gate to decide."""
+    try:
+        provider = db.setting("provider")
+    except sqlite3.Error, ValueError, TypeError:
+        return False
+    if not isinstance(provider, dict):
+        return False
+    try:
+        room = int(provider.get("agent_concurrency") or 0)
+    except TypeError, ValueError:
+        room = 0
+    if room <= 0:
+        room = DEFAULT_AGENT_CONCURRENCY
+    try:
+        bound = float(provider.get("agent_timeout_s") or 0)
+    except TypeError, ValueError:
+        bound = 0.0
+    row = db.conn.execute(
+        "select count(*) n from agent_runs where state = 'dispatched' and dispatched_at >= ?",
+        (ts - (bound or DEFAULT_AGENT_TIMEOUT_S),),
+    ).fetchone()
+    return int(row["n"]) >= room
+
+
 def claim(
     db: DB,
     worker: str,
@@ -146,6 +203,13 @@ def claim(
     """Take the highest-priority, lowest-chapter-number job. None = queue empty."""
     if window and window_blocks(window, ts if ts is not None else now()):
         return None
+    if types and any(t in GUEST_TYPES for t in types) and _box_full(db, ts=ts if ts is not None else now()):
+        # Claiming a guest job the dispatch gate will refuse only burns an attempt and
+        # assembles a job spec to throw away; leave it ready and take the in-process
+        # work instead. The dispatch gate still decides atomically — this is a pre-filter.
+        types = tuple(t for t in types if t not in GUEST_TYPES) or None
+        if types is None:
+            return None
     where = "j.state = 'ready' and (j.not_before is null or j.not_before <= ?)"
     # A held state holds the novel's chapter work and its `metadata` work, and `scrape`
     # work except when `blocked`: a stop the scrape loop slips past resets the state to

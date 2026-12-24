@@ -429,25 +429,19 @@ def wait_beats(db_path: Path, wanted: set[str], deadline: float = 40.0) -> set[s
 
 
 def test_the_worker_runs_the_loops_it_was_configured(tmp_path):
-    """`ARMARIUM_SCRAPE_LOOPS`/`ARMARIUM_AGENT_LOOPS` are the loops that exist, and `--purpose` is
-    the half of them this process takes. Nothing else about the process says so."""
+    """Scrape loops come from the environment; agent loops are one per run the box may hold
+    (`agent_concurrency`, 2 by default). `--purpose` is the half of them this process takes."""
     db_path = tmp_path / "armarium.sqlite3"
-    both, _, _ = spawn(tmp_path, "worker", ARMARIUM_SCRAPE_LOOPS="1", ARMARIUM_AGENT_LOOPS="2")
+    both, _, _ = spawn(tmp_path, "worker", ARMARIUM_SCRAPE_LOOPS="1")
     try:
         seen = wait_beats(db_path, {"scrape:1", "agent:1", "agent:2"})
         assert seen == {"scrape:1", "agent:1", "agent:2"}, seen
     finally:
         clean(*stop(both))
 
-    only, _, _ = spawn(
-        tmp_path,
-        "worker",
-        extra=["--purpose", "agent"],
-        ARMARIUM_SCRAPE_LOOPS="1",
-        ARMARIUM_AGENT_LOOPS="1",
-    )
+    only, _, _ = spawn(tmp_path, "worker", extra=["--purpose", "agent"], ARMARIUM_SCRAPE_LOOPS="1")
     try:
-        wait_beats(db_path, {"agent:1"})
+        wait_beats(db_path, {"agent:1", "agent:2"})
         assert "scrape:1" not in beat_slots(db_path), "--purpose scrape was asked for and ran anyway"
     finally:
         clean(*stop(only))

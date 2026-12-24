@@ -902,7 +902,9 @@ def _store_bytes(store: Store) -> int:
 
 
 def test_the_box_is_allowed_only_as_many_runs_as_it_was_given(agents):
-    """`provider.agent_concurrency` is the gate a bigger number will be read through."""
+    """`provider.agent_concurrency` is the gate a bigger number will be read through: while the
+    box is full, `claim` leaves guest work ready instead of claiming it and having the dispatch
+    gate refuse it. The dispatch gate still decides atomically for two loops that race past it."""
     provider = dict(agents["db"].setting("provider") or {})
     provider["agent_concurrency"] = 1
     agents["db"].set_setting("provider", provider)
@@ -920,11 +922,11 @@ def test_the_box_is_allowed_only_as_many_runs_as_it_was_given(agents):
     before = _store_bytes(agents["store"])
     out = agents["worker"].tick()
 
-    assert out and "of 1 allowed" in str(out[0][1]), out
+    assert out == [], "a full box claims nothing, so no job spec is assembled to throw away"
     assert agents["vm"].translate_jobs == [], "a full box got a job anyway"
     assert _store_bytes(agents["store"]) == before, "a full box must not litter the store with job files"
-    row = agents["db"].conn.execute("select state from jobs where type = 'translate'").fetchone()
-    assert row["state"] == "ready", "a full box is a wait, not a failure"
+    row = agents["db"].conn.execute("select state, attempts from jobs where type = 'translate'").fetchone()
+    assert row["state"] == "ready" and row["attempts"] == 0, "a full box is a wait, not a try"
 
 
 # --- convergence over the agent path -----------------------------------------

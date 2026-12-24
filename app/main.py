@@ -11,6 +11,7 @@ import time
 
 import uvicorn
 
+from app import jobs
 from app.api.security import EdgeGuard, bind_allowed
 from app.api.submit import create_submit_app
 from app.api.ui import create_ui_app
@@ -74,7 +75,7 @@ def _worker_thread(worker: Worker, db: DB, crashed: threading.Event) -> threadin
 
 
 def _loops(
-    cfg: Config, store: Store, vm, submit_url: str, purpose: str | None, crashed: threading.Event
+    cfg: Config, db: DB, store: Store, vm, submit_url: str, purpose: str | None, crashed: threading.Event
 ) -> list[tuple[Worker, DB, threading.Thread]]:
     """One loop per slot, each on its own connection.
 
@@ -85,7 +86,7 @@ def _loops(
     out = []
     sites = Sites()  # shared: it is the one thing two loops must agree on
     base = identity()
-    for want, count in (("scrape", cfg.scrape_loops), ("agent", cfg.agent_loops)):
+    for want, count in (("scrape", cfg.scrape_loops), ("agent", jobs.agent_loop_count(db))):
         if purpose and purpose != want:
             continue
         for slot in range(1, count + 1):
@@ -113,10 +114,10 @@ def serve_loops(cfg: Config, db: DB, store: Store, vm, submit_url: str, purpose:
     `finally` to run in that shape, and a loop inside a job is never told to stop.
     """
     crashed = threading.Event()
-    loops = _loops(cfg, store, vm, submit_url, purpose, crashed)
+    loops = _loops(cfg, db, store, vm, submit_url, purpose, crashed)
     halt = threading.Event()
 
-    runs = {p: n for p, n in (("scrape", cfg.scrape_loops), ("agent", cfg.agent_loops)) if not purpose or purpose == p}
+    runs = {p: n for p, n in (("scrape", cfg.scrape_loops), ("agent", jobs.agent_loop_count(db))) if not purpose or purpose == p}
     # The doctor and the panel expect what this process declared, not what the environment says:
     # a box split into `--purpose` processes is then expected to have exactly the halves it runs.
     record_plan(db, identity(), runs)

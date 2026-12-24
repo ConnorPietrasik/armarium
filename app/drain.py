@@ -155,11 +155,7 @@ def reap(db: DB, *, ts: float | None = None) -> dict:
     """
     now = repo.now() if ts is None else ts
     bound = agent_bound(db)
-    again = translate_contract.DEFAULT_REDISPATCH
-    provider = db.setting("provider")
-    if isinstance(provider, dict):
-        with contextlib.suppress(TypeError, ValueError):
-            again = int(provider.get("agent_redispatch") or again)
+    again = translate_contract.redispatches(db.setting("provider"))
     redone = parked = 0
     # Close and hand back under one BEGIN IMMEDIATE (close_dispatched_before nests as a savepoint),
     # so an answer or another actor deciding the row cannot land between the close and the hand-back

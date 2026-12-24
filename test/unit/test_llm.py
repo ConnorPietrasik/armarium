@@ -240,7 +240,6 @@ def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):
         "translator": {"model": "Qwen4-35B"},
         "librarian": {"model": "cheap-librarian"},
     }, p.roles
-    assert p.for_role("translator").concurrency == p.concurrency, "a role cannot take a knob"
     assert p.for_role("reviewr").model == "radiance", "a misspelled role is not honoured"
     assert p.for_role(None).model == "radiance"
     assert p.models_in_use() == {

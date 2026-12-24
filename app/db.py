@@ -256,7 +256,6 @@ DEFAULT_SETTINGS: dict[str, object] = {
         "model": "default",
         "api_key_env": "ARMARIUM_LLM_API_KEY",
         "extra_headers": {},
-        "concurrency": 3,
         "run_window": None,
         "timeout_s": 1800,
         "agent_timeout_s": 3600,

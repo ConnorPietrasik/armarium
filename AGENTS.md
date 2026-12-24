@@ -10,7 +10,7 @@ Before you claim that a change is "done", make sure it works. `make check` `make
 `make lint` - lint the code
 `make format` - autoformat the code
 `make doctor-local` - run doctor in local mode (the dev-box subset: no containers, no libvirt, no firewall)
-`python -m app.main --role ui|submit|worker` - one process per role; the worker runs the queue loops (`--purpose scrape|agent` narrows it to one half, and `ARMARIUM_SCRAPE_LOOPS`/`ARMARIUM_AGENT_LOOPS` say how many loops each half gets).
+`python -m app.main --role ui|submit|worker` - one process per role; the worker runs the queue loops (`--purpose scrape|agent` narrows it to one half; `ARMARIUM_SCRAPE_LOOPS` says how many scrape loops, and agent loops are one per run the box may hold — the `agent_concurrency` setting, read at worker start).
 `python -m app.doctor [--local] [--host] [--domain armarium-guest]` - the doctor. Without `--local` it also runs `app/doctor_host.py`: the three containers, the libvirt domain and network, the host firewall and guest egress rule, whether every container reaches the guest (`vm_dispatch`), what the two ports are actually published to, container mounts, the boot unit, and who owns the state directories. (The guest's own nftables is checked by `app/doctor.py` itself.) `--host` forces the host checks on a dev box.
 `python -m app.library.reconcile --all | --novel N` - rebuild `library_index` from the cast files.
 `python -m app.retranslate --novel N` - retranslate a novel from its scraped source: wipe its translations, agent runs, jobs, stored metadata translations and the whole library (style.md re-seeded), put every chapter with stored source back to `extracted` and queue a translate job per chapter, and re-queue the metadata job. The novel starts fresh: its state, error, progress and last poll are cleared (a poll is due at once for chapters with no stored source yet), and any scrape/adapter work the old queue owed is re-queued fresh, ready. The raw/extracted bytes, revisions, the site's adapter and the event log are kept; nothing stored is scraped again. A held state also holds the novel's chapter work (not just its polls), so pause is the quiet window the act's in-flight refusal points at.
@@ -35,4 +35,4 @@ The models in `app/api/models.py` (what a route answers) and `app/api/bodies.py`
 
 # Dev
 - Unparenthesised except A, B: is fine. Python 14, PEP 758.
-- Send test output to a temp file so you don't have to rerun if you need more info
+- Always send test output to a temp file so you don't have to rerun if you need more info

@@ -375,6 +375,75 @@ def test_a_held_state_holds_the_novels_chapter_work_not_just_its_polls(db, store
     assert jobs.claim(db, "w", agent.types) is not None, "resuming releases the work"
 
 
+def test_a_full_box_leaves_guest_jobs_ready_but_still_claims_metadata(db, store, novel, chapter):
+    """Claiming a guest job the dispatch gate will refuse only burns an attempt on it and
+    assembles a job spec to throw away. A full box leaves guest work ready; `metadata`,
+    which runs in the worker process, still claims."""
+    _, chapter_id = chapter
+    db.set_setting("provider", {"agent_concurrency": 1, "agent_timeout_s": 3600})
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id, payload={"revision": 1})
+    jobs.enqueue(db, "metadata", novel_id=novel)
+    repo.record_agent_dispatch(
+        db,
+        job_id="run-1",
+        role="translator",
+        novel_id=novel,
+        chapter_id=chapter_id,
+        revision_id=1,
+        library_digest="",
+        job_path="agent_jobs/x.md",
+    )
+    agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    claimed = jobs.claim(db, "w", agent.types)
+    assert claimed is not None and claimed.type == "metadata", claimed
+    assert jobs.claim(db, "w", agent.types) is None, "no guest work is claimed while the box is full"
+    row = db.conn.execute("select attempts from jobs where type = 'translate'").fetchone()
+    assert row["attempts"] == 0, "a refused claim must not count as a try"
+
+
+def test_agent_loop_count_is_the_boxs_concurrency(db):
+    """One agent loop per run the box may hold; a provider that does not say falls back to 2."""
+    assert jobs.agent_loop_count(db) == 2, "the seeded default"
+    db.set_setting("provider", {"agent_concurrency": 4})
+    assert jobs.agent_loop_count(db) == 4
+    db.set_setting("provider", {"agent_concurrency": "many"})
+    assert jobs.agent_loop_count(db) == 2, "an unusable value is the default, not a crash"
+    db.set_setting("provider", {})
+    assert jobs.agent_loop_count(db) == 2
+
+
+def test_agent_loop_count_survives_an_unreadable_setting(db, monkeypatch):
+    """A database that will not answer is the default, not a crash at worker start."""
+    import sqlite3
+
+    def boom(key):
+        raise sqlite3.Error("boom")
+
+    monkeypatch.setattr(db, "setting", boom)
+    assert jobs.agent_loop_count(db) == 2
+
+
+def test_box_full_falls_back_to_the_default_cap_on_unusable_values(db, novel, chapter):
+    """An unusable `agent_concurrency` is the default cap, as the dispatch gate reads it —
+    not 'never full' — so two dispatched runs fill the box."""
+    _, chapter_id = chapter
+    db.set_setting("provider", {"agent_concurrency": "many", "agent_timeout_s": 3600})
+    for run in ("run-a", "run-b"):
+        repo.record_agent_dispatch(
+            db,
+            job_id=run,
+            role="translator",
+            novel_id=novel,
+            chapter_id=chapter_id,
+            revision_id=1,
+            library_digest="",
+            job_path="agent_jobs/x.md",
+        )
+    assert jobs._box_full(db, ts=time.time()) is True
+    db.conn.execute("delete from agent_runs where job_id = 'run-b'")
+    assert jobs._box_full(db, ts=time.time()) is False
+
+
 def test_a_held_state_holds_scrape_and_metadata_but_not_adapter_work(db, store, novel, chapter):
     """A scrape job is novel-scoped, not chapter-scoped: without it in the gate, a paused
     book's scrape loop resets the state to `scraping` and dispatches to the guest. Adapter

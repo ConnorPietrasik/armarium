@@ -661,7 +661,7 @@ def run(
 
     # Registrations from the live worker processes, with the environment's counts as the stand-in
     # for a box whose workers have not reported (yet, or past the prune window).
-    rep.add_check(check_worker(db, expect=expected_loops(db, fallback=cfg.loop_counts())))
+    rep.add_check(check_worker(db, expect=expected_loops(db, fallback=cfg.loop_counts(db))))
     rep.add_check(check_queue_drain(db, expect_drain=expect_drain))
     rep.add_check(check_store(store, server=not local, prefix=cfg.store_prefix))
     rep.add_check(check_disk(cfg, store, server=not local))
