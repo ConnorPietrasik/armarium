@@ -31,6 +31,11 @@ ROUTER_IP = "203.0.113.77"
 class _Worker(Worker):
     """A worker that resolves the router locally."""
 
+    def served_for(self, prov, *, force: bool = False):
+        # The guest mock, not a real router, answers the run; say the model is served so
+        # the model gate does not hold jobs it is not here to test.
+        return (prov.model,) if prov.model else ()
+
     def router_resolver(self, host: str, port: int):
         assert host == ROUTER_HOST, f"the worker resolved something the settings did not name: {host}"
         return [(2, 2, 6, "", (ROUTER_IP, port))]

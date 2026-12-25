@@ -116,6 +116,11 @@ ROUTER_HOST, ROUTER_IP, ROUTER_PORT = "router.invalid", "203.0.113.9", 9
 class _OfflineWorker(Worker):
     """A worker that cannot reach the internet, on purpose."""
 
+    def served_for(self, prov, *, force: bool = False):
+        # The guest mock, not a real router, answers the run; say the model is served so
+        # the model gate does not hold jobs it is not here to test.
+        return (prov.model,) if prov.model else ()
+
     def router_resolver(self, host: str, port: int):
         assert host == ROUTER_HOST, "the worker resolved something the settings did not name"
         return [(2, 2, 6, "", (ROUTER_IP, port))]
@@ -352,6 +357,18 @@ ENDPOINT_REFUSAL = (
     "the endpoint refused the model's call: reasoning_effort: 'medium' is not a level this model's chat template takes; model thorough"
 )
 
+#: What the router actually answers when the operator changes what it serves, and the whole reason
+#: this suite has a test shaped like this one.
+NOT_SERVED = (
+    "the endpoint refused the model's call (model Qwen3.8-27B; 4 calls refused): 404: "
+    "{'message': \"no model 'Qwen3.8-27B' is served here (serving: Qwen3.8-Flash-Next, default)\"}"
+)
+
+
+def _translate_job(db) -> dict:
+    row = db.conn.execute("select * from jobs where type = 'translate' order by id desc limit 1").fetchone()
+    return dict(row) if row else {}
+
 
 def test_an_endpoint_refusal_is_the_reason_not_a_missing_file(agents):
     """A router that answers 400 makes `pi` exit 0 with nothing written, so the app must quote the 400."""
@@ -366,7 +383,46 @@ def test_an_endpoint_refusal_is_the_reason_not_a_missing_file(agents):
         "a finding a fixer cannot edit must never be able to drive a fix round"
     )
     chapter = _chapter(agents["db"], agents["chapter_id"])
-    assert "chat template" in str(chapter["failure_reason"]), chapter["failure_reason"]
+    assert chapter["state"] == "extracted", chapter["state"]
+    assert not chapter["failure_reason"], chapter["failure_reason"]
+
+
+def test_a_model_the_router_stopped_serving_is_not_a_failed_chapter(agents):
+    """The router changed what it serves. Every chapter comes back 404 and not one of them is at
+    fault, so none of them is marked failed and the work goes back to the queue instead."""
+    agents["vm"].pi_script = _script({})
+    agents["vm"].pi_error = NOT_SERVED
+    db = agents["db"]
+    out = _run(agents)
+    run = repo.get_agent_run(db, out.jobs[-1]["job_id"])
+    assert run["state"] == "refused" and "served here" in str(run["reason"]), run["reason"]
+    chapter = _chapter(db, agents["chapter_id"])
+    assert chapter["state"] == "extracted", chapter["state"]
+    assert not chapter["failure_reason"], chapter["failure_reason"]
+    job = _translate_job(db)
+    assert job["state"] == "ready", (job["state"], job["last_error"])
+    assert job["not_before"] and job["not_before"] > repo.now(), job["not_before"]
+    assert "served here" in str(job["last_error"]), job["last_error"]
+    said = [
+        e["message"]
+        for e in db.recent_events(20)
+        if "stopped by the model router" in str(e["message"]) or str(e["message"]).startswith("translator refused")
+    ]
+    assert len(said) == 1, f"one refusal, one event: {said}"
+
+
+def test_a_router_that_never_serves_the_model_parks_the_chapter_for_a_person(agents):
+    """The same bound a silent run gets: `agent_redispatch` more tries, then it is a person's."""
+    agents["vm"].pi_script = _script({})
+    agents["vm"].pi_error = NOT_SERVED
+    db = agents["db"]
+    for _ in range(translate_contract.DEFAULT_REDISPATCH + 2):
+        _let_the_wait_expire(db, "translate")
+        _run(agents)
+    job = _translate_job(db)
+    assert job["state"] == "parked", (job["state"], job["last_error"])
+    assert "served here" in str(job["last_error"]), job["last_error"]
+    assert _chapter(db, agents["chapter_id"])["state"] == "extracted", "the chapter is still not the broken thing"
 
 
 def test_a_run_that_is_entirely_a_stray_file_is_refused(agents):

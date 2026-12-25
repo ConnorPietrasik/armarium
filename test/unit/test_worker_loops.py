@@ -34,10 +34,10 @@ from app.worker import (
 )
 
 
-def _job(db, *, state: str, claimed_by: str | None = None, claimed_at: float | None = None) -> int:
+def _job(db, *, state: str, claimed_by: str | None = None, claimed_at: float | None = None, type_: str = "translate") -> int:
     return db.insert(
         "insert into jobs(type, payload_json, state, claimed_by, claimed_at, created_at) values(?,?,?,?,?,?)",
-        ("translate", "{}", state, claimed_by, claimed_at, 0.0),
+        (type_, "{}", state, claimed_by, claimed_at, 0.0),
     )
 
 
@@ -194,6 +194,9 @@ def test_a_loop_asked_to_stop_claims_no_more_work(db, store):
     seen: list[int] = []
 
     class StopAfterOne(Worker):
+        def served_for(self, prov, *, force: bool = False):
+            return (prov.model,) if prov.model else ()
+
         def handle(self, job):
             seen.append(job.id)
             self.ask_to_stop()
@@ -846,3 +849,167 @@ def test_a_scrape_loop_takes_back_failed_dispatches_on_startup(db, store, novel)
     Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent").run(once=True)
     row = db.conn.execute("select state from jobs where id = ?", (jid,)).fetchone()
     assert row["state"] == "failed", "an agent loop does not touch the scrape queue"
+
+
+# --- the model gate ---------------------------------------------------------
+
+
+def _provider_on(db, router, monkeypatch, *, model: str = "radiance", base_url: str | None = None, roles: dict | None = None):
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
+    db.set_setting(
+        "provider",
+        {
+            "base_url": router.base_url if base_url is None else base_url,
+            "model": model,
+            "api_key_env": "ARMARIUM_LLM_API_KEY",
+            "retries": 0,
+            "roles": roles or {},
+        },
+    )
+
+
+def _job_row(db, jid: int) -> dict:
+    return dict(db.conn.execute("select state, attempts, last_error from jobs where id = ?", (jid,)).fetchone())
+
+
+def test_the_agent_loop_claims_nothing_while_the_router_serves_another_model(db, store, router, monkeypatch):
+    """The operator changed what the router serves. Every dispatch would be a 404 with nothing wrong
+    with any chapter, so the loop waits instead of spending an attempt on every queued one."""
+    router.faults(models=["some-other-model"])
+    _provider_on(db, router, monkeypatch)
+    worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    jid = _job(db, state="ready")
+
+    assert worker.tick() == []
+    assert _job_row(db, jid) == {"state": "ready", "attempts": 0, "last_error": None}
+
+
+def test_the_loop_claims_once_the_router_serves_the_model(db, store, router, monkeypatch):
+    _provider_on(db, router, monkeypatch)
+    worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    jid = _job(db, state="ready")
+
+    assert worker.tick(), "the gate held a loop it had no reason to hold"
+    assert _job_row(db, jid)["attempts"] == 1
+
+
+def test_a_router_it_cannot_reach_holds_its_jobs_for_a_backoff(db, store, monkeypatch):
+    """Dispatching into a router that will not answer only burns attempts and power on runs
+    that will fail, so a failed probe holds its jobs for the failure TTL and re-probes after
+    it, instead of cycling through the queue."""
+    _provider_on(db, None, monkeypatch, base_url="http://127.0.0.1:1/v1")
+    worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    jid = _job(db, state="ready")
+
+    assert worker.served_for(worker.provider()) is None
+    held = worker.model_hold_for("translator")
+    assert held and "127.0.0.1:1" in held, held
+    assert worker.tick() == []
+    assert _job_row(db, jid) == {"state": "ready", "attempts": 0, "last_error": None}
+
+
+def test_a_failed_probe_is_cached_for_the_failure_ttl(db, store, monkeypatch):
+    """A failed probe is believed for SERVED_FAILURE_TTL_S: an idle loop must not re-probe
+    every tick while the router is down."""
+    from app.llm import LLModelError
+
+    _provider_on(db, None, monkeypatch, base_url="http://127.0.0.1:1/v1")
+    worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    probes = []
+
+    def fail(self):
+        probes.append(1)
+        raise LLModelError("down", retryable=True)
+
+    monkeypatch.setattr("app.worker.LLM.list_model_details", fail)
+    assert worker.model_hold_for("translator")
+    assert worker.model_hold_for("translator")
+    assert len(probes) == 1, "the failed probe was re-asked inside its TTL"
+    assert worker.served_for(worker.provider(), force=True) is None
+    assert len(probes) == 2, "force re-asks"
+
+
+def test_a_scrape_loop_is_never_held_by_the_model_gate(db, store, router, monkeypatch):
+    """Fetching a site has nothing to do with which model is loaded."""
+    router.faults(models=["some-other-model"])
+    _provider_on(db, router, monkeypatch)
+    worker = Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape")
+    jid = _job(db, state="ready", type_="scrape")
+
+    assert worker.tick()
+    assert _job_row(db, jid)["attempts"] == 1
+
+
+def test_the_gate_names_the_role_that_asked_for_a_model_that_is_not_there(db, store, router, monkeypatch):
+    router.faults(models=["radiance"])
+    _provider_on(db, router, monkeypatch, roles={"translator": "translator-model"})
+    worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+
+    held = worker.model_hold_for("translator")
+    assert held and "translator=translator-model" in held, held
+    assert "radiance" in held, held
+    assert worker.model_hold_for("reviewer") is None, "reviewer uses the served default model"
+
+
+def test_a_held_job_does_not_hold_the_jobs_behind_it(db, store, router, monkeypatch):
+    """Holding is per job: a translate job whose model is missing is skipped, and the
+    review job behind it (whose model is served) is claimed instead."""
+    router.faults(models=["radiance"])
+    _provider_on(db, router, monkeypatch, roles={"translator": "translator-model"})
+    worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    translate = _job(db, state="ready", type_="translate")
+    review = _job(db, state="ready", type_="review")
+
+    assert worker.tick(max_jobs=1)
+    assert _job_row(db, review)["attempts"] == 1
+    assert _job_row(db, translate) == {"state": "ready", "attempts": 0, "last_error": None}
+
+
+def test_a_role_with_its_own_base_url_is_asked_there(db, store, router, monkeypatch):
+    """The gate probes the endpoint a role will actually call, not just the default router."""
+    from test.mocks.llm_server import MockRouter
+
+    with MockRouter() as other:
+        _provider_on(
+            db,
+            router,
+            monkeypatch,
+            roles={"translator": {"model": "translator-model", "base_url": other.base_url}},
+        )
+        worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+        other.faults(models=["translator-model"])
+        assert worker.model_hold_for("translator") is None, "served at its own endpoint"
+        assert worker.model_hold_for("reviewer") is None
+        other.faults(models=["some-other-model"])
+        assert worker.served_for(worker.provider().for_role("translator"), force=True) == ("some-other-model",)
+        assert worker.model_hold_for("translator"), "missing at its own endpoint, though the default serves radiance"
+        assert worker.model_hold_for("reviewer") is None
+
+
+def test_an_unreachable_role_endpoint_holds_only_that_role(db, store, router, monkeypatch):
+    _provider_on(
+        db,
+        router,
+        monkeypatch,
+        roles={"translator": {"model": "translator-model", "base_url": "http://127.0.0.1:1/v1"}},
+    )
+    worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    translate = _job(db, state="ready", type_="translate")
+    review = _job(db, state="ready", type_="review")
+
+    assert worker.tick(max_jobs=1)
+    assert _job_row(db, review)["attempts"] == 1
+    assert _job_row(db, translate)["attempts"] == 0
+
+
+def test_the_gate_believes_a_verdict_for_the_ttl(db, store, router, monkeypatch):
+    """An idle loop asks every tick. A `/models` read per tick is not what a cache is for."""
+    _provider_on(db, router, monkeypatch)
+    worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    assert worker.model_hold_for("translator") is None
+
+    router.faults(models=["some-other-model"])
+    assert worker.model_hold_for("translator") is None, "the verdict is believed for SERVED_TTL_S, not re-asked"
+
+    assert worker.served_for(worker.provider(), force=True) == ("some-other-model",)
+    assert "some-other-model" in (worker.model_hold_for("translator") or "")

@@ -200,8 +200,15 @@ def claim(
     *,
     window: dict | None = None,
     ts: float | None = None,
+    held_types: frozenset[str] = frozenset(),
 ) -> Job | None:
-    """Take the highest-priority, lowest-chapter-number job. None = queue empty."""
+    """Take the highest-priority, lowest-chapter-number job. None = queue empty.
+
+    `held_types` names job types the caller vetoes — the model gate's unserved roles, resolved
+    by the caller *outside* this transaction, so a question to a router never holds the write
+    lock. A vetoed type's rows keep their attempts and stay `ready`, and the claim takes the
+    next type in order, so a held type does not hold the jobs behind it.
+    """
     if window and window_blocks(window, ts if ts is not None else now()):
         return None
     if types and any(t in GUEST_TYPES for t in types) and _box_full(db, ts=ts if ts is not None else now()):
@@ -250,6 +257,9 @@ def claim(
     if types:
         where += " and type in (" + ",".join("?" for _ in types) + ")"
         args += list(types)
+    if held_types:
+        where += " and j.type not in (" + ",".join("?" for _ in held_types) + ")"
+        args += sorted(held_types)
     with db.write_transaction():
         # Inside the transaction, so a hold set between the check and the claim cannot be
         # slipped past: the claim and the hold decision are one atomic step.
@@ -371,19 +381,20 @@ def release_slot_claims(db: DB, pattern: str, *, alive: Callable[[str], bool] | 
     )
 
 
-def redo(db: DB, job_id: int, *, reason: str) -> int:
+def redo(db: DB, job_id: int, *, reason: str, not_before: float | None = None) -> int:
     """Hand one row back to the queue from the state a dispatch left it in, for work that runs again.
 
     A dispatched run closes its queue row when it is *sent*, so the row of a run the guest never
     answered for is `done` while the chapter has no answer at all. Only `done` and `claimed` rows
     are handed back: a row already `ready`, `failed` or `parked` has been decided by someone else,
     and re-queueing it would clobber that decision. `attempts` is kept: it is what bounds how many
-    times the guest gets to be silent about one chapter.
+    times the guest gets to be silent about one chapter. `not_before` delays the next claim, for a
+    hand-back whose cause may still be in force.
     """
     return db.changed(
         "update jobs set state = 'ready', claimed_by = null, claimed_at = null, finished_at = null, "
-        "last_error = ?, not_before = null where id = ? and state in ('done', 'claimed')",
-        (reason, job_id),
+        "last_error = ?, not_before = ? where id = ? and state in ('done', 'claimed')",
+        (reason, float(not_before) if not_before is not None else None, job_id),
     )
 
 

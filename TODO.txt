@@ -3,3 +3,5 @@ Make the "what runs next" understandable + fix stale "why"
 Add manual global pause buttons for scraping / translating
 Add an instant-kill method to avoid needing to wait for queue to drain; just cancel and requeue whatever they were doing.
 Add configurable providers per role
+Add a "retranslate all failed chapters" button
+Add checkboxes for bulk selecting retranslate / rescrape

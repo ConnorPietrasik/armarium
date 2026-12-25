@@ -15,7 +15,10 @@ from app.db import DB
 from app.quiet import OFF, QuietWindow
 
 
-def test_schema_matches_the_design_and_defaults_are_seeded(db):
+def test_schema_matches_the_design_and_defaults_are_seeded(tmp_path):
+    # The `db` fixture points the provider at the mock router; this test is about what the
+    # schema seeds, so it opens a database nobody touched.
+    db = DB.open(tmp_path / "defaults.sqlite3")
     tables = {r["name"] for r in db.conn.execute("select name from sqlite_master where type='table'")}
     for t in (
         "novels",

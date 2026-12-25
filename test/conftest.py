@@ -83,8 +83,19 @@ def router() -> MockRouter:
 
 
 @pytest.fixture
-def db(tmp_path) -> DB:
+def db(tmp_path, router) -> DB:
+    """A database whose provider points at the local mock router.
+
+    The seeded default is a real host, and the worker's model gate asks `/models` before
+    every agent claim: an offline test must never ask a real router, so the fixture swaps
+    the default for the one that lives here. A test that exercises the provider sets its
+    own, and its key.
+    """
     handle = DB.open(tmp_path / "armarium.sqlite3")
+    handle.set_setting(
+        "provider",
+        {**(DEFAULT_SETTINGS["provider"]), "base_url": router.base_url, "model": "radiance"},
+    )
     yield handle
     handle.close()
 

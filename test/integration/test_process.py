@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import socket
@@ -370,29 +371,50 @@ def test_worker_finishes_the_job_in_hand_then_leaves(tmp_path):
     assert any("stopped on request" in m for m in messages), messages
 
 
+def set_provider_from_outside(db_path: Path, router) -> None:
+    """Point the spawned processes at a router that answers, over the database, like any client."""
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        conn.execute(
+            "insert into settings(key, value_json, updated_at) values(?,?,?) "
+            "on conflict(key) do update set value_json = excluded.value_json, updated_at = excluded.updated_at",
+            (
+                "provider",
+                json.dumps({"base_url": router.base_url, "model": router.model, "api_key_env": "ARMARIUM_LLM_API_KEY", "retries": 0}),
+                time.time(),
+            ),
+        )
+        conn.commit()
+
+
 def test_the_panel_sees_the_loops_of_another_process(tmp_path):
     """The loops are their own process, and the panel still says whether they are running."""
+    from test.mocks.llm_server import MockRouter
+
     ui, port, submit = spawn(tmp_path, "ui")
     try:
         wait_http(f"http://127.0.0.1:{port}/healthz", ui)
         assert httpx.get(f"http://127.0.0.1:{port}/api/queue", timeout=5).json()["worker_age_s"] is None, (
             "a panel with no loops beside it must not claim one is beating"
         )
-        worker, _, _ = spawn(tmp_path, "worker")
-        try:
-            # Every loop's beat is written by its own thread: waiting for the first one alone would
-            # compare a count that is still on its way.
-            health = wait_worker_heartbeat(
-                f"http://127.0.0.1:{port}/healthz",
-                worker,
-                ready=lambda b: b.get("worker_age_s") is not None and b["worker_age_s"] < 60 and b["worker_loops"] == b["worker_expected"],
-            )
-            assert health["worker_loops"] == health["worker_expected"], health
-            db_path = tmp_path / "armarium.sqlite3"
-            enqueue_from_outside(db_path, "translate")
-            assert wait_job_closed(db_path, worker), "the queue loop never claimed the job it was given"
-        finally:
-            clean(*stop(worker))
+        with MockRouter() as router:
+            set_provider_from_outside(tmp_path / "armarium.sqlite3", router)
+            worker, _, _ = spawn(tmp_path, "worker", ARMARIUM_LLM_API_KEY="mock-llm-key")
+            try:
+                # Every loop's beat is written by its own thread: waiting for the first one alone would
+                # compare a count that is still on its way.
+                health = wait_worker_heartbeat(
+                    f"http://127.0.0.1:{port}/healthz",
+                    worker,
+                    ready=lambda b: (
+                        b.get("worker_age_s") is not None and b["worker_age_s"] < 60 and b["worker_loops"] == b["worker_expected"]
+                    ),
+                )
+                assert health["worker_loops"] == health["worker_expected"], health
+                db_path = tmp_path / "armarium.sqlite3"
+                enqueue_from_outside(db_path, "translate")
+                assert wait_job_closed(db_path, worker), "the queue loop never claimed the job it was given"
+            finally:
+                clean(*stop(worker))
     finally:
         clean(*stop(ui))
 

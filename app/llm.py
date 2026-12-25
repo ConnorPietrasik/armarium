@@ -198,7 +198,11 @@ class LLM:
 
     @staticmethod
     def _model_items(data: Any) -> list[dict]:
-        items = data.get("data", data if isinstance(data, list) else [])
+        if not isinstance(data, (dict, list)):
+            return []
+        items = data.get("data", data) if isinstance(data, dict) else data
+        if not isinstance(items, (list, tuple)):
+            return []
         out: list[dict] = []
         for it in items:
             if isinstance(it, dict):

@@ -11,8 +11,9 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import ClassVar
 
 from app import (
     adapter_loop,
@@ -267,6 +268,8 @@ class Worker:
     sites: Sites = field(default_factory=Sites)
     log: Callable[[str], None] = log_none
     _preflight: dict | None = field(default=None, init=False)
+    _served: dict[str, tuple[str, ...] | None] = field(default_factory=dict, init=False)
+    _served_at: dict[str, float] = field(default_factory=dict, init=False)
     _busy: dict | None = field(default=None, init=False)
     _windows: dict[str, int] | None = field(default=None, init=False)
     _windows_at: float = field(default=0.0, init=False)
@@ -274,7 +277,23 @@ class Worker:
     _stop: bool = field(default=False, init=False)
 
     WINDOW_TTL_S = 300.0
+    #: How long a successful `/models` answer is believed, per endpoint. The operator can change
+    #: what a router serves between two dispatches, and a list that never expires would either
+    #: keep dispatching into a 404 or keep refusing a model that came back.
+    SERVED_TTL_S = 300.0
+    #: How long a failed `/models` probe is believed, per endpoint. A failed probe holds its
+    #: jobs for this long instead of re-probing every tick or dispatching runs that will fail:
+    #: the backoff is explicit, so it does not depend on how slow the router happens to be.
+    SERVED_FAILURE_TTL_S = 60.0
+    #: How long one `/models` probe may take. A probe is a question, not a generation: it must
+    #: not inherit the provider's completion timeout and stall a loop for half an hour.
+    PROBE_TIMEOUT_S = 10.0
     HEARTBEAT_S = 15.0
+    #: Hold reasons this process has already said, per purpose, and the lock over saying them:
+    #: a reason two loops of one purpose would both say is one fact, said once — and one
+    #: purpose's empty pass must not undo what another purpose said.
+    _said: ClassVar[dict[str, set[str]]] = {}
+    _said_lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -374,6 +393,102 @@ class Worker:
             self.db.event("preflight", f"{self._preflight['ok']}: {self._preflight['reason']}")
         return self._preflight or {}
 
+    def served_for(self, prov: Provider, *, force: bool = False) -> tuple[str, ...] | None:
+        """Every model `prov`'s endpoint lists, or None when the probe did not answer.
+
+        Cached per endpoint: a successful answer for SERVED_TTL_S, a failed one for
+        SERVED_FAILURE_TTL_S. `None` is a different answer from an empty list — it means the
+        question could not be put — and it holds its endpoint's jobs for the failure TTL rather
+        than re-probing every tick or dispatching runs that will fail. A probe never raises:
+        any failure to get a usable list is a failed probe, not a dead loop.
+        """
+        key = prov.base_url
+        now = time.time()
+        if not force and key in self._served:
+            ttl = self.SERVED_TTL_S if self._served[key] is not None else self.SERVED_FAILURE_TTL_S
+            if now - self._served_at.get(key, 0.0) < ttl:
+                return self._served[key]
+        got: tuple[str, ...] | None
+        client = LLM(replace(prov, timeout_s=self.PROBE_TIMEOUT_S))
+        try:
+            got = tuple(str(d.get("id") or "") for d in client.list_model_details() if d.get("id"))
+        except Exception as e:  # a probe that cannot be put is a failed probe
+            self.log(f"served models at {key or '(no base_url)'}: {type(e).__name__}: {e}")
+            got = None
+        finally:
+            client.close()
+        self._served[key] = got
+        self._served_at[key] = now
+        return got
+
+    def model_hold_for(self, role: str) -> str | None:
+        """Why a job for `role` may not be claimed, or None when its model is served.
+
+        Per job, not per queue: one role's missing model holds only that role's jobs, and
+        each role is checked against the endpoint it will actually call (`for_role`, so a
+        role with its own `base_url` is asked there, not at the default router). An
+        unconfigured role, or provider settings the handler cannot read either, hold
+        nothing — the handler parks those with the reason named. A failed probe holds
+        the role for the failure TTL: dispatching into a router that will not answer
+        only burns attempts and power.
+        """
+        try:
+            prov = self.provider().for_role(role)
+        except (ValueError, TypeError, AttributeError, KeyError, sqlite3.Error) as e:
+            # Unusable provider settings, as in `run_window`: the handler reads the same settings and
+            # parks with the reason named, so a gate that raised here would turn that into a crash.
+            self.log(f"model hold: provider config unusable: {e}")
+            return None
+        if not prov.model or not prov.base_url:
+            return None
+        got = self.served_for(prov)
+        if got is None:
+            return f"the model router at {prov.base_url} did not answer /models, so {role}={prov.model} is held"
+        if prov.model in got:
+            return None
+        served = ", ".join(sorted(got)) or "none"
+        return f"the model router at {prov.base_url} serves {served}, not {role}={prov.model}"
+
+    def model_gates(self) -> tuple[frozenset[str], set[str]]:
+        """Ready job types the model gate holds right now, and the reasons why.
+
+        The gate is a claim veto, and a veto needs a `/models` read — a question a router can
+        answer slowly. It is asked here, before `claim` opens its write transaction, so a
+        router that hangs never holds the database's lock, or the loops beside it. Only types
+        the queue actually holds are probed, so an empty queue or a scrape-only loop asks
+        nothing, and `served_for`'s per-endpoint cache keeps a backlog of held jobs to one
+        probe per endpoint per TTL.
+        """
+        types = tuple(self.types)
+        if not types:
+            return frozenset(), set()
+        rows = self.db.conn.execute(
+            "select distinct type from jobs where state = 'ready' and (not_before is null or not_before <= ?) "
+            "and type in (" + ",".join("?" for _ in types) + ")",
+            (repo.now(), *types),
+        ).fetchall()
+        held: set[str] = set()
+        reasons: set[str] = set()
+        holds: dict[str, str | None] = {}
+        for row in rows:
+            type_ = str(row["type"])
+            role = self._role_for_type(type_)
+            if role is None:
+                continue
+            if role not in holds:
+                holds[role] = self.model_hold_for(role)
+            if holds[role]:
+                held.add(type_)
+                reasons.add(holds[role])
+        return frozenset(held), reasons
+
+    @staticmethod
+    def _role_for_type(type_: str) -> str | None:
+        """The model role a job type calls, or None for work that calls no model."""
+        if type_ == "metadata":
+            return "translator"
+        return translate_contract.JOB_ROLE.get(type_) if type_ in AGENT_TYPES else None
+
     def model_windows(self, *, force: bool = False) -> dict[str, int]:
         """model id -> the window the router says that model has, from its own `/models` answer."""
         now = time.time()
@@ -398,11 +513,19 @@ class Worker:
 
     def tick(self, *, max_jobs: int = 8) -> list[tuple[int, str]]:
         done: list[tuple[int, str]] = []
+        # The model gate is per job type, resolved before the claim: a type whose role's model
+        # is not served (or whose endpoint will not answer) is left `ready`, and the claim takes
+        # the next type in order. The probes happen here rather than inside `claim`'s write
+        # transaction, so a router that answers slowly never holds the database's lock. Only
+        # types the queue actually holds are probed, so an empty queue or a scrape-only loop
+        # asks nothing. Held reasons are said once per change, because an idle loop asks every
+        # tick.
+        held_types, held_seen = self.model_gates()
         window = self.run_window
         for _ in range(max_jobs):
             if self._stop:
                 break
-            job = jobs.claim(self.db, self.name, self.types, window=window)
+            job = jobs.claim(self.db, self.name, self.types, window=window, held_types=held_types)
             if job is None:
                 break
             self._busy = {"job": job.id, "type": job.type, "started_at": repo.now()}
@@ -439,6 +562,13 @@ class Worker:
             else:
                 jobs.finish(self.db, job.id, ok=ok, error=outcome.get("reason"), park=park)
             done.append((job.id, outcome.get("status") or said))
+        with Worker._said_lock:
+            mine = Worker._said.setdefault(self.purpose, set())
+            for reason in sorted(held_seen - mine):
+                self.log(reason)
+                self.db.event("worker", reason)
+            mine.clear()
+            mine.update(held_seen)
         return done
 
     def ask_to_stop(self, *_args) -> None:

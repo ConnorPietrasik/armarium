@@ -78,12 +78,7 @@ def accept(db: DB, store: Store, data: dict, vm=None, *, sleep: object = time.sl
             events_path=events_path,
             usage=usage,
             kept=kept,
-        )
-        db.event(
-            "agent",
-            f"{result['role']} refused: " + "; ".join(p["detail"] for p in readback.problems[:3]) + _moves(moved),
-            novel_id,
-            int(result["chapter_id"]),
+            note=_moves(moved),
         )
         # The run's own stored problems, so the retry and the note the retry is given cannot disagree
         # about what the refusal was. `stored` is what the run said before it was refused, which is
@@ -669,6 +664,58 @@ def shape_note(problems: list) -> str:
     return " ".join(SHAPE_ADVICE[k] for k in ("paragraphs", "short") if k in kinds)
 
 
+#: A run the router stopped wrote no file at all, so the readback's "nothing came back" is the
+#: refusal's consequence and not a second, independent verdict on the chapter.
+NO_OUTPUT_KINDS = frozenset({"missing", "empty"})
+
+
+def endpoint_outage(problems: list) -> bool:
+    """Was this run stopped by the model router rather than by anything about the chapter?
+
+    The router's own sentence arrives as an `endpoint` problem beside whatever the readback found
+    missing: a model that is not served refuses every call, the run writes nothing, and the
+    readback reports that too. It is one fact about the provider. Charging it to the chapter is how
+    a router that changes what it serves turns a whole novel into failed chapters it did nothing to
+    earn — and a chapter marked `failed` is a chapter a person has to go and click.
+
+    Only a run that produced *nothing* is an outage. An endpoint refusal beside a draft that came
+    back and was refused for its own reasons is a real refusal of a real draft, and stays one.
+    """
+    kinds = {str(p.get("kind") or "") for p in problems if isinstance(p, dict)}
+    return "endpoint" in kinds and kinds <= {"endpoint", *NO_OUTPUT_KINDS}
+
+
+#: How long a chapter waits before the queue asks again after the router stopped its run. Short:
+#: the loop's own gate is what decides whether to dispatch, and this is only what keeps a router
+#: that answers `ok` to the app and `404` to the guest from being asked twice a second.
+OUTAGE_RETRY_S = 60.0
+
+
+def _hand_back(db: DB, stored, reason: str) -> None:
+    """Give a chapter's queued work back after the router stopped its run, bounded like a silent one.
+
+    From the queue's side this is the same event `drain.reap` handles: a run was sent and produced
+    no answer. So it is the same bound — `agent_redispatch` more tries, then a person — and a
+    provider that is never coming back ends up parked with the router's sentence as the reason,
+    rather than a novel's chapters each written off for it.
+    """
+    if stored["queue_job_id"] is None:
+        return
+    queue_id = int(stored["queue_job_id"])
+    # One transaction, as `drain.reap` runs the same sequence: the state check and the hand-back
+    # are one decision, and between the two an answer or another actor deciding the row must not
+    # be clobbered — `jobs.park` carries no state guard of its own.
+    with db.write_transaction():
+        job = jobs.row(db, queue_id)
+        if job is None or job["state"] not in ("done", "claimed"):
+            return
+        again = translate_contract.redispatches(db.setting("provider"))
+        if int(job["attempts"] or 0) > again:
+            jobs.park(db, queue_id, reason)
+            return
+        jobs.redo(db, queue_id, reason=reason, not_before=repo.now() + OUTAGE_RETRY_S)
+
+
 def _translate_again(db: DB, result: dict, problems: list, *, run_revision: int | None = None) -> None:
     """Queue one more translation of a chapter whose draft was refused for its shape.
 
@@ -763,6 +810,7 @@ def _refuse(
     events_path: str = "",
     usage: dict | None = None,
     kept: list[str] | None = None,
+    note: str = "",
 ) -> dict:
     endpoint = str(result.get("model_error") or "").strip()
     if endpoint:
@@ -781,7 +829,13 @@ def _refuse(
         directives=directives,
         usage=usage,
     )
-    if chapter_id:
+    outage = endpoint_outage(problems)
+    if outage:
+        # The router stopped the run, so the chapter is left exactly as it was and the work goes
+        # back to the queue. Nothing here is a verdict on the chapter, and writing one is how a
+        # router outage becomes two hundred chapters a person has to retry by hand.
+        _hand_back(db, stored, f"the model router stopped this run: {detail}")
+    elif chapter_id:
         repo.set_chapter_state(db, chapter_id, "failed", f"agent {result.get('role')}: {detail}")
     elif novel_id and result.get("role") in translate_contract.ADAPTER_ROLES:
         from app import adapter_loop
@@ -797,8 +851,19 @@ def _refuse(
             site_id=str(payload.get("site_id") or ""),
             reason=f"{detail}{_thinking_note(usage, problems)}",
         )
-    _close_queue(db, stored, ok=True)
-    db.event("agent", f"{result.get('role')} refused: {detail}", novel_id, chapter_id)
+    if not outage:
+        _close_queue(db, stored, ok=True)
+    db.event(
+        "agent",
+        (
+            f"{result.get('role')} stopped by the model router, chapter left as it was: {detail}"
+            if outage
+            else f"{result.get('role')} refused: {detail}"
+        )
+        + note,
+        novel_id,
+        chapter_id,
+    )
     return {"ok": False, "job_id": result["job_id"], "error": detail, "kept": kept or []}
 
 

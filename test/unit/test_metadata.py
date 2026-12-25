@@ -227,6 +227,7 @@ def test_the_worker_runs_metadata_with_the_translator_model(db, store, router, m
         },
     )
     novel_id, c1, _c2, c3 = _seed(db)
+    router.faults(models=["radiance", "translator-model"])
     router.script(
         **{
             "translator-model": [
@@ -727,7 +728,12 @@ def test_context_falls_back_when_library_or_spellings_fail(db, store, monkeypatc
     assert STYLE_SEED in ctx and "Decided spellings" not in ctx, "a spellings failure degrades to no spellings"
 
 
-def test_a_database_error_in_metadata_waits_and_bad_provider_config_parks(db, store, monkeypatch):
+def test_a_database_error_in_metadata_waits_and_bad_provider_config_parks(db, store, router, monkeypatch):
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
+    db.set_setting(
+        "provider",
+        {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY", "retries": 0},
+    )
     novel_id = repo.create_novel(db, "https://shape-a.example/read/27965/", title="例书")
 
     def locked(*args, **kwargs):
