@@ -74,7 +74,13 @@ def test_a_shut_off_domain_is_repointed_onto_the_image_just_built(host):
     stub, run, calls = host
     out = run(stub(defined=True, state="shut off"))
     assert out.returncode == 0, out.stderr
-    assert any("define" in c for c in calls()) and any("start armarium-guest" in c for c in calls())
+    # domain.xml has no <uuid>: define against the persistent definition's uuid is refused,
+    # so undefine must come first, then define, then start.
+    seen = calls()  # each entry is the full `-c qemu:///system <verb> …` line
+    assert any(" undefine armarium-guest" in c for c in seen), seen
+    assert any(" define " in c for c in seen), seen
+    assert any(" start armarium-guest" in c for c in seen), seen
+    assert next(i for i, c in enumerate(seen) if " undefine " in c) < next(i for i, c in enumerate(seen) if " define " in c), seen
 
 
 @pytest.mark.parametrize("state", ("running", "paused", "unknown"))
@@ -83,10 +89,11 @@ def test_a_domain_that_is_up_is_left_up_and_the_operator_is_told(host, state):
     stub, run, calls = host
     out = run(stub(defined=True, state=state))
     assert out.returncode == 1
-    assert not [c for c in calls() if "define" in c or " start " in f" {c} "], calls()
+    assert not [c for c in calls() if "define" in c or " start " in f" {c} " or "undefine" in c], calls()
     assert f"armarium-guest is {state}" in out.stderr
-    assert "destroy" in out.stderr and "define" in out.stderr
-    assert "undefine" not in out.stderr, "undefine would drop the autostart entry define replaces anyway"
+    # destroy alone leaves the persistent definition, and define against its uuid is refused:
+    # the printed recipe has to undefine between the two.
+    assert "destroy" in out.stderr and "undefine" in out.stderr and "define" in out.stderr
 
 
 def test_no_domain_xml_is_a_refusal_rather_than_a_crash(host):

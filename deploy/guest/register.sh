@@ -22,8 +22,10 @@ case "$STATE" in
     $VIRSH start "$DOMAIN"
     ;;
   "shut off")
-    # Defined but stopped: define repoints the disk at the image just built, and start brings it up.
-    echo "  $DOMAIN was shut off: redefining onto the image just built, then starting it"
+    # Defined but stopped. domain.xml carries no <uuid>, so a plain define mints a new one and
+    # libvirt refuses it against the persistent definition's uuid; undefine first, then define.
+    echo "  $DOMAIN was shut off: undefining the old definition, then defining onto the image just built and starting it"
+    $VIRSH undefine "$DOMAIN"
     $VIRSH define "$XML"
     $VIRSH start "$DOMAIN"
     ;;
@@ -35,6 +37,7 @@ case "$STATE" in
   it from the disk just built, so whatever the old one had accumulated that the image does not carry
   is not migrated:
     $VIRSH destroy $DOMAIN
+    $VIRSH undefine $DOMAIN
     $VIRSH define $XML && $VIRSH start $DOMAIN
 EOF
     exit 1
