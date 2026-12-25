@@ -8,6 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+from app.completion import completion
 from app.db import DB, now
 from app.quiet import OFF, QuietWindow
 
@@ -179,14 +180,23 @@ def set_novel_archived(db: DB, novel_id: int, archived: bool) -> bool:
     return True
 
 
-COMPLETED_STATUSES = ("已完结", "完结", "完本", "已完成", "completed", "finished")
+def set_novel_complete(db: DB, novel_id: int, complete: bool) -> bool:
+    """Set the derived verdict by hand: the operator's override of a status the matcher read.
+    Returns False when there is no such novel."""
+    if db.conn.execute("select 1 from novels where id = ?", (novel_id,)).fetchone() is None:
+        return False
+    db.write("update novels set complete = ? where id = ?", (1 if complete else 0, novel_id))
+    return True
 
 
-def is_completed(status: str | None, complete: bool | None = None) -> int:
-    if complete is not None:
-        return int(bool(complete))
-    text = (status or "").strip().lower()
-    return int(any(word in text for word in COMPLETED_STATUSES))
+def is_completed(status: str | None, complete: bool | None = None) -> int | None:
+    """The verdict to store: the status words settle it when they say anything, `complete` answers for
+    a status that says nothing, and None when neither does — so a verdict already stored survives.
+    """
+    said = completion(status)
+    if said is not None:
+        return int(said)
+    return None if complete is None else int(bool(complete))
 
 
 def set_novel_meta(

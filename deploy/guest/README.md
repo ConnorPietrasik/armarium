@@ -41,10 +41,10 @@ app container ── POST /dispatch/{probe,scrape} ──▶ guest agent :ARMARI
 
 ## What runs in the guest, and what it may touch
 
-* `app/guest/agent.py` (+ `app/scrape_contract.py`, `adapters/`, `app/text/`, `app/fetch.py`,
-  `app/pacing.py`). `build.sh` strips `app/api`, `app/db.py`, `app/store.py`, `app/llm.py`,
-  `app/worker.py` and `app/pipeline` out of the shipped copy: a guest that could reach the model
-  router or the chapter database is a guest with more ways to be wrong.
+* `app/guest/agent.py` (+ `app/scrape_contract.py`, `adapters/`, `app/text/`, `app/completion.py`,
+  `app/fetch.py`, `app/pacing.py`). `build.sh` strips `app/api`, `app/db.py`, `app/store.py`,
+  `app/llm.py`, `app/worker.py` and `app/pipeline` out of the shipped copy: a guest that could reach
+  the model router or the chapter database is a guest with more ways to be wrong.
 * Node and `pi`, so a translation agent can run here. `/etc/armarium/guest.env` (0640,
   root:armarium) holds the machine token *and* the model key: egress is confined to the router
   and the app's submit listener, plus whatever the web reaches through the proxy, and that is

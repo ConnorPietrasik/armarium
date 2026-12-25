@@ -1444,6 +1444,79 @@
         }
       }
     },
+    "/api/novels/{novel_id}/mark-incomplete": {
+      "post": {
+        "tags": [
+          "shelf"
+        ],
+        "summary": "The operator's override of a completion verdict: the book polls again. The flag is",
+        "description": "The operator's override of a completion verdict: the book polls again. The flag is\ncleared and the last poll forgotten, so the next scrape-loop pass enqueues a poll at\nonce instead of waiting out the poll interval. The stored status is left as the site\nwrote it \u2014 only the derived verdict is overridden.",
+        "operationId": "mark_incomplete_api_novels__novel_id__mark_incomplete_post",
+        "parameters": [
+          {
+            "name": "novel_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Novel Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkedIncomplete"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The edge credential: a missing or wrong `x-armarium-edge-key`, or a `Remote-Groups` that does not include an allowed group. `/healthz` is the only route the gate lets through without one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is unusable \u2014 a key missing, a value out of range, a parameter that is not one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Something broke. The catch-all names the exception type and leaves the reason to the event log; a route that answers the 500 itself names what it could not read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such row \u2014 or, on a byte route, no such artifact under this run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/novels/{novel_id}/retranslate": {
       "post": {
         "tags": [
@@ -4793,6 +4866,26 @@
         ],
         "title": "Job",
         "description": "One queued job. `type`: scrape, translate, review, fix, library, poll,\nmetadata, adapter_draft, adapter_review. `state`: ready, claimed, done, failed, parked.\n`priority` is lower-first and 0 is the novel being read right now; `payload`\nis the JSON column parsed; `chapter_number`/`chapter_state` are the joined\nchapter."
+      },
+      "MarkedIncomplete": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "complete": {
+            "type": "integer",
+            "title": "Complete"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "ok",
+          "complete"
+        ],
+        "title": "MarkedIncomplete",
+        "description": "The operator's override of a completion verdict: the book polls again."
       },
       "Names": {
         "properties": {

@@ -45,6 +45,7 @@ from app.api.models import (
     DoctorReport,
     Event,
     Health,
+    MarkedIncomplete,
     Names,
     Note,
     Novel,
@@ -699,6 +700,18 @@ def create_ui_app(
         n = jobs.requeue_failed(db, novel_id=novel_id)
         db.event("resume", f"re-queued {n} job(s)", novel_id=novel_id)
         return {"ok": True, "requeued": n}
+
+    @app.post("/api/novels/{novel_id}/mark-incomplete", **responds(MarkedIncomplete, refuses=(404,)))
+    async def mark_incomplete(novel_id: int):
+        """The operator's override of a completion verdict: the book polls again. The flag is
+        cleared and the last poll forgotten, so the next scrape-loop pass enqueues a poll at
+        once instead of waiting out the poll interval. The stored status is left as the site
+        wrote it — only the derived verdict is overridden."""
+        if not repo.set_novel_complete(db, novel_id, False):
+            return JSONResponse({"error": "no such novel"}, status_code=404)
+        db.write("update novels set last_poll = null where id = ?", (novel_id,))
+        db.event("complete", "marked incomplete by the operator: polling resumes", novel_id=novel_id)
+        return {"ok": True, "complete": 0}
 
     @app.post("/api/novels/{novel_id}/retranslate", **responds(Retranslated, refuses=(404, 409)))
     def retranslate_route(novel_id: int):

@@ -326,6 +326,16 @@ async function novel(id, tab = "chapters") {
           } catch (e) { alert(e.message); }
         },
       }, "Pause") : null,
+      n.complete && !n.archived ? h("button", {
+        class: "mini",
+        title: "the site's status read as finished but the book is still running: clear the verdict and poll again",
+        onclick: async () => {
+          try {
+            await api(`/api/novels/${id}/mark-incomplete`, { method: "POST" });
+            await refresh();
+          } catch (e) { alert(e.message); }
+        },
+      }, "Mark incomplete") : null,
       !n.archived && n.state !== "drafting" ? h("button", {
         class: "mini",
         onclick: async () => {

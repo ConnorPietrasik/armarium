@@ -225,6 +225,21 @@ def test_an_expired_hold_is_not_a_hold(ui_client, db):
     assert ui_client.get("/api/queue").json()["drain"] == {"held": False, "left_s": None, "by": None}
 
 
+def test_mark_incomplete_clears_the_verdict_and_makes_the_poll_due(ui_client, seeded, db):
+    """A false complete is the operator's to undo: the flag clears, the last poll is
+    forgotten, and the next scrape-loop pass polls again instead of waiting out the
+    poll interval. The stored status stays as the site wrote it."""
+    novel_id = seeded["novel_id"]
+    db.write("update novels set complete = 1, status = '完本', last_poll = ? where id = ?", (repo.now(), novel_id))
+    assert jobs.poll_due(db, ts=repo.now()) == []
+    out = ui_client.post(f"/api/novels/{novel_id}/mark-incomplete")
+    assert out.status_code == 200 and out.json() == {"ok": True, "complete": 0}
+    row = repo.get_novel(db, novel_id)
+    assert (row["complete"], row["status"], row["last_poll"]) == (0, "完本", None)
+    assert novel_id in {int(r["id"]) for r in jobs.poll_due(db, ts=repo.now())}
+    assert ui_client.post("/api/novels/999999/mark-incomplete").status_code == 404
+
+
 def test_retry_and_resume_requeue_work(ui_client, seeded, db):
     repo.set_chapter_state(seeded["db"], seeded["chapter_id"], "failed", "router 503")
     r = ui_client.post(f"/api/chapters/{seeded['chapter_id']}/retry")

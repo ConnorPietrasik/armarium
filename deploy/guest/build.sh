@@ -214,7 +214,7 @@ esac
 echo "==> [4/7] the guest's own files (app half, proxy, firewall, units)"
 GUEST_MODULES=(
   app/__init__.py app/env.py app/fetch.py app/guest_evidence.py app/pacing.py
-  app/scrape_contract.py
+  app/completion.py app/scrape_contract.py
   app/translate_contract.py app/agent_config.py
   app/library/__init__.py app/library/entries.py app/library/index.py app/library/layout.py
   app/text/__init__.py app/text/encoding.py app/text/normalize.py

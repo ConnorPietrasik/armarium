@@ -39,6 +39,7 @@ __all__ = [
     "ProbeFailed",
     "Archived",
     "Resumed",
+    "MarkedIncomplete",
     "Paused",
     "Retranslated",
     "Seen",
@@ -270,6 +271,13 @@ class Archived(Payload):
 class Resumed(Payload):
     ok: bool
     requeued: int
+
+
+class MarkedIncomplete(Payload):
+    """The operator's override of a completion verdict: the book polls again."""
+
+    ok: bool
+    complete: int
 
 
 class Paused(Payload):

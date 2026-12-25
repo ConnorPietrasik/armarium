@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from urllib.parse import urlparse
 
+from app.completion import completion
 from app.text.html_extract import ExtractedBody
 from app.text.normalize import Step
 from app.text.split import BulkDoc
@@ -105,8 +106,9 @@ class NovelMeta:
     extra: dict = field(default_factory=dict)
 
     @property
-    def complete(self) -> bool:
-        return self.status in ("已完结", "完结", "completed", "finished")
+    def complete(self) -> bool | None:
+        """The app's own matcher over `status`; None when the status says nothing."""
+        return completion(self.status)
 
 
 @dataclass(frozen=True)
