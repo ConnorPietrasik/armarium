@@ -36,6 +36,9 @@ first time come out shaped like the ones already decided.
   it is a poetic name and a translation would read worse (青云宗 → Qingyun Sect, 落霞谷 →
   Luoxia Valley, 玄天剑 → Xuantian Sword). When in doubt, transliterate: it never
   misleads, and a bad translation is worse than a transliteration.
+- A translated name carries its whole meaning or none of it: 合欢宗 → Joyful Union Sect, never
+  "Union Sect" — a dropped morpheme leaves a name that reads like a placeholder and tells the
+  reader nothing.
 - Record what the name literally means in the entry's `literal` field: 天材阁's literal is
   "Heavenly Material". It is not used in the prose; it is how a reader, and the
   next chapter, knows what was chosen and what was given up.
