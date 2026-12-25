@@ -23,7 +23,7 @@ app container ── POST /dispatch/{probe,scrape} ──▶ guest agent :ARMARI
 | File | What it is |
 | --- | --- |
 | `build.sh` | Builds the image: pinned Arch bootstrap → `pacman -Syu` package set → the app's guest half → proxy, firewall, units → qcow2 + kernel + initrd + `manifest.json` → `domain.xml`. Run as root, from the repo, on the host that will run the VM. |
-| `register.sh` | Points libvirt at the image `build.sh` just wrote: a domain that does not exist, or is shut off, is defined and started onto it; one that is running is left alone, with the destroy/define/start to replace it printed. |
+| `register.sh` | Points libvirt at the image `build.sh` just wrote: a domain that does not exist, or is shut off, is defined and started onto it; one that is up is destroyed onto it only on the operator's word — `--replace` (`sudo make guest REPLACE=1`, which attempts the move whatever state the domain reports), or a yes at a terminal's prompt — else the destroy/undefine/define/start recipe is printed and nothing is touched. |
 | `pins.json` | The base tarball (URL + sha256), the package set, the pinned `pi` version, and disk/RAM/vCPU (16 GB / 8 vCPU / 32 G; `build.sh --dev` sizes to this host instead). `images/manifest.json` records which profile was built and what was actually installed after the full upgrade (`pi --version` included; the build refuses to ship if it does not match the pin). |
 | `parse_env.py` | Literal `.env` reader for the shell scripts. Nothing here sources `.env`: `build.sh` runs as root and a sourced env file executes whatever is in it. |
 | `guest/armarium-proxy.py` | The only way out of the guest. One piece of policy — `blocklist.json`, the hosts this box refuses before a byte leaves — and everything else about what may be reached is the firewall's business. Loopback-bound by construction, and every request is one journald line, refusals included. |
@@ -62,11 +62,16 @@ sudo make guest          # build, then define and start: ~10 min on a warm cache
 
 That is `deploy/guest/build.sh` and then `deploy/guest/register.sh`, the half that looks at the
 domain before touching it: one that does not exist, or is shut off, is defined and started onto the
-image just built, and one that is *running* is left alone with the commands to replace it printed.
+image just built unasked. One that is up (running, paused, blocked, and so on) is destroyed onto
+the new image only on the operator's word — `--replace` (`sudo make guest REPLACE=1`), or a yes at
+the prompt on a terminal; otherwise the destroy/undefine/define/start recipe is printed and
+nothing is touched.
 
-The build refuses to overwrite an image while a domain is running from it, refuses to
-convert a filesystem that is still mounted or still opened, and prints which process held
-it when it does. `images/` and `domain.xml` are generated and gitignored.
+The build refuses to overwrite an image while a domain is running from it — unless
+`--replace` (`sudo make guest REPLACE=1`), which destroys the guest only once the
+replacement image is proven, just before swapping it in — refuses to convert a
+filesystem that is still mounted or still opened, and prints which process held it when
+it does. `images/` and `domain.xml` are generated and gitignored.
 
 ## Checks to run against a booted guest
 

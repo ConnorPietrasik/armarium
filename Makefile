@@ -14,6 +14,12 @@ PY_BOOT := python3
 ENV_FILE := $(if $(ARMARIUM_ENV_FILE),$(ARMARIUM_ENV_FILE),.env)
 ENV_LOAD := if [ -f $(ENV_FILE) ]; then while IFS= read -r line; do case "$$line" in [A-Za-z_]*) n=$${line%%=*}; v=$$(printf '%s' "$$line" | cut -s -d= -f2-); export "$$n=$$v" ;; esac; done < $(ENV_FILE); fi
 
+# REPLACE=1 forwards --replace to build.sh and register.sh from the guest target: build.sh
+# destroys a live guest once the replacement image is proven, register.sh then repoints it.
+# Exported so the recipe reads it from the environment instead of embedding the value in shell quoting.
+REPLACE ?=
+export REPLACE
+
 .PHONY: venv check test test-live lint format openapi guest sync update doctor doctor-local deploy compose image up down ps logs blocklist
 
 # Wipe first: a reused venv keeps whatever satisfies the ranges, so a pyproject edit would
@@ -65,9 +71,12 @@ doctor-local: venv
 
 guest:
 	@if [ "$$(id -u)" != 0 ]; then echo "needs root: sudo make guest (it builds a disk image and defines the domain)" >&2; exit 2; fi
-	./deploy/guest/build.sh
-	./deploy/guest/register.sh
-	@echo "then: ./deploy/guest/local-loop.sh   # closes the loop against the booted guest" >&2
+	@replace_flag=""; case "$$(printf '%s' "$${REPLACE:-}" | tr '[:upper:]' '[:lower:]')" in \
+	    ""|0|no|false|off) ;; \
+	    1|yes|true|on) replace_flag=--replace ;; \
+	    *) echo "unknown REPLACE value: '$${REPLACE:-}' (use 1/yes/true/on, or 0/no/false/off)" >&2; exit 2 ;; \
+	  esac; \
+	  ./deploy/guest/build.sh $$replace_flag && ./deploy/guest/register.sh $$replace_flag && echo "then: ./deploy/guest/local-loop.sh   # closes the loop against the booted guest" >&2
 
 sync:
 	$(ENV_LOAD); ./deploy/sync.sh $(if $(DRY),--dry-run,)

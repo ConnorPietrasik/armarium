@@ -12,11 +12,17 @@ for tool in qemu-img rsync curl losetup mkfs.ext4 blkid chroot tar zstd; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
 done
 
-case "${1:-}" in
-  "") ;;
-  --dev) DEV=1 ;;
-  *) echo "usage: build.sh [--dev] — --dev sizes the guest to this host instead of pins.json" >&2; exit 2 ;;
-esac
+DEV=0
+REPLACE=0
+for arg in "$@"; do
+  case "$arg" in
+    --dev) DEV=1 ;;
+    --replace) REPLACE=1 ;;
+    *) echo "usage: build.sh [--dev] [--replace] — --dev sizes the guest to this host instead of pins.json;" >&2
+       echo "       --replace destroys a live guest once the replacement image is proven, so a same-day" >&2
+       echo "       rebuild over the file it is running from can finish without a shut-off first" >&2; exit 2 ;;
+  esac
+done
 
 json() { python3 -c "import json,sys; d=json.load(open('$PINS')); print(d$1)"; }
 BASE_URL="$(json "['arch_bootstrap']['url']")"
@@ -478,9 +484,17 @@ if losetup_attached "$WORK/root.raw"; then
 fi
 BUILD_DATE="$(date -u +%Y%m%d)"
 IMAGE="armarium-guest-$VERSION-$BUILD_DATE.qcow2"
+# A same-day rebuild writes over the file a live guest may be running from. Without --replace
+# that is a refusal; with it, the guest is destroyed only once the new image is proven below,
+# so a failed build never takes a working guest down for nothing.
+LIVE_GUEST=0
 if [[ -f $IMAGES/$IMAGE ]] && virsh dominfo armarium-guest >/dev/null 2>&1 \
    && [[ "$(virsh domstate armarium-guest 2>/dev/null)" != "shut off" ]]; then
+  LIVE_GUEST=1
+fi
+if [[ $LIVE_GUEST == 1 && $REPLACE != 1 ]]; then
   echo "FATAL: $IMAGE already exists and armarium-guest is not shut off — the convert would replace the disk under a live VM" >&2
+  echo "       (rebuild with --replace, or shut the guest off first)" >&2
   exit 1
 fi
 qemu-img convert -f raw -O qcow2 -c "$WORK/root.raw" "$IMAGES/$IMAGE.part"
@@ -502,6 +516,18 @@ if [[ $IMAGE_UUID != "$ROOT_UUID" ]]; then
   exit 1
 fi
 echo "    image root proven: $IMAGE_UUID"
+if [[ $LIVE_GUEST == 1 ]]; then
+  # Only --replace reaches here with a live guest: the new image is proven, so take the old
+  # guest down now rather than let the mv below replace the disk under it.
+  if [[ "$(virsh domstate armarium-guest 2>/dev/null)" == "pmsuspended" ]]; then virsh dompmwakeup armarium-guest || true; fi
+  if ! virsh destroy armarium-guest; then
+    now="$(virsh domstate armarium-guest 2>/dev/null || echo unknown)"
+    case "$now" in
+      "shut off"|"crashed") echo "    destroy reported failure, but armarium-guest is $now: swapping the image in anyway" ;;
+      *) echo "FATAL: destroy failed and armarium-guest is still $now — leaving the old image in place" >&2; rm -f "$IMAGES/$IMAGE.part"; exit 1 ;;
+    esac
+  fi
+fi
 mv "$IMAGES/$IMAGE.part" "$IMAGES/$IMAGE"
 LIBVIRT_GROUP="$(awk -F'"' '/^group[[:space:]]*=/ {print $2}' /etc/libvirt/qemu.conf 2>/dev/null || true)"
 getent group "${LIBVIRT_GROUP:-none}" >/dev/null || LIBVIRT_GROUP=libvirt-qemu

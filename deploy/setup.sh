@@ -418,7 +418,9 @@ if command -v virsh >/dev/null; then
     need_root "image build and domain definition"
     if [ "$DRY" = "1" ]; then echo "  would: build the guest image (long; root + network)"; else
       run "$REPO_DEPLOY/guest/build.sh"
-      run "$REPO_DEPLOY/guest/register.sh" || echo "  the domain was not moved onto the image just built: do what register.sh printed"
+      # </dev/null: register.sh prompts on a terminal, and setup is not the place to destroy a
+      # running guest — with no terminal it refuses and prints the recipe, as before.
+      run "$REPO_DEPLOY/guest/register.sh" </dev/null || echo "  the domain was not moved onto the image just built: do what register.sh printed"
     fi
   else
     echo "  --no-image: the guest image was not rebuilt or defined. Build and define it before the app can scrape anything."

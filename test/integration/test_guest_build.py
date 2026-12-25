@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -245,3 +246,171 @@ def test_the_build_never_records_the_build_hosts_own_package_list():
     shell = outside("CHROOT", BUILD.read_text(encoding="utf-8"))
     assert "pacman -Qq" not in shell, "build.sh reads the host's package list somewhere"
     assert "pacman -Qq" in "\n".join(heredocs("CHROOT")), "the chroot no longer records what it installed"
+
+
+# ── the same-day swap: a live guest is destroyed only once the replacement is proven ──
+
+SWAP_START = 'BUILD_DATE="$(date -u +%Y%m%d)"'
+SWAP_END = 'mv "$IMAGES/$IMAGE.part" "$IMAGES/$IMAGE"'
+
+
+def swap_segment() -> str:
+    """build.sh from the live-guest check to the swap-in, lifted verbatim."""
+    text = BUILD.read_text(encoding="utf-8")
+    start = text.index(SWAP_START)
+    return text[start : text.index(SWAP_END, start) + len(SWAP_END)]
+
+
+def run_swap(
+    tmp_path: Path, *, existing: bool, state: str, replace: bool, fail_destroy: bool = False, state_after_destroy: str | None = None
+):
+    """The swap segment against stub virsh/qemu-img/blkid/date, one combined call log."""
+    version = json.loads(PINS.read_text(encoding="utf-8"))["image_version"]
+    images = tmp_path / "images"
+    images.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    image_name = f"armarium-guest-{version}-20261207.qcow2"
+    if existing:
+        (images / image_name).write_text("old image\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    call_log = tmp_path / "calls.log"
+    marker = tmp_path / "virsh.destroyed"
+    stubs = {
+        # A fixed build date, so the image name the segment computes is the one set up here.
+        "date": '#!/usr/bin/env bash\nif [ "$*" = "-u +%Y%m%d" ]; then echo 20261207; else exec /usr/bin/date "$@"; fi\n',
+        "virsh": (
+            "#!/usr/bin/env bash\n"
+            'printf \'virsh %s\\n\' "$*" >> "$CALL_LOG"\n'
+            'case "${1:-}" in\n'
+            '  dominfo) [ "$VIRSH_DEFINED" = 1 ] || exit 1 ;;\n'
+            "  domstate)\n"
+            '    [ "$VIRSH_DEFINED" = 1 ] || exit 1\n'
+            '    if [ -n "$VIRSH_STATE_AFTER_DESTROY" ] && [ -f "$VIRSH_MARKER" ]; then echo "$VIRSH_STATE_AFTER_DESTROY"; else echo "$VIRSH_STATE"; fi\n'
+            "    ;;\n"
+            '  destroy) touch "$VIRSH_MARKER"; [ "$VIRSH_FAIL_DESTROY" = 1 ] && exit 1 || true ;;\n'
+            "esac\n"
+        ),
+        "qemu-img": '#!/usr/bin/env bash\nprintf \'qemu-img %s\\n\' "$*" >> "$CALL_LOG"\nlast="${@: -1}"\nprintf \'image\\n\' > "$last"\n',
+        "blkid": '#!/usr/bin/env bash\necho "$ROOT_UUID"\n',
+    }
+    for name, body in stubs.items():
+        script = bin_dir / name
+        script.write_text(body, encoding="utf-8")
+        script.chmod(0o755)
+    script = tmp_path / "swap.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f"IMAGES={images}\nWORK={work}\nROOT_UUID=root-uuid\nVERSION={version}\nREPLACE={1 if replace else 0}\n"
+        + swap_segment()
+        + '\necho "swapped: $IMAGE"\n',
+        encoding="utf-8",
+    )
+    out = subprocess.run(
+        ["bash", str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CALL_LOG": str(call_log),
+            "VIRSH_MARKER": str(marker),
+            "VIRSH_DEFINED": "1",
+            "VIRSH_STATE": state,
+            "VIRSH_STATE_AFTER_DESTROY": state_after_destroy or "",
+            "VIRSH_FAIL_DESTROY": "1" if fail_destroy else "0",
+            "ROOT_UUID": "root-uuid",
+        },
+    )
+    calls = call_log.read_text(encoding="utf-8").splitlines() if call_log.is_file() else []
+    return out, images, image_name, calls
+
+
+def test_swap_refuses_a_live_guest_without_replace(tmp_path):
+    out, images, name, calls = run_swap(tmp_path, existing=True, state="running", replace=False)
+    assert out.returncode == 1 and "FATAL" in out.stderr and "not shut off" in out.stderr, out.stderr
+    assert not any(c.startswith("qemu-img") for c in calls), calls  # refused before any convert
+    assert not any(" destroy " in f" {c} " for c in calls), calls
+    assert (images / name).read_text(encoding="utf-8") == "old image\n"
+
+
+def test_swap_destroys_a_live_guest_only_after_the_new_image_is_proven(tmp_path):
+    out, images, name, calls = run_swap(tmp_path, existing=True, state="running", replace=True)
+    assert out.returncode == 0, out.stderr
+    assert "swapped:" in out.stdout, out.stdout
+    converts = [i for i, c in enumerate(calls) if c.startswith("qemu-img")]
+    assert len(converts) == 2 and calls[converts[0]].endswith(".part") and "image-proof.raw" in calls[converts[1]], calls
+    destroy = next(i for i, c in enumerate(calls) if " destroy " in f" {c} ")
+    assert destroy > converts[1], calls  # proof first, then the guest comes down, then the mv
+    assert (images / name).read_text(encoding="utf-8") == "image\n"
+    assert not (images / f"{name}.part").exists()
+
+
+def test_swap_wakes_a_pmsuspended_guest_before_destroying_it(tmp_path):
+    out, _, _, calls = run_swap(tmp_path, existing=True, state="pmsuspended", replace=True)
+    assert out.returncode == 0, out.stderr
+    assert next(i for i, c in enumerate(calls) if " dompmwakeup " in f" {c} ") < next(
+        i for i, c in enumerate(calls) if " destroy " in f" {c} "
+    ), calls
+
+
+def test_swap_keeps_the_old_image_when_destroy_fails_and_the_guest_is_still_up(tmp_path):
+    out, images, name, calls = run_swap(tmp_path, existing=True, state="running", replace=True, fail_destroy=True)
+    assert out.returncode == 1 and "destroy failed" in out.stderr, out.stderr
+    assert any(" destroy " in f" {c} " for c in calls), calls
+    assert (images / name).read_text(encoding="utf-8") == "old image\n"  # the mv never happened
+    assert not (images / f"{name}.part").exists()
+
+
+def test_swap_proceeds_when_destroy_fails_but_the_guest_is_now_shut_off(tmp_path):
+    out, images, name, _ = run_swap(
+        tmp_path, existing=True, state="running", replace=True, fail_destroy=True, state_after_destroy="shut off"
+    )
+    assert out.returncode == 0, out.stderr
+    assert (images / name).read_text(encoding="utf-8") == "image\n"
+
+
+def test_swap_does_not_destroy_when_there_is_no_image_to_overwrite(tmp_path):
+    # A new-day image name: register.sh owns the destroy, the build must not take the guest down early.
+    out, images, name, calls = run_swap(tmp_path, existing=False, state="running", replace=True)
+    assert out.returncode == 0, out.stderr
+    assert not any(" destroy " in f" {c} " for c in calls), calls
+    assert (images / name).exists()
+
+
+def test_swap_leaves_a_shut_off_guest_alone_without_replace(tmp_path):
+    out, _, _, calls = run_swap(tmp_path, existing=True, state="shut off", replace=False)
+    assert out.returncode == 0, out.stderr
+    assert not any(" destroy " in f" {c} " for c in calls), calls
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="as root the build would really start; the root gate is the stop")
+def run_build_args(tmp_path: Path, *args: str) -> subprocess.CompletedProcess:
+    """build.sh with every tool stubbed, so argument parsing is reached without a real build."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in BUILD_TOOLS:
+        if tool == "python3":
+            continue
+        script = bin_dir / tool
+        script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        script.chmod(0o755)
+    return subprocess.run(
+        ["bash", str(BUILD), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "ARMARIUM_ENV_FILE": str(build_env(tmp_path)), "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+
+
+def test_build_accepts_replace_and_dev_together(tmp_path):
+    out = run_build_args(tmp_path, "--replace", "--dev")
+    assert "usage" not in out.stderr and "run as root" in out.stderr, out.stderr
+
+
+def test_build_rejects_an_unknown_argument(tmp_path):
+    out = run_build_args(tmp_path, "--replase")
+    assert out.returncode == 2 and "usage" in out.stderr, out.stderr
