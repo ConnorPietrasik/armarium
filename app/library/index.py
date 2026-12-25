@@ -138,7 +138,7 @@ def get(db, novel_id: int, slug: str):
 def sync(db, novel_id: int, entry: Entry, *, digest: str = "", path: str | Path = "") -> None:
     """One file, one row. The file is the truth; this row is how a chapter finds it."""
     aliases = ",".join(entry.aliases)
-    db.conn.execute(
+    db.write(
         "insert into library_index(novel_id, term, target, kind, literal, aliases_json, slug, gender,"
         " role, locked, first_seen, last_seen, mentions, sha256, path, updated_at)"
         " values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -168,27 +168,22 @@ def sync(db, novel_id: int, entry: Entry, *, digest: str = "", path: str | Path 
             _now(),
         ),
     )
-    db.conn.commit()
 
 
 def drop(db, novel_id: int, term: str) -> None:
-    db.conn.execute("delete from library_index where novel_id = ? and term = ?", (novel_id, term))
-    db.conn.commit()
+    db.write("delete from library_index where novel_id = ? and term = ?", (novel_id, term))
 
 
 def bump(db, novel_id: int, text: str, chapter_number: int) -> list[str]:
     """Record that this chapter named people. Counters move here, never into a locked file."""
-    touched: list[str] = []
-    for row in occurring(db, novel_id, text):
-        db.conn.execute(
-            "update library_index set mentions = mentions + ?, last_seen = ?,"
-            " first_seen = coalesce(first_seen, ?), updated_at = ?"
-            " where novel_id = ? and term = ?",
-            (row["count"], chapter_number, chapter_number, _now(), novel_id, row["term"]),
-        )
-        touched.append(str(row["term"]))
-    db.conn.commit()
-    return touched
+    hits = occurring(db, novel_id, text)
+    db.write_many(
+        "update library_index set mentions = mentions + ?, last_seen = ?,"
+        " first_seen = coalesce(first_seen, ?), updated_at = ?"
+        " where novel_id = ? and term = ?",
+        [(row["count"], chapter_number, chapter_number, _now(), novel_id, row["term"]) for row in hits],
+    )
+    return [str(row["term"]) for row in hits]
 
 
 def rebuild(db, novel_id: int, lib) -> dict:

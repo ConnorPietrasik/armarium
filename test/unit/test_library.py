@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from app.db import DB
@@ -526,3 +529,48 @@ def test_a_kind_is_coerced_to_lower_case_not_rejected():
     assert entries.from_text("---\nterm: 青云宗\nkind: Org\n---\n").kind == "org"
     with pytest.raises(EntryError):
         Entry(term="色厉内荏", kind="Term")
+
+
+# --- one connection, many threads ---------------------------------------------
+
+
+def test_a_library_write_waits_for_an_open_transaction_and_does_not_commit_it(db, novel):
+    """The UI process shares one connection, and a sqlite transaction belongs to the
+    connection, not the thread: a bare execute+commit here would commit whatever
+    transaction is open — the retranslate act's wipe, half-applied — and the owner's own
+    COMMIT would then fail. `sync` goes through `db.write`, so it waits for the hold
+    instead, and the act commits whole."""
+    started = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    def owner():
+        try:
+            with db.write_transaction():
+                db.write("update novels set state = 'paused' where id = ?", (novel,))
+                started.set()
+                release.wait(10)
+        except BaseException as e:
+            errors.append(e)
+
+    def writer():
+        try:
+            started.wait(10)
+            lib_index.sync(db, novel, Entry(term="明野", kind="person", target="Ming Ye"))
+        except BaseException as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=owner), threading.Thread(target=writer)]
+    for t in threads:
+        t.start()
+    assert started.wait(10)
+    time.sleep(0.25)
+    # The writer is blocked on the connection lock while the act holds its transaction:
+    # none of it is visible, and none of the act is committed behind its back.
+    assert db.conn.execute("select count(*) from library_index where novel_id = ?", (novel,)).fetchone()[0] == 0
+    release.set()
+    for t in threads:
+        t.join(10)
+    assert not errors
+    assert db.conn.execute("select state from novels where id = ?", (novel,)).fetchone()["state"] == "paused"
+    assert db.conn.execute("select count(*) from library_index where novel_id = ?", (novel,)).fetchone()[0] == 1
