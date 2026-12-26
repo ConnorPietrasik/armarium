@@ -226,7 +226,10 @@ The job directory for one chapter:
 * fixer: edit `draft.md` in place (the `edit` tool, not `write`).
 * librarian: write changed copies under `out/library/`, keeping the
   same relative paths. `style.md` and `open-questions.md` are
-  append-only.
+  append-only. The job ships its cards under `library/cast/`, so a run
+  that mirrors that back writes `out/library/library/cast/x.md`;
+  `Library.resolve` takes the one extra `library/` off rather than
+  refusing a card the agent meant to write.
 
 ## Deterministic post-checks
 

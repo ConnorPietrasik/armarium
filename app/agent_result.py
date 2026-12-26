@@ -350,6 +350,9 @@ def _store_library(
         except LibraryPath as e:
             refused.append(f"{rel}: {e}")
             continue
+        # `resolve` takes the job's `library/` prefix off; judge the file by where it landed,
+        # not by the doubled name a run that mirrored its input wrote.
+        inside = lib.relative(target)
         if inside in (LAYOUT_STYLE, LAYOUT_QUESTIONS):
             added = _append_new_lines(target, text, note=f"from the librarian, chapter {chapter['number']}")
             applied.append(f"{inside} (+{added} line(s))")
@@ -624,7 +627,7 @@ def _library_drift(store: Store, db: DB, novel_id: int | None, job) -> list[str]
         if not name.startswith(translate_contract.CAST_DIR):
             continue
         try:
-            if library.text_of(name[len("library/") :]) != shown:
+            if library.text_of(name) != shown:
                 moved.append(name)
         except OSError as e:
             moved.append(f"{name} ({type(e).__name__})")

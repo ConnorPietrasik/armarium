@@ -11,6 +11,10 @@ from app.library.entries import read as read_entry
 CAST = "cast"
 STYLE = "style.md"
 QUESTIONS = "open-questions.md"
+#: The directory a job ships the cards it was shown under (`library/cast/`), which is why a run that
+#: mirrors its input back names them `library/cast/x.md`. One level of it is the job's, not the
+#: library's, so `resolve` takes it off rather than refusing a card the agent meant to write.
+JOB_DIR = "library"
 
 STYLE_SEED = """# Style
 
@@ -135,6 +139,8 @@ class Library:
         given = Path(raw)
         if given.is_absolute() or ".." in given.parts:
             raise LibraryPath(f"'{raw}': must be a relative path inside the novel's library")
+        if given.parts[:1] == (JOB_DIR,):
+            given = Path(*given.parts[1:])
         target = (self.root / given).resolve()
         root = self.root.resolve()
         if root not in target.parents and target != root:

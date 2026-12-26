@@ -232,6 +232,28 @@ def test_the_library_refuses_to_be_anywhere_else(lib):
             lib.resolve(bad)
 
 
+def test_a_card_a_job_shows_under_its_own_directory_is_the_same_card(lib):
+    """A job ships the cards it was shown under `library/cast/`, so a run that keeps "the same
+    relative paths" names them `library/cast/x.md`. That one level is the job's, not the library's."""
+    assert lib.resolve("library/cast/西稚.md") == lib.resolve("cast/西稚.md")
+    assert lib.resolve("library/style.md") == lib.resolve("style.md")
+    assert lib.resolve("library/open-questions.md") == lib.resolve("open-questions.md")
+
+    lib.write_text("library/cast/西稚.md", "---\nterm: 西稚\n---\n\n## who\nA roommate.\n")
+    assert lib.text_of("cast/西稚.md").startswith("---")
+    assert not (lib.root / "library").exists(), "the doubled path became a directory of its own"
+
+    for bad in (
+        "library/library/cast/西稚.md",
+        "library/cast/deep/nested.md",
+        "library/secrets.env",
+        "library",
+        "library/cast/../../style.md",
+    ):
+        with pytest.raises(LibraryPath):
+            lib.resolve(bad)
+
+
 def test_a_symlink_out_of_the_library_is_refused(lib, tmp_path):
     outside = tmp_path / "outside.md"
     outside.write_text("---\nterm: X\n---\n", encoding="utf-8")

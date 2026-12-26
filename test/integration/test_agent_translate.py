@@ -1306,6 +1306,42 @@ def test_a_final_chapter_sends_its_names_to_the_librarian_and_the_edit_lands(age
     assert any("librarian: 1 file(s) applied, 0 refused" in m for m in events), events
 
 
+def test_a_librarian_that_mirrors_the_directory_its_job_came_in_still_lands(agents):
+    """The job ships the touched cards under `library/cast/` and the brief says to keep the same
+    relative paths, so a run can answer `out/library/library/cast/x.md`. That is the card it meant.
+    The same doubling on the append-only files is the same intent, not a cast entry."""
+    _good(agents, "translator")
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register ¶2: plain enough\n"}, role="reviewer"))
+    lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
+    agents["vm"].pi_script.update(
+        _script(
+            {
+                "out/library/library/cast/明野.md": MINGYE.replace(
+                    "Standing outside the gate, not going up.", "A disciple of Qingyun Sect."
+                ),
+                "out/library/library/style.md": (lib.root / "style.md").read_text(encoding="utf-8")
+                + "\n- Mirrored sect names are translated, not transliterated.\n",
+                "out/library/library/open-questions.md": "# Open questions\n\n- Is the mirrored sword a technique or an item?\n",
+            },
+            role="librarian",
+        )
+    )
+
+    _run(agents, passes=3)
+
+    hero = (lib.cast_dir / "明野.md").read_text(encoding="utf-8")
+    assert "A disciple of Qingyun Sect." in hero, hero
+    style = (lib.root / "style.md").read_text(encoding="utf-8")
+    assert "Mirrored sect names are translated" in style, style
+    assert "Keep the narrator's register" in style, "a mirrored style.md replaced the operator's card"
+    questions = (lib.root / "open-questions.md").read_text(encoding="utf-8")
+    assert "Is the mirrored sword a technique or an item?" in questions, questions
+    assert "Things the system cannot decide" in questions, "a mirrored open-questions.md replaced what was there"
+    assert not (lib.root / "library").exists(), "the doubled path became a directory inside the library"
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
+    assert any("librarian: 3 file(s) applied, 0 refused" in m for m in events), events
+
+
 def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a_question(
     agents,
 ):
