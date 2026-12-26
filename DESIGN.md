@@ -384,9 +384,11 @@ because a request that omits it gets the server's tiny default).
 
 Deterministic checks run before the reviewer: paragraph count against
 the source, residual CJK outside kept spans, draft length ratio,
-decided-spelling presence, leaked prompt markers. A draft refused only
-for untranslated text or spelling goes straight to the fixer as
-checker findings; a shape refusal re-dispatches the translator.
+leaked prompt markers. A draft refused only for untranslated text goes
+straight to the fixer as checker findings; a shape refusal
+re-dispatches the translator. Names are not checked here at all —
+whether one appears, and whether it appears spelled the way the library
+decided, is the reviewer's.
 
 ## Name semantics (the library)
 

@@ -712,8 +712,8 @@ async function reader(chapterId) {
       h("h2", { style: "margin-top:0" }, `findings (${(c.findings || []).length})`),
       (c.findings || []).length
         ? h("ol", {}, c.findings.map((f) => h("li", {},
-            h("div", { class: `kind ${f.status === "open" ? "err" : "muted"}` }, `${f.severity} ${f.kind} · ${f.status}`),
-            f.detail, f.span ? h("div", { class: "muted small" }, `“${f.span}”`) : null)))
+            h("div", { class: `kind ${f.resolved ? "muted" : "err"}` }, `${f.severity} ${f.kind} · ${f.resolved ? "resolved" : "open"}`),
+            f.detail)))
         : h("span", { class: "muted" }, "the reviewer left nothing open")),
 
     h("div", { class: "panel" },

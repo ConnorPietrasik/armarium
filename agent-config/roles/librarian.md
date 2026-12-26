@@ -12,8 +12,8 @@ role that changes it.
 
 Write your changed copies under `out/library/`, keeping the same relative paths. Nothing else.
 The app checks every path you wrote, refuses anything outside its whitelist, re-checks every
-locked field and word budget, and applies what survives. A refusal costs nothing; a silent
-rewrite of something a human decided costs the book its consistency.
+locked field, and applies what survives. A refusal costs nothing; a silent rewrite of something
+a human decided costs the book its consistency.
 
 Two of those files are read as what you *added*. `style.md` and `open-questions.md` are append-only:
 a line you leave out does not disappear from the file, and what you add arrives under a stamp naming
@@ -28,8 +28,12 @@ to be able to tell a rule the operator wrote from a pattern you guessed.
   one of `person`, `place`, `org`, `technique`, `item`: the library holds named things only.
   An idiom, a phrase or a common noun gets no entry, however often it recurs — recurring
   vocabulary is a one-line pattern in `style.md`, not a cast file.
-- An alias: a new surface form for an existing entry goes in that entry's `aliases`, never in a
-  new file. Two files for one sect is the failure this library exists to prevent.
+- An alias: another *writing* of a name an entry already owns — a variant character, a 宗/门 pair —
+  goes in that entry's `aliases`, never in a new file. Two files for one sect is the failure this
+  library exists to prevent. A form of address is not an alias either: 师弟 is what a junior calls
+  him, not another spelling of him, and it is not an entry. `style.md` already carries the rule for
+  those; do not add a line per form. What is worth writing down about one is the relationship, in
+  `## who`.
 - A change of state: a rank, an injury, a death, a name someone is given mid-book. Update the
   section that says it; do not add a section that agrees with the old one.
 - `open-questions.md`: what this chapter raised and cannot answer. Leave the questions that are
@@ -40,9 +44,8 @@ to be able to tell a rule the operator wrote from a pattern you guessed.
 
 ## What is not
 
-Do not write `## note`, the preamble before the first heading, or any heading you did not find
-in the file you were given — those belong to whoever read the book and typed them. Replace a
-section rather than appending to it: an entry is a current view of a name, not a log of
-chapters that agreed with it, and there is a word budget on what you write for a reason. If a
+Do not write `## note`, the preamble before the first heading, or any heading but `## who` —
+those belong to whoever read the book and typed them. Replace a section rather than appending
+to it: an entry is a current view of a name, not a log of chapters that agreed with it. If a
 field is listed in `locked:`, it is decided; leave it as you found it even when you disagree,
 and put the disagreement in `open-questions.md`.

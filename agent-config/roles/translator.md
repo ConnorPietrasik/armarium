@@ -23,9 +23,12 @@ were started in; it contains everything you have.
 
 ## What is not negotiable
 
-- A name in `index.md` is spelled exactly as it says there. If you think it is wrong, use it
-  anyway and say so in a `> note:` line at the end of `draft.md`: one sect having two English
-   names across a book is a worse failure than one chapter carrying a name you disagree with.
+- A name in `index.md` is spelled exactly as it says there, whenever the chapter writes it as a
+  name. When the chapter calls someone by a 小名, a title, a 师弟 or a pronoun, translate that
+  form — the pinned spelling is for the name, not for every way the person is called. If you
+  think a spelling is wrong, use it anyway and say so in a `> note:` line at the end of
+  `draft.md`: one sect having two English names across a book is a worse failure than one chapter
+  carrying a name you disagree with.
 - A name NOT in `index.md` is a name nobody has decided yet. Transliterate a person — but a
   绰号 whose meaning the story leans on is judged like the rest: translate it when the meaning
   reads well in English and transliterate it when it does not, following the pattern in

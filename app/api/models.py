@@ -623,7 +623,7 @@ class CastLibrary(Payload):
     kinds: list[str]
     #: what `locked` may name
     lockable: list[str]
-    #: the sections an agent writes (who|voice|ties)
+    #: the sections an agent writes (who)
     agent_slots: list[str]
     slot_words: int
     entries: list[CastRow]

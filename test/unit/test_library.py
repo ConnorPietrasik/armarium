@@ -215,7 +215,6 @@ def test_rebuild_is_the_files_talking(lib, db, novel):
 
 def test_the_library_refuses_to_be_anywhere_else(lib):
     assert lib.resolve("cast/西稚.md").name == "西稚.md"
-    assert lib.resolve("synopsis/0002.md").name == "0002.md"
     assert lib.resolve("style.md").name == "style.md"
     assert lib.resolve("open-questions.md").name == "open-questions.md"
 
@@ -224,6 +223,7 @@ def test_the_library_refuses_to_be_anywhere_else(lib):
         "/etc/passwd",
         "cast/../style.md",
         "cast/deep/nested.md",
+        "synopsis/0002.md",
         "synopsis/notes.md",
         "secrets.env",
         "",
@@ -241,9 +241,9 @@ def test_a_symlink_out_of_the_library_is_refused(lib, tmp_path):
 
 
 def test_writing_through_the_library_is_atomic(lib):
-    lib.write_text("synopsis/0001.md", "Chapter 1 ends with the cat on the wall.\n")
-    assert lib.text_of("synopsis/0001.md").startswith("Chapter 1")
-    assert not list(lib.synopsis_dir.glob("*.tmp")), "a temp file left behind means a crash mid-write"
+    lib.write_text("cast/西稚.md", "---\nterm: 西稚\n---\n\n## who\nA roommate.\n")
+    assert lib.text_of("cast/西稚.md").startswith("---")
+    assert not list(lib.cast_dir.glob("*.tmp")), "a temp file left behind means a crash mid-write"
 
 
 # --- the files are the only place a name lives --------------------------------
@@ -396,9 +396,9 @@ def test_sections_replace_and_do_not_append(lib):
     assert merged.slot("who").startswith("Roommate of 明野")
     assert merged.body.count("Roommate") == 1, "the old sentence is gone, not stacked under the new one"
 
-    patch(path, slots={"ties": "Called 妹妹 in ch 1 — an address, not a stated age."})
+    patch(path, force=True, slots={"note": "Called 妹妹 in ch 1 — an address, not a stated age."})
     fresh = read(path)[0]
-    assert fresh.slot("ties").startswith("Called 妹妹") and fresh.slot("who")
+    assert fresh.slot("note").startswith("Called 妹妹") and fresh.slot("who")
     assert fresh.body.count("## who") == 1, "sections keep their order and their single heading"
 
 
@@ -406,7 +406,7 @@ def test_a_note_the_preamble_and_an_unknown_heading_are_a_humans(lib):
     body = "Written by hand.\n\n## habits\nTall, quiet.\n\n## note\nShe/her from ch 4 evidence."
     entry = cast(lib, term="西稚", kind="person", target="Xi Zhi", body=body)
     path = lib.entry_path(entry.slug)
-    for name in ("note", "habits", "preamble"):
+    for name in ("note", "habits", "preamble", "voice", "ties"):
         with pytest.raises(EntryError, match="not yours to write"):
             patch(path, slots={name: "agent was here"})
     with pytest.raises(EntryError, match="not yours to write"):

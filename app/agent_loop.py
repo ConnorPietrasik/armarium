@@ -8,8 +8,6 @@ from app.library import index as library_index
 from app.store import Store
 from app.translate_contract import Contract, Job
 
-PREVIOUS_CHAPTERS = 2
-
 
 def build_job(
     db: DB,
@@ -35,7 +33,7 @@ def build_job(
     library.ensure()
     _library_ready(db, library, int(novel_id), int(chapter_id))
     rows = [dict(r) for r in library_index.occurring(db, novel_id, source)]
-    prev = _previous(db, store, novel_id, chapter_id)
+    prev = _previous(db, store, novel_id, chapter_id) if role in translate_contract.PREVIOUS_ROLES else []
 
     draft = ""
     findings = ""
@@ -86,6 +84,9 @@ def _library_ready(db: DB, library, novel_id: int, chapter_id: int) -> None:
 
 
 def _previous(db: DB, store: Store, novel_id: int, chapter_id: int) -> list[str]:
+    """The last chapters' English, newest first: `prev-1` is the chapter immediately before this one.
+
+    Only the English: `prev-*` is how a term was rendered last time."""
     out: list[str] = []
     chapter = repo.get_chapter(db, chapter_id)
     for row in repo.chapters_in_order(db, novel_id, states=("final", "stalled", "candidate")):
@@ -93,11 +94,10 @@ def _previous(db: DB, store: Store, novel_id: int, chapter_id: int) -> list[str]
             continue
         if row["number"] >= chapter["number"]:
             break
-        prev_src = store.text_of(_extract_path(db, row))
         prev_tgt = store.text_of(_translation_path(db, row))
-        if prev_src and prev_tgt:
-            out.append(f"{prev_src}\n\n---\n\n{prev_tgt}\n")
-    return out[-PREVIOUS_CHAPTERS:]
+        if prev_tgt:
+            out.append(prev_tgt.rstrip("\n") + "\n")
+    return out[-max(translate_contract.PREVIOUS_ROLES.values()) :][::-1]
 
 
 def _open_findings(db: DB, translation_id: int) -> str:
@@ -141,13 +141,6 @@ def _task_note(role: str, novel, chapter, db: DB) -> str:
             "chapter uses and `library/cast/` holds the files."
         )
     return "\n".join(lines)
-
-
-def _extract_path(db: DB, chapter) -> str | None:
-    if not chapter["current_revision"]:
-        return None
-    rev = repo.get_revision(db, int(chapter["current_revision"]))
-    return rev["extracted_text_path"] if rev else None
 
 
 def _translation_path(db: DB, chapter) -> str | None:

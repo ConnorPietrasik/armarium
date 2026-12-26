@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
+import re
 
 import pytest
 
@@ -14,6 +16,7 @@ from app.translate_contract import (
     CAST_DIR,
     DEFAULT_TIMEOUT_S,
     PI_TOOLS,
+    PREVIOUS_ROLES,
     ROLE_OUTPUTS,
     Contract,
     Job,
@@ -251,19 +254,50 @@ def test_a_leaked_fence_is_stripped_and_a_stray_marker_is_refused(tmp_path):
     assert "marker" in [p["kind"] for p in stray.problems]
 
 
-def test_a_case_only_difference_is_not_a_second_spelling(tmp_path):
-    """What the spelling check is for is a *different name*, not a different capital."""
-    result = read_back(_job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "qingyun sect"})}, source=SOURCE)
-    assert "spelling" not in [p["kind"] for p in result.problems], result.problems
+def _ji(tmp_path) -> tuple[int, object]:
+    """A novel whose library knows one man, written two ways in the source."""
+    db = _db(tmp_path)
+    novel_id = create_novel(db, "http://pilot.test/read/9/", title="测试书", adapter_id="shape_a")
+    lib = for_novel(_Cfg(tmp_path / "library"), novel_id, title="测试书")
+    lib.ensure()
+    text = "---\nterm: 嵇无悔\nkind: person\ntarget: Ji Wuhui\ngender: male\naliases: 嵇無悔\n---\n\n## who\nA man.\n"
+    entry = from_text(text)
+    lib.write_text(f"cast/{entry.slug}.md", text)
+    sync(db, novel_id, entry, digest="", path=f"cast/{entry.slug}.md")
+    return novel_id, lib
 
 
-def test_a_locked_name_spelled_a_second_way_is_a_finding_the_fixer_clears(tmp_path):
-    """The failure the library exists to prevent, caught by a string comparison."""
-    result = read_back(_job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "Qing Yun Sect"})}, source=SOURCE)
-    assert "spelling" in [p["kind"] for p in result.problems]
-    assert "Qingyun Sect" in result.problems[0]["detail"]
-    other = read_back(_job(tmp_path), {"draft.md": _draft(**{"Qingyun Sect": "Blue Cloud Sect"})}, source=SOURCE)
-    assert "spelling" in [p["kind"] for p in other.problems]
+def test_a_person_the_chapter_reaches_only_by_an_alias_travels_their_card(tmp_path):
+    """An alias hit points at the canonical card. Nothing asks the draft to write the name."""
+    novel_id, lib = _ji(tmp_path)
+    source = "嵇無悔抬起头来，没有说话。"
+    job = assemble(db=_db(tmp_path), role="translator", novel_id=novel_id, chapter_id=1, source=source, style_text="", library=lib)
+    assert job.names == ("嵇无悔",), "the card still travels: it is the pointer, not the demand"
+    assert job.targets == {"嵇无悔": "Ji Wuhui"}
+
+
+def test_a_name_the_draft_never_writes_is_not_a_finding(tmp_path):
+    """Names are the reviewer's: `read_back` asks for none to appear and refuses no near-miss of one."""
+    novel_id, lib = _ji(tmp_path)
+    source = "嵇无悔站在那里，没有说话。"
+    job = assemble(db=_db(tmp_path), role="translator", novel_id=novel_id, chapter_id=1, source=source, style_text="", library=lib)
+    for draft in (
+        "The young sect leader stood there, saying nothing.\n",
+        "Ji Wuhue stood there, saying nothing.\n",
+        "Ming Yue stood there, saying nothing.\n",
+    ):
+        assert read_back(job, {"draft.md": draft}, source=source).ok, draft
+
+
+def test_a_chapter_that_reaches_no_name_ships_no_card(tmp_path):
+    """No name occurred, so no card travels and the index says the chapter has none."""
+    novel_id, lib = _ji(tmp_path)
+    source = "风很大，她什么也没有说。"
+    job = assemble(db=_db(tmp_path), role="translator", novel_id=novel_id, chapter_id=1, source=source, style_text="", library=lib)
+    assert job.names == () and job.targets == {}
+    assert not any(k.startswith(CAST_DIR) for k in job.files)
+    assert job.files["index.md"] == "(no names decided for this novel yet)"
+    assert "lists 0 name(s)" in job.files["brief.md"]
 
 
 def test_a_file_nobody_asked_for_is_ignored_not_stored(tmp_path):
@@ -348,9 +382,7 @@ def test_a_draft_with_the_names_right_and_the_chapter_missing_is_still_refused(t
         targets={"青云宗": "Qingyun Sect", "明野": "Ming Ye"},
     )
     back = read_back(job, {"draft.md": stub})
-    kinds = [p["kind"] for p in back.problems]
-    assert "short" in kinds, back.problems
-    assert "spelling" not in kinds, "the names are spelled right; the chapter is simply not there"
+    assert "short" in [p["kind"] for p in back.problems], back.problems
 
 
 def test_a_reviewer_job_sees_the_draft_and_a_fixer_sees_the_findings(tmp_path):
@@ -384,9 +416,6 @@ def test_a_reviewer_job_sees_the_draft_and_a_fixer_sees_the_findings(tmp_path):
 
 
 def test_the_role_briefs_and_the_contract_agree_about_the_directories():
-    import json
-    import re
-
     config = pathlib.Path(__file__).resolve().parents[2] / "agent-config"
     roles = json.loads((config / "roles.json").read_text())
     assert set(roles["roles"]) == set(ROLE_OUTPUTS), "a role on one side and not the other"
@@ -398,6 +427,42 @@ def test_the_role_briefs_and_the_contract_agree_about_the_directories():
             assert out in text, f"{name}'s brief never mentions {out}, which is all it may write"
         for tool in role["tools"]:
             assert tool in PI_TOOLS, f"{name} is granted {tool}, which pi 1.8.0 does not declare"
+
+
+def test_a_job_ships_no_file_its_brief_never_named(tmp_path):
+    """The directory is the brief. A file in it nobody was told about is read by nobody, or by accident."""
+    db = _db(tmp_path)
+    novel_id, lib = _novel(db, tmp_path)
+    config = pathlib.Path(__file__).resolve().parents[2] / "agent-config"
+    prev = ["The gate stood above the clouds.", "Ming Ye did not go up."]
+    for role in ("translator", "reviewer", "fixer", "librarian"):
+        how_many = PREVIOUS_ROLES.get(role, 0)
+        job = assemble(
+            db,
+            role=role,
+            novel_id=novel_id,
+            chapter_id=7,
+            source=SOURCE,
+            style_text="",
+            library=lib,
+            prev=prev,
+            draft=_draft(),
+            findings="- [blocking] wrong_gender \u00b63: he, not she",
+        )
+        text = (config / "roles" / f"{role}.md").read_text()
+        lines = [line for line in text.splitlines() if line.startswith("    ")]
+        named = {found for line in lines for found in re.findall(r"[\w.-]+\.md", line)}
+        shipped = {k for k in job.files if k not in ("brief.md", "job.json") and not k.startswith(CAST_DIR)}
+        assert shipped <= named, f"{role}'s job ships {sorted(shipped - named)}, which its brief never names"
+        outputs = {out for out in ROLE_OUTPUTS[role] if out.endswith(".md")}
+        assert named - outputs <= shipped, f"{role}'s brief names {sorted((named - outputs) - shipped)}, which its job does not ship"
+        assert any(k.startswith(CAST_DIR) for k in job.files), f"{role}'s job ships no cast card for a chapter that names two"
+        have = sorted(k for k in shipped if k.startswith("prev-"))
+        assert have == [f"prev-{n}.md" for n in range(1, how_many + 1)], (
+            f"{role}'s job ships {have}, but PREVIOUS_ROLES gives it {how_many}"
+        )
+        if any(k.startswith(CAST_DIR) for k in job.files):
+            assert any("library/" in line for line in lines), f"{role}'s job ships {CAST_DIR} and names no directory"
     translator = (config / "roles" / "translator.md").read_text()
     for named in re.findall(r"^\s{4,}(\S+\.md)", translator, re.M):
         if named.endswith(".md") and "*" not in named:

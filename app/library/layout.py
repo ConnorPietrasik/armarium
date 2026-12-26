@@ -9,7 +9,6 @@ from app.library.entries import Entry, slug_base
 from app.library.entries import read as read_entry
 
 CAST = "cast"
-SYNOPSIS = "synopsis"
 STYLE = "style.md"
 QUESTIONS = "open-questions.md"
 
@@ -83,10 +82,6 @@ class Library:
         return self.root / CAST
 
     @property
-    def synopsis_dir(self) -> Path:
-        return self.root / SYNOPSIS
-
-    @property
     def style_path(self) -> Path:
         return self.root / STYLE
 
@@ -102,7 +97,6 @@ class Library:
 
     def ensure(self) -> Path:
         self.cast_dir.mkdir(parents=True, exist_ok=True)
-        self.synopsis_dir.mkdir(parents=True, exist_ok=True)
         if not self.style_path.exists():
             self.style_path.write_text(STYLE_SEED, encoding="utf-8")
         if not self.questions_path.exists():
@@ -153,11 +147,7 @@ class Library:
             return target
         if relpath.startswith(f"{CAST}/") and target.suffix == ".md" and "/" not in relpath[len(CAST) + 1 :]:
             return target
-        if relpath.startswith(f"{SYNOPSIS}/") and target.suffix == ".md":
-            if target.stem.isdigit():
-                return target
-            raise LibraryPath(f"'{raw}': synopsis files are named by chapter number")
-        raise LibraryPath(f"'{raw}': not a file the agents write (allowed: {CAST}/*.md, {SYNOPSIS}/NNNN.md, {STYLE}, {QUESTIONS})")
+        raise LibraryPath(f"'{raw}': not a file the agents write (allowed: {CAST}/*.md, {STYLE}, {QUESTIONS})")
 
     def text_of(self, rel: str) -> str:
         return self.resolve(rel).read_text(encoding="utf-8")

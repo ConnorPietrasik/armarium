@@ -36,7 +36,7 @@ DEFAULT_LOCKED = ("gender", "target")
 
 GENDERS = ("male", "female", "neutral", "unknown")
 
-AGENT_SLOTS = ("who", "voice", "ties")
+AGENT_SLOTS = ("who",)
 HUMAN_SLOTS = ("note",)
 
 # Read by the UI to say a card is long, never enforced: an agent's write is not capped.

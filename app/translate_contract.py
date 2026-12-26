@@ -36,6 +36,10 @@ ROLE_OUTPUTS: dict[str, list[str]] = {
 
 ADAPTER_ROLES = ("adapter_drafter", "adapter_reviewer")
 
+# Previous chapters shown per role, in English only: the translator gets two, the reviewer and
+# the fixer the one chapter a continuity finding cites. Roles whose brief never names them get none.
+PREVIOUS_ROLES = {"translator": 2, "reviewer": 1, "fixer": 1}
+
 CAST_DIR = f"library/{_CAST_DIR_NAME}/"
 PI_TOOLS = frozenset({"read", "grep", "find", "ls", "edit", "write"})
 
@@ -110,7 +114,6 @@ class Job:
     files: dict[str, str] = field(default_factory=dict)
     source: str = ""
     targets: dict[str, str] = field(default_factory=dict)
-    locked: dict[str, list[str]] = field(default_factory=dict)
     library_digest: str = ""
     file_digests: dict[str, str] = field(default_factory=dict)
     names: tuple[str, ...] = ()
@@ -156,7 +159,6 @@ def dispatch_payload(job: Job, *, provider: dict, submit_to: str, tools: list[st
         "files": job.files,
         "names": list(job.names),
         "targets": job.targets,
-        "locked": job.locked,
         "source": job.source,
         "tools": list(tools),
         "expects": ROLE_OUTPUTS.get(job.role, []),
@@ -225,7 +227,6 @@ def stored_job(job_json: str, *, job_id: str) -> tuple[Job, str]:
         library_digest=str(payload.get("library_digest") or ""),
         names=tuple(str(n) for n in payload.get("names") or ()),
         targets={str(k): str(v) for k, v in (payload.get("targets") or {}).items()},
-        locked={str(k): [str(x) for x in v] for k, v in (payload.get("locked") or {}).items()},
         source=str(payload.get("source") or ""),
     )
     if not job.role or job.role not in ROLE_OUTPUTS:
@@ -322,7 +323,6 @@ def job_meta(job: Job, *, provider: dict) -> str:
             "revision_id": job.revision_id,
             "names": list(job.names),
             "targets": job.targets,
-            "locked": job.locked,
             "library_digest": job.library_digest,
             "library_files": job.file_digests,
             "expects": ROLE_OUTPUTS.get(job.role, []),
@@ -362,27 +362,26 @@ def assemble(
         "index.md": library_index.index_block(rows) or "(no names decided for this novel yet)",
         "style.md": style_text or "",
     }
-    for n, text in enumerate((prev or [])[:2], start=1):
-        files[f"prev-{n}.md"] = text
+    if role in PREVIOUS_ROLES:
+        for n, text in enumerate((prev or [])[: PREVIOUS_ROLES[role]], start=1):
+            files[f"prev-{n}.md"] = text
     if role in ("reviewer", "fixer", "librarian"):
         files["draft.md"] = draft
     if role in ("fixer", "librarian"):
         files["findings.md"] = findings
 
     names: list[str] = []
-    locked: dict[str, list[str]] = {}
     file_digests: dict[str, str] = {}
     library_digest = hashlib.sha256(role.encode()).hexdigest()[:16]
     entries, broken = library.read_all()
+    # Only the names this chapter reaches; other cards have no use in this job.
     slugs = {str(r.get("slug") or "") for r in rows}
     for path, entry, digest in entries:
-        if slugs and path.stem not in slugs:
+        if path.stem not in slugs:
             continue
         rel = f"{CAST_DIR}{path.name}"
         files[rel] = path.read_text(encoding="utf-8")
         file_digests[f"{CAST_DIR}{path.name}"] = digest
-        if entry.locked:
-            locked[entry.term] = list(entry.locked)
         library_digest = _mix(library_digest, digest)
         names.append(entry.term)
     for note in broken:
@@ -399,7 +398,6 @@ def assemble(
         file_digests=dict(file_digests),
         names=tuple(dict.fromkeys(names)),
         targets={str(r["term"]): str(r["target"]) for r in rows if str(r.get("term") or "") and str(r.get("target") or "")},
-        locked=locked,
     )
     files["brief.md"] = brief(job, task_note=task_note)
     files["job.json"] = job_meta(job, provider=provider or {})
@@ -521,10 +519,8 @@ def read_back(job: Job, produced: dict[str, str], *, source: str | None = None) 
                 out.notes.append(note)
             for problem in problems:
                 out.reject(problem["kind"], problem["detail"])
-        for name in job.names:
-            target = job.targets.get(name, "")
-            if target and target.casefold() not in body.casefold():
-                out.reject("spelling", f"{name}: decided spelling {target!r} does not appear in the draft")
+        # Names are the reviewer's: a chapter may call someone by title, form of address or
+        # pronoun instead of the pinned spelling, and a near-miss spelling is a judgement.
         out.files["draft.md"] = body
     if "findings.md" in out.files:
         parsed = parse_findings(out.files["findings.md"])
@@ -563,7 +559,7 @@ def split_directives(text: str) -> tuple[str, list[dict]]:
     return body, found
 
 
-EDITABLE_KINDS = frozenset({"untranslated", "spelling"})
+EDITABLE_KINDS = frozenset({"untranslated"})
 
 
 def compare(source: str, draft: str) -> list[dict]:

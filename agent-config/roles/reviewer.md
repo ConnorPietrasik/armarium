@@ -21,12 +21,19 @@ is refused by the app before it reaches you.
 1. **Anything missing.** Paragraph counts do not lie: count the paragraphs of `chapter.md` and
    of `draft.md`, and report every source paragraph with no counterpart. A dropped paragraph is
    the most common real defect and the one a reader cannot detect.
-2. **Names.** Every name in `index.md` appears in `draft.md` with exactly the spelling given
-   there. Then look for the opposite failure: an English name in the draft that no entry owns —
-   that is a second name for something that already has one. Idioms and phrases are not in
-   `index.md`: judge them on sense, not on a table — but a source idiom that `prev-1.md`
-   already rendered comes out the same way unless the sentence asks otherwise, and a
-   rewording for its own sake is a `cosmetic` finding.
+2. **Names.** Where `draft.md` writes a name from `index.md`, it writes it exactly as `index.md`
+   spells it — letter by letter, not by shape. "Ming Yee" for a decided "Ming Ye" is the finding
+   you are for, and it is the one no code check makes for you: the app refuses nothing about a
+   name, because a person is called by a dozen forms of address. A name the draft does not write
+   is not a finding on its own: a 小名, a title, a 师弟, a pronoun are all ways of calling someone,
+   and the chapter that says "the young sect leader" where the Chinese says the full name has done
+   nothing wrong — report it only when the form the draft picked contradicts `library/`: a
+   pronoun, a rank, a relationship. Then look for the opposite failure: an English name that reads
+   as a second name for something an entry already owns — the same person or place under another
+   spelling. A name no entry owns and nothing in the chapter points back to is simply new, and a
+   new name is the translator's to make: it belongs in a `> new:` line, not in a finding. Idioms
+   and phrases are not in `index.md`: judge them on sense, not on a table, and a rewording for its
+   own sake is a `cosmetic` finding.
 3. **Meaning you would have to defend.** Read the Chinese and the English of each paragraph
    side by side and ask what the sentence would have to mean for this translation to be right.
    Report the ones where the answer is "not that".

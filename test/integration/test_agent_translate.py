@@ -8,7 +8,7 @@ import re
 import httpx
 import pytest
 
-from app import agent_config, agent_dispatch, agent_result, jobs, repo, translate_contract
+from app import agent_config, agent_dispatch, agent_loop, agent_result, jobs, repo, translate_contract
 from app.api.submit import create_submit_app
 from app.db import DB
 from app.library import for_novel, sync
@@ -311,7 +311,6 @@ def test_the_guest_receives_a_directory_and_the_tools_the_app_configured(agents)
     assert job["system_prompt"] == f"{agent_config.GUEST_ROOT}/roles/translator.md"
     assert job["submit_to"].endswith("/machine/translate")
     assert job["targets"] == {"青云宗": "Qingyun Sect", "明野": "Ming Ye"}
-    assert job["locked"] == {"明野": ["gender"]}, "the entry says who owns the pronoun"
     assert not any("key" in k for k in job["provider"]), (
         "the secret stays in the app: the guest is told where the router is, not what the key is"
     )
@@ -324,6 +323,108 @@ def test_the_job_directory_is_kept_before_it_is_sent(agents):
     assert run["state"] == "dispatched" and run["job_path"]
     stored = json.loads(agents["store"].text_of(run["job_path"]))
     assert stored["files"]["chapter.md"] == SOURCE
+
+
+def test_prev_1_is_the_chapter_immediately_before_this_one(agent_db, store):
+    """The voice continues from the chapter before: `prev-1` is it, not the one before that."""
+    novel_id = repo.create_novel(agent_db, "http://pilot.test/read/27967/", title="例书", adapter_id="shape_a")
+    for number, english in ((1, "First."), (2, "Second."), (3, "Third.")):
+        chapter_id, _ = repo.upsert_chapter(agent_db, novel_id, number=number, title=f"第{number}章")
+        _, extracted = store.put_text("txt", novel_id, f"src{number}")
+        revision_id = repo.add_revision(
+            agent_db,
+            chapter_id,
+            raw_html_path=None,
+            extracted_text_path=extracted,
+            content_hash=f"h{number}",
+            fetch_metadata={},
+            adapter_version="shape_a@1",
+        )
+        repo.set_current_revision(agent_db, chapter_id, revision_id, content_hash=f"h{number}", word_count=1)
+        _, target = store.put_text("translations", novel_id, english)
+        translation_id = repo.add_translation(
+            agent_db,
+            chapter_id,
+            revision_id,
+            model="m",
+            prompt_version="v",
+            target_path=target,
+            status="final",
+        )
+        repo.set_current_translation(agent_db, chapter_id, translation_id)
+        repo.set_chapter_state(agent_db, chapter_id, "final")
+    current, _ = repo.upsert_chapter(agent_db, novel_id, number=4, title="第4章")
+    _, extracted = store.put_text("txt", novel_id, "src4")
+    revision_id = repo.add_revision(
+        agent_db,
+        current,
+        raw_html_path=None,
+        extracted_text_path=extracted,
+        content_hash="h4",
+        fetch_metadata={},
+        adapter_version="shape_a@1",
+    )
+    repo.set_current_revision(agent_db, current, revision_id, content_hash="h4", word_count=1)
+
+    prev = agent_loop._previous(agent_db, store, novel_id, current)
+    assert prev == ["Third.\n", "Second.\n"], "prev-1.md is the chapter immediately before this one"
+
+
+def test_the_fixer_is_shown_the_chapter_the_reviewer_judged(agent_db, store):
+    """The fixer gets the newest previous chapter, one only, as the reviewer did."""
+    novel_id = repo.create_novel(agent_db, "http://pilot.test/read/27968/", title="例书", adapter_id="shape_a")
+    for number, english in ((1, "First."), (2, "Second.")):
+        chapter_id, _ = repo.upsert_chapter(agent_db, novel_id, number=number, title=f"第{number}章")
+        _, extracted = store.put_text("txt", novel_id, f"src{number}")
+        revision_id = repo.add_revision(
+            agent_db,
+            chapter_id,
+            raw_html_path=None,
+            extracted_text_path=extracted,
+            content_hash=f"h{number}",
+            fetch_metadata={},
+            adapter_version="shape_a@1",
+        )
+        repo.set_current_revision(agent_db, chapter_id, revision_id, content_hash=f"h{number}", word_count=1)
+        _, target = store.put_text("translations", novel_id, english)
+        translation_id = repo.add_translation(
+            agent_db,
+            chapter_id,
+            revision_id,
+            model="m",
+            prompt_version="v",
+            target_path=target,
+            status="final",
+        )
+        repo.set_current_translation(agent_db, chapter_id, translation_id)
+        repo.set_chapter_state(agent_db, chapter_id, "final")
+    current, _ = repo.upsert_chapter(agent_db, novel_id, number=3, title="第3章")
+    _, extracted = store.put_text("txt", novel_id, "src3")
+    revision_id = repo.add_revision(
+        agent_db,
+        current,
+        raw_html_path=None,
+        extracted_text_path=extracted,
+        content_hash="h3",
+        fetch_metadata={},
+        adapter_version="shape_a@1",
+    )
+    repo.set_current_revision(agent_db, current, revision_id, content_hash="h3", word_count=1)
+    _, target = store.put_text("translations", novel_id, "Third.")
+    translation_id = repo.add_translation(
+        agent_db,
+        current,
+        revision_id,
+        model="m",
+        prompt_version="v",
+        target_path=target,
+        status="candidate",
+    )
+    repo.set_current_translation(agent_db, current, translation_id)
+
+    job = agent_loop.build_job(agent_db, store, role="fixer", novel_id=novel_id, chapter_id=current)
+    assert job.files.get("prev-1.md") == "Second.\n", "the fixer sees the chapter the reviewer judged against"
+    assert "prev-2.md" not in job.files, "the fixer is shown one previous chapter, not two"
 
 
 REFUSALS = [
@@ -1040,20 +1141,22 @@ def test_a_name_left_in_chinese_goes_to_the_fixer_and_not_into_the_bin(agents):
     )
 
 
-def test_a_decided_name_written_another_way_is_the_fixers_edit_too(agents):
-    """A draft that says "Blue Cloud Sect" where the table says "Qingyun Sect" is kept and corrected."""
-    agents["vm"].pi_script.update(_script(_draft(**{"Qingyun Sect": "Blue Cloud Sect"}), role="translator"))
-    _good(agents, "reviewer", "fixer")
+def test_a_decided_name_written_another_way_is_stored_as_written(agents):
+    """A draft that says "Ming Yee" where the table says "Ming Ye" goes to the reviewer, not the
+    fixer: no deterministic check refuses a spelling."""
+    agents["vm"].pi_script.update(_script(_draft(**{"Ming Ye": "Ming Yee"}), role="translator"))
+    agents["vm"].pi_script.update(_script({"findings.md": CLEAN_FINDINGS}, role="reviewer"))
 
-    out = _run(agents)
+    out = _run(agents, passes=2)
 
-    assert [j["role"] for j in out.jobs] == ["translator"], out.why()
+    assert [j["role"] for j in out.jobs] == ["translator", "reviewer"], out.why()
     chapter = _chapter(agents["db"], agents["chapter_id"])
-    findings = repo.findings_for(agents["db"], int(chapter["current_translation"]), unresolved_only=True)
-    assert [f["kind"] for f in findings] == ["spelling"], [dict(f) for f in findings]
-    assert findings[0]["severity"] == "blocking"
-    assert "Qingyun Sect" in findings[0]["detail"], "the finding says which spelling the table decided"
-    assert [j["type"] for j in jobs.queue(agents["db"], 10) if j["state"] in ("ready", "claimed")] == ["fix"]
+    tid = int(chapter["current_translation"])
+    draft = agents["store"].text_of(repo.get_translation(agents["db"], tid)["target_path"])
+    assert "Ming Yee" in draft, "the draft is stored as the model wrote it: nothing rewrote a name behind its back"
+    left = repo.findings_for(agents["db"], tid, unresolved_only=True)
+    assert [f["kind"] for f in left] == ["register"], [dict(f) for f in left]
+    # the only thing left open is the reviewer's own cosmetic note: the checker added nothing
 
 
 def test_a_clean_review_does_not_carry_a_chapter_over_a_name_left_in_chinese(agents):
@@ -1185,9 +1288,8 @@ def test_a_final_chapter_sends_its_names_to_the_librarian_and_the_edit_lands(age
     """A chapter that is `final` is the moment its names are worth filing, and the filing is a run."""
     _good(agents, "translator")
     agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer"))
-    proposal = (
-        MINGYE.replace("locked: [gender]", "locked: [gender]\naliases: 老明")
-        + "\n## ties\nA disciple of Qingyun Sect who has not gone up the mountain.\n"
+    proposal = MINGYE.replace("locked: [gender]", "locked: [gender]\naliases: 老明").replace(
+        "Standing outside the gate, not going up.", "A disciple of Qingyun Sect who has not gone up the mountain."
     )
     agents["vm"].pi_script.update(_script({"out/library/cast/明野.md": proposal}, role="librarian"))
 
@@ -1198,6 +1300,7 @@ def test_a_final_chapter_sends_its_names_to_the_librarian_and_the_edit_lands(age
     hero = (lib.cast_dir / "明野.md").read_text(encoding="utf-8")
     assert "老明" in hero, "an unlocked field a role learned was not taken"
     assert "has not gone up the mountain" in hero, "a section a role owns was not replaced"
+    assert "Standing outside the gate" not in hero, "and the sentence it replaced is still stacked under it"
     assert "gender: male" in hero, "the locked field survived the patch"
     indexed = agents["db"].conn.execute("select aliases_json from library_index where term = '明野'").fetchone()["aliases_json"].split(",")
     assert "老明" in indexed, "the file changed and the index that points at it did not"
@@ -1246,6 +1349,46 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
     assert "gender" in said and "belongs to" in said, said
     events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
     assert any("librarian: 2 file(s) applied, 2 refused" in m for m in events), events
+
+
+def test_a_new_entry_from_the_librarian_carries_no_lock_and_no_human_section(agents):
+    """A new card is a proposal: `## who` only, and nothing decided until a human decides it —
+    not its counters, and not a frontmatter key the format does not know."""
+    _good(agents, "translator")
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer"))
+    agents["vm"].pi_script.update(
+        _script(
+            {
+                "out/library/cast/玄天剑.md": (
+                    "---\nterm: 玄天剑\nkind: item\ntarget: Xuantian Sword\nlocked: [target]\n"
+                    "first_seen: 999\nlast_seen: 999\nmentions: 4242\ncustom_note: smuggled\n---\n\n"
+                    "## who\nA sword the protagonist carries.\n\n"
+                    "## note\nA human note smuggled in by a role.\n\n"
+                    "## voice\nA voice section smuggled in by a role.\n"
+                )
+            },
+            role="librarian",
+        )
+    )
+
+    out = _run(agents, passes=3)
+
+    assert [j["role"] for j in out.jobs] == ["translator", "reviewer", "librarian"], out.why()
+    lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
+    sword = (lib.cast_dir / "玄天剑.md").read_text(encoding="utf-8")
+    assert "A sword the protagonist carries." in sword, "the section an agent owns landed"
+    assert "smuggled" not in sword, "a human's section, or one nobody owns, came in with a new card"
+    assert "locked: []" in sword, "a role decided a field for a card it had just proposed"
+    assert "999" not in sword and "4242" not in sword and "custom_note" not in sword, (
+        "a role invented counters, or wrote a frontmatter key the format does not know"
+    )
+    row = agents["db"].conn.execute("select locked, first_seen, last_seen, mentions from library_index where term = '玄天剑'").fetchone()
+    assert row is not None and row["locked"] == 0, "the index recorded a decision the file does not carry"
+    assert row["first_seen"] is None and row["last_seen"] is None and row["mentions"] == 0, (
+        "the index recorded counts a role made up for one chapter it had seen"
+    )
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
+    assert any("librarian: 1 file(s) applied, 0 refused" in m for m in events), events
 
 
 def test_the_retry_bound_is_the_operators_to_move(agents):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 
 from app import adapter_result, jobs, repo, translate_contract
 from app.db import DB
@@ -12,7 +13,6 @@ from app.library import index as library_index
 from app.library import ledger as library_ledger
 from app.library.layout import QUESTIONS as LAYOUT_QUESTIONS
 from app.library.layout import STYLE as LAYOUT_STYLE
-from app.library.layout import SYNOPSIS as LAYOUT_SYNOPSIS
 from app.library.layout import LibraryPath
 from app.store import Store
 from app.translate_contract import Contract, check_dispatch, check_result, stored_job
@@ -354,13 +354,6 @@ def _store_library(
             added = _append_new_lines(target, text, note=f"from the librarian, chapter {chapter['number']}")
             applied.append(f"{inside} (+{added} line(s))")
             continue
-        if inside.startswith(f"{LAYOUT_SYNOPSIS}/"):
-            try:
-                lib.write_text(inside, text)
-                applied.append(inside)
-            except (LibraryPath, OSError) as e:
-                refused.append(f"{rel}: {e}")
-            continue
         try:
             proposed = entries.from_text(text)
         except (entries.EntryError, OSError, ValueError) as e:
@@ -377,8 +370,9 @@ def _store_library(
                     f"{rel}: {proposed.term} belongs to {owned[proposed.term]}, and a second file is a second English name for one thing"
                 )
                 continue
-            digest = entries.write(target, proposed)
-            library_index.sync(db, novel_id, proposed, digest=digest, path=lib.relative(target))
+            fresh = _agent_new_entry(proposed)
+            digest = entries.write(target, fresh)
+            library_index.sync(db, novel_id, fresh, digest=digest, path=lib.relative(target))
             applied.append(f"{inside} (new entry)")
         except (entries.EntryError, OSError, ValueError) as e:
             refused.append(f"{rel}: {e}")
@@ -411,6 +405,23 @@ def _store_library(
         "refused": refused,
         "index": rebuilt,
     }
+
+
+def _agent_new_entry(proposed) -> entries.Entry:
+    """A new card as an agent may write it: `## who` only, and no locks — a proposal is not a decision.
+
+    Counters and unknown frontmatter go too: the agent has seen one chapter, so it cannot
+    have counted mentions, and a key the format does not know is not its to write."""
+    who = entries.body_slots(proposed.body).get("who", "").strip()
+    return replace(
+        proposed,
+        locked=(),
+        first_seen=None,
+        last_seen=None,
+        mentions=0,
+        extra={},
+        body=f"## who\n{who}" if who else "",
+    )
 
 
 ENTRY_FIELDS = ("target", "literal", "aliases", "gender", "role", "kind")

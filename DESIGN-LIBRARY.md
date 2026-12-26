@@ -45,8 +45,6 @@ Library layout, one directory per novel:
 ```
 cast/          one file per named thing: person, place, org, technique or item
   <slug>.md
-synopsis/
-  NNNN.md      one rolling synopsis per chapter (named by chapter number)
 style.md       per novel register rules and translation preferences
 open-questions.md   the ambiguity ledger a human should read
 ```
@@ -58,8 +56,9 @@ open-questions.md   the ambiguity ledger a human should read
   `gender`, `role`, `locked`, `first_seen`, `last_seen`, `mentions`.
   Unknown keys are carried through untouched in `extra`, so a human's
   note survives a librarian pass.
-- The body is prose in `##` sections: `## who`, `## voice`, `## ties`
-  belong to the agents; `## note` belongs to a human, as does the
+- The body is prose in `##` sections: `## who` is the agents', one
+  paragraph of what the chapters have proved about the name, replaced
+  rather than appended to. `## note` belongs to a human, as does the
   preamble (any text before the first heading) and any heading nobody
   recognises. `set_slot(..., agent=True)` refuses everything else.
 - `kind` is `person`, `place`, `org`, `technique`, or `item` — a named
@@ -117,13 +116,20 @@ in `literal` for the reader.
   Pavilion), transliterated when it is a poetic name and a translation
   would read worse (青云宗 → Qingyun Sect, 落霞谷 → Luoxia Valley,
   玄天剑 → Xuantian Sword). A locked `target` pins the first rendering,
-  so one sect still gets one English name for the whole book; the
-  pattern is what makes a name seen for the first time come out shaped
-  like the ones already decided.
+  and what holds one sect to one English name for the whole book is the
+  reviewer. The pattern is what makes a name seen for the first time
+  come out shaped like the ones already decided.
 - Name uniqueness: 青云宗 and 青云门 are one sect written two ways. A
   new entry, or a new alias, whose name another entry already owns is
   refused and the error names the file to edit — the name belongs
-  there as an alias (`library_index.claims`).
+  there as an alias (`library_index.claims`). An alias is another *writing*
+  of the same name, not another way of calling it: 师弟 is what a junior
+  calls him. A form of address is neither an alias nor an entry. The rule
+  for those is already in `style.md` — render them naturally, no fixed
+  scheme — and what is worth recording about one is the relationship, in
+  `## who`. Nothing in the code asks for a name to appear, or asks it
+  to appear one way: whether a name is there, and whether it is spelled
+  the way the library decided, is the reviewer's (`agent-config/roles/reviewer.md`).
 - `first_seen`, `last_seen` and `mentions` are carried in the file's
   frontmatter, but per-chapter mention counting (`index.bump`) updates
   `library_index` only, never the file. A rebuild (`sync`) merges the
@@ -173,7 +179,7 @@ mistranslating a name it can be pinned by whoever notices it.
 The app dispatches a job to the guest over the private bridge with the
 same bearer token as scrape jobs. The dispatch payload carries the job
 id, role, chapter/revision, the whole job directory as a file map, the
-names and their decided targets and locks, the provider settings
+names and their decided targets, the provider settings
 (without the key), the role's tool list, what it must write back
 (`ROLE_OUTPUTS`), the brief's path in the guest image, the submit
 address, and a timeout. The guest runs `pi` in a work directory on
@@ -191,9 +197,11 @@ The job directory for one chapter:
   counts when `first_seen` is set, and a pointer to its cast file when
   it has a slug. A few hundred tokens, not the whole library
 * `style.md`: the novel's register rules and naming pattern
-* `prev-1.md`, `prev-2.md`: the previous two chapters, each as source
-  then `---` then its accepted translation (only chapters in
-  `final`/`stalled`/`candidate` state)
+* `prev-1.md`, `prev-2.md`: the previous chapters in English only —
+  how a term was rendered last time, `prev-1` being the chapter
+  immediately before this one. The translator is shown two, the
+  reviewer and the fixer one; only chapters in
+  `final`/`stalled`/`candidate` state count
 * `draft.md` / `findings.md`: for reviewer, fixer, and librarian runs,
   the current draft and the open findings
 * `library/cast/*.md`: only the entries whose names occur in this
@@ -218,7 +226,7 @@ The job directory for one chapter:
 * fixer: edit `draft.md` in place (the `edit` tool, not `write`).
 * librarian: write changed copies under `out/library/`, keeping the
   same relative paths. `style.md` and `open-questions.md` are
-  append-only; synopsis files are written by chapter number.
+  append-only.
 
 ## Deterministic post-checks
 
@@ -228,28 +236,32 @@ Two checks, run before a result's contents are read as prose.
 
 1. Files the role was not asked to write are ignored (noted, not
    refused); asked-for files must be present and non-empty.
-2. The title is settled first, then every decided name must appear
-   in the draft with the spelling of `target` — greppable, no model
-   involved.
+2. The title is settled first, then the paragraph count and the length
+   ratio against the source.
 3. No prompt markers leaked; a decided name inside a `«… → …»` kept
    span is a refusal.
+
+Names are not one of them. A name the draft never writes is not a
+finding, and neither is one written a letter from the decided spelling:
+a person is called by a dozen forms of address, and whether the pinned
+spelling is used when the chapter does write the name is a judgement,
+not a string match. The reviewer does that comparison, letter by letter.
 
 `translate_contract.compare(source, draft)` — same paragraph count,
 no CJK outside kept spans, length ratio not below 0.25 — runs inside
 `settle_title` during `read_back`, and again on the fixer's output
-(`agent_result`, keeping the untranslated/spelling residue). A draft
-refused only for untranslated text or spelling goes straight to the
-fixer as checker findings; a shape refusal re-dispatches the
-translator.
+(`agent_result`, keeping the untranslated residue). A draft refused
+only for untranslated text goes straight to the fixer as checker
+findings; a shape refusal re-dispatches the translator.
 
 These are the teeth. The reviewer is for what a check cannot see.
 
 ## Roles and order per chapter
 
 1. translator (may read the cast files shipped for this chapter)
-2. deterministic checks; a draft refused only for untranslated text or
-   spelling goes straight to the fixer as checker findings, a shape
-   refusal re-dispatches the translator
+2. deterministic checks; a draft refused only for untranslated text
+   goes straight to the fixer as checker findings, a shape refusal
+   re-dispatches the translator
 3. reviewer writes `findings.md`
 4. fixer edits `draft.md`, sees `findings.md`
 5. re-review, up to the novel's `fix_rounds` (default 4)
