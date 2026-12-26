@@ -912,22 +912,23 @@ async function ops() {
   };
 
   const f = {
-    fix_rounds: h("input", { value: settings.fix_rounds ?? 4, size: 4, type: "number" }),
-    site_gap: h("input", { value: settings.site_request_gap_s ?? 240, size: 6, type: "number" }),
-    scrape_batch: h("input", { value: settings.scrape_batch ?? 50, size: 6, type: "number" }),
-    visit_budget: h("input", { value: settings.scrape_visit_budget_s ?? 3600, size: 6, type: "number" }),
+    fix_rounds: h("input", { value: settings.fix_rounds ?? 4, type: "number" }),
+    site_gap: h("input", { value: settings.site_request_gap_s ?? 240, type: "number" }),
+    scrape_batch: h("input", { value: settings.scrape_batch ?? 50, type: "number" }),
+    visit_budget: h("input", { value: settings.scrape_visit_budget_s ?? 3600, type: "number" }),
     quiet_on: h("input", { type: "checkbox", checked: (settings.quiet_window || {}).enabled !== false ? "" : null }),
-    quiet_start: h("input", { value: (settings.quiet_window || {}).start ?? "09:00", size: 6 }),
-    quiet_mean: h("input", { value: ((settings.quiet_window || {}).mean_s ?? 32400) / 3600, size: 4, type: "number" }),
-    quiet_spread: h("input", { value: ((settings.quiet_window || {}).spread_s ?? 3600) / 3600, size: 4, type: "number" }),
-    quiet_jitter: h("input", { value: ((settings.quiet_window || {}).open_jitter_s ?? 3600) / 3600, size: 4, type: "number" }),
-    agent_concurrency: h("input", { value: prov.agent_concurrency ?? 2, size: 4, type: "number" }),
-    agent_timeout_s: h("input", { value: prov.agent_timeout_s ?? 3600, size: 6, type: "number" }),
-    agent_redispatch: h("input", { value: prov.agent_redispatch ?? 2, size: 4, type: "number" }),
+    quiet_start: h("input", { value: (settings.quiet_window || {}).start ?? "09:00" }),
+    quiet_mean: h("input", { value: ((settings.quiet_window || {}).mean_s ?? 32400) / 3600, type: "number" }),
+    quiet_spread: h("input", { value: ((settings.quiet_window || {}).spread_s ?? 3600) / 3600, type: "number" }),
+    quiet_jitter: h("input", { value: ((settings.quiet_window || {}).open_jitter_s ?? 3600) / 3600, type: "number" }),
+    agent_concurrency: h("input", { value: prov.agent_concurrency ?? 2, type: "number" }),
+    agent_timeout_s: h("input", { value: prov.agent_timeout_s ?? 3600, type: "number" }),
+    agent_redispatch: h("input", { value: prov.agent_redispatch ?? 2, type: "number" }),
   };
 
   const providerHost = h("div", {});
-  const roleHost = h("div", {});
+  // The role grid keeps its columns and scrolls sideways on a phone rather than crushing them.
+  const roleHost = h("div", { class: "scroll-x" });
   const readDefs = () => [...providerHost.querySelectorAll("[data-def]")].map((row) => ({
     id: row.querySelector("[data-f=id]").value.trim(),
     base_url: row.querySelector("[data-f=base_url]").value.trim(),
@@ -955,11 +956,17 @@ async function ops() {
     }
     return out;
   };
+  // One caption over one control: the caption is the label, so clicking the words lands in the field.
+  const field = (caption, control, hint, wide) => h("label", { class: `field${wide ? " wide" : ""}` },
+    h("span", { class: "cap" }, caption), control, hint ? h("span", { class: "hint" }, hint) : null);
+
   const buildRoles = (current) => {
     roleHost.replaceChildren();
     // The provider an unassigned role inherits: the one named `default`, else the first.
     const inheritedId = (defs.find((d) => d.id === "default") || defs[0])?.id;
     const rows = [];
+    const grid = h("table", { class: "roles" },
+      h("tr", {}, ["role", "provider", "model", "max output", "context window"].map((t) => h("th", {}, t))));
     for (const role of ROLES) {
       let assign = current?.[role] || roleAssign[role] || {};
       if (typeof assign === "string") assign = { provider: inheritedId, model: assign };
@@ -972,47 +979,67 @@ async function ops() {
       }
       if (assign.provider) select.value = assign.provider;
       else if (inheritedId) select.value = inheritedId;
-      const model = h("input", { value: assign.model || "", size: 18, placeholder: (defs.find((d) => d.id === select.value) || {}).model || "provider default", "data-role-model": role });
+      const model = h("input", { value: assign.model || "", placeholder: (defs.find((d) => d.id === select.value) || {}).model || "provider default", "data-role-model": role });
       select.addEventListener("change", () => { model.placeholder = (defs.find((d) => d.id === select.value) || {}).model || "provider default"; });
-      const maxOut = h("input", { value: assign.max_output_tokens || "", size: 10, type: "number", placeholder: "inherit", "data-role-max": role });
-      const ctx = h("input", { value: assign.context_window || "", size: 10, type: "number", placeholder: "inherit", "data-role-ctx": role });
+      const maxOut = h("input", { value: assign.max_output_tokens || "", type: "number", placeholder: "inherit", "data-role-max": role });
+      const ctx = h("input", { value: assign.context_window || "", type: "number", placeholder: "inherit", "data-role-ctx": role });
       rows.push({ role, select, model, maxOut, ctx });
-      roleHost.append(h("div", { class: "row" }, h("b", { style: "width:130px" }, role), select, model, maxOut, ctx));
+      grid.append(h("tr", {},
+        h("td", {}, h("b", {}, role)), h("td", {}, select), h("td", {}, model),
+        h("td", {}, maxOut), h("td", {}, ctx)));
     }
+    roleHost.append(grid);
     return rows;
   };
   const buildProviders = (current, currentRoles) => {
     providerHost.replaceChildren();
     const assignedSource = currentRoles
       || (roleHost.querySelector("[data-role-select]") ? readRoles() : roleAssign);
-    const assigned = new Set(Object.values(assignedSource)
-      .map((a) => (a && typeof a === "object" ? a.provider : undefined)).filter(Boolean));
+    // Which roles still point at a provider: that is what makes its remove button a dead end.
+    const usedBy = (id) => Object.entries(assignedSource)
+      .filter(([, a]) => a && typeof a === "object" && a.provider === id).map(([r]) => r);
     for (const d of current) {
-      const row = h("div", { class: "panel", "data-def": d.id });
-      const inp = (field, value, extra = {}) => h("input", { value: value ?? "", size: 16, "data-f": field, ...extra });
+      const card = h("div", { class: "provider", "data-def": d.id });
+      const inp = (key, value, extra = {}) => h("input", { value: value ?? "", "data-f": key, ...extra });
+      const taken = usedBy(d.id);
       const remove = h("button", {
-        disabled: (current.length <= 1 || assigned.has(d.id)) ? "" : null,
+        class: "mini",
+        disabled: (current.length <= 1 || taken.length) ? "" : null,
         onclick: () => {
           const rolesNow = readRoles();
           const kept = readDefs().filter((x) => x.id !== d.id);
           defs = kept; buildProviders(kept, rolesNow); buildRoles(rolesNow);
         },
       }, "remove");
-      row.append(
-        h("div", { class: "row" }, "id", inp("id", d.id, { size: 12 }), remove),
-        h("div", { class: "kv" },
-          h("div", {}, "base_url"), inp("base_url", d.base_url, { size: 34 }),
-          h("div", {}, "model"), inp("model", d.model, { size: 18 }),
-          h("div", {}, "timeout s (0 = none)"), inp("timeout_s", d.timeout_s ?? 1800, { type: "number" }),
-          h("div", {}, "retries"), inp("retries", d.retries ?? 3, { type: "number" }),
-          h("div", {}, "context window"), inp("context_window", d.context_window || "", { type: "number", placeholder: "whole window" }),
-          h("div", {}, "max output"), inp("max_output_tokens", d.max_output_tokens || "", { type: "number", placeholder: "whole window" }),
-          h("div", {}, "run window"), h("div", { class: "row" }, inp("run_start", d.run_window?.start || "", { size: 6, placeholder: "HH:MM" }), "to", inp("run_end", d.run_window?.end || "", { size: 6, placeholder: "HH:MM" })),
-          h("div", {}, "extra headers (JSON)"), h("textarea", { "data-f": "extra_headers", rows: 2, style: "width:90%" }, d.extra_headers_text !== undefined ? d.extra_headers_text : JSON.stringify(d.extra_headers || {})),
-          h("div", {}, "extra body (JSON)"), h("textarea", { "data-f": "extra_body", rows: 2, style: "width:90%" }, d.extra_body_text !== undefined ? d.extra_body_text : JSON.stringify(d.extra_body || {}))));
-      providerHost.append(row);
+      card.append(
+        h("div", { class: "row", style: "justify-content:flex-end" },
+          current.length <= 1 || taken.length
+            ? h("span", { class: "muted small spacer" },
+                current.length <= 1 ? "the last provider cannot be removed"
+                  : `in use by ${taken.join(", ")}`)
+            : null,
+          remove),
+        h("div", { class: "fields" },
+          field("provider id", inp("id", d.id)),
+          field("base url", inp("base_url", d.base_url), "where this model is served"),
+          field("model", inp("model", d.model), "empty = the provider's default"),
+          field("timeout s", inp("timeout_s", d.timeout_s ?? 1800, { type: "number" }), "0 = no timeout"),
+          field("retries", inp("retries", d.retries ?? 3, { type: "number" })),
+          field("context window", inp("context_window", d.context_window || "", { type: "number" }), "empty = the whole window"),
+          field("max output", inp("max_output_tokens", d.max_output_tokens || "", { type: "number" }), "empty = the whole window"),
+          field("run window", h("div", { class: "row" },
+            inp("run_start", d.run_window?.start || "", { size: 7, placeholder: "HH:MM" }),
+            h("span", { class: "muted small" }, "to"),
+            inp("run_end", d.run_window?.end || "", { size: 7, placeholder: "HH:MM" })),
+            "the hours this endpoint may be asked; empty = any hour"),
+          field("extra headers (JSON)", h("textarea", { "data-f": "extra_headers", rows: 2 },
+            d.extra_headers_text !== undefined ? d.extra_headers_text : JSON.stringify(d.extra_headers || {})), null, true),
+          field("extra body (JSON)", h("textarea", { "data-f": "extra_body", rows: 2 },
+            d.extra_body_text !== undefined ? d.extra_body_text : JSON.stringify(d.extra_body || {})), null, true)));
+      providerHost.append(card);
     }
     providerHost.append(h("button", {
+      class: "mini",
       onclick: () => {
         const rolesNow = readRoles();
         const kept = readDefs();
@@ -1055,22 +1082,30 @@ async function ops() {
       : h("p", { class: "muted" }, "nothing asked of any site yet"),
 
     h("h2", {}, "model providers"),
-    h("div", { class: "panel", style: "max-width:760px" },
+    h("div", { class: "panel settings" },
       providerHost,
       h("h3", {}, "roles"),
-      h("div", { class: "muted small" }, "provider · model (empty = the provider's default) · max output · context window (empty = inherit)"),
+      h("div", { class: "muted small", style: "margin-bottom:6px" },
+        "which endpoint each role calls. An empty model is the provider's default; " +
+        "an empty window inherits the provider's."),
       roleHost,
-      h("div", { class: "kv" },
-        h("div", {}, "agents in flight"), f.agent_concurrency,
-        h("div", {}, "agent timeout s (0 = 3600)"), f.agent_timeout_s,
-        h("div", {}, "agent re-dispatches"), f.agent_redispatch,
-        h("div", {}, "fix rounds"), f.fix_rounds,
-        h("div", {}, "site gap s"), f.site_gap,
-        h("div", {}, "pages per visit"), f.scrape_batch,
-        h("div", {}, "visit budget s"), f.visit_budget,
-        h("div", {}, "quiet window"), h("div", { class: "row" }, f.quiet_on, "off hours, opening at", f.quiet_start,
-          "hours long", f.quiet_mean, "+/-", f.quiet_spread, "opening jitter", f.quiet_jitter)),
-      h("div", { class: "row" },
+      h("h3", {}, "agents and scraping"),
+      h("div", { class: "fields", style: "margin-top:8px" },
+        field("agents in flight", f.agent_concurrency, "how many agent runs the box may hold at once"),
+        field("agent timeout s", f.agent_timeout_s, "0 = 3600"),
+        field("agent re-dispatches", f.agent_redispatch, "attempts before a run is written off"),
+        field("fix rounds", f.fix_rounds, "review rounds a chapter may take"),
+        field("site gap s", f.site_gap, "between asks of one site"),
+        field("pages per visit", f.scrape_batch),
+        field("visit budget s", f.visit_budget)),
+      h("div", { class: "fields", style: "margin-top:12px" },
+        h("label", { class: "field wide check" }, f.quiet_on,
+          h("span", {}, "quiet window — the site is left alone between these hours")),
+        field("opening at", f.quiet_start, "HH:MM"),
+        field("hours long", f.quiet_mean, "the drawn length sits around this"),
+        field("+/- hours", f.quiet_spread, "half-width of the length"),
+        field("opening jitter", f.quiet_jitter, "half-width of the opening hour")),
+      h("div", { class: "row", style: "margin-top:14px" },
         h("button", {
           onclick: async () => {
             try {
@@ -1130,12 +1165,13 @@ async function ops() {
           },
         }, "preflight"),
         h("span", { id: "pf", class: "muted small" },
-          settings.preflight ? `last: ${settings.preflight.ok ? "ok" : "no"} — ${settings.preflight.reason}` : "never run"),
-        h("div", { class: "muted small" },
+          settings.preflight ? `last: ${settings.preflight.ok ? "ok" : "no"} — ${settings.preflight.reason}` : "never run")),
+      h("div", { class: "notes muted small" },
+        h("div", {},
           "no caps: output = the model's whole context window minus the prompt, previous chapters go in whole, and no thinking parameter is ever sent — each model answers at its own template's default."),
-        h("div", { class: "muted small" },
+        h("div", {},
           "model work is refused until preflight is green — nothing is ever silently translated somewhere else"),
-        h("div", { class: "muted small" },
+        h("div", {},
           "all providers share the one key baked into the guest image (ARMARIUM_LLM_API_KEY); only the endpoint and model differ"))),
 
     h("h2", {}, "doctor (read-only)"),
