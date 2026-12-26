@@ -275,12 +275,8 @@ async function retranslateNovel(id, title) {
     "and style.md comes back as the fresh seed. Re-queued: every chapter that has stored source, and the metadata.",
     "",
     "Kept: the raw and extracted bytes, the site's adapter. Nothing is scraped again.",
-    "",
-    "Type the novel's id to confirm.",
   ].join("\n");
-  const typed = window.prompt(lines, "");
-  if (typed === null) return;
-  if (typed.trim() !== String(id)) { alert(`type “${id}” to retranslate it, or nothing to leave it alone`); return; }
+  if (!window.confirm(lines)) return;
   try {
     const r = await api(`/api/novels/${id}/retranslate`, { method: "POST" });
     alert(
