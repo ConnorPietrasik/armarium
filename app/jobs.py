@@ -284,9 +284,15 @@ def claim(
 
 
 def wait(db: DB, job_id: int, *, until: float, reason: str) -> None:
-    """Put a claimed row back to `ready` at a future moment, with the reason visible while it waits."""
+    """Put a claimed row back to `ready` at a future moment, with the reason visible while it waits.
+
+    Only a row the caller still holds: a kill hands a chapter back and another loop can claim it
+    before the loop that was inside the run gets here, and pulling that row back would put a second
+    loop inside the same chapter.
+    """
     db.write(
-        "update jobs set state = 'ready', claimed_by = null, claimed_at = null, last_error = ?, not_before = ? where id = ?",
+        "update jobs set state = 'ready', claimed_by = null, claimed_at = null, last_error = ?, not_before = ? "
+        "where id = ? and state = 'claimed'",
         (reason, float(until), job_id),
     )
 

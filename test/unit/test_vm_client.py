@@ -123,3 +123,14 @@ def test_a_top_up_names_the_pages_on_the_wire_and_a_walk_does_not():
     assert "extra" not in POSTED[-1]["body"], POSTED[-1]["body"]
     c.fetch_pages("http://x/read/1/", extra=["http://x/read/1_2.html", "http://x/read/1_3.html"])
     assert POSTED[-1]["body"]["extra"] == ["http://x/read/1_2.html", "http://x/read/1_3.html"], POSTED[-1]["body"]
+
+
+def test_a_cancel_is_a_signal_and_not_something_to_wait_hours_for():
+    """The guest only signals the run and answers, so a box that takes this long is not answering —
+    and the kill is polling it while it waits."""
+    client().cancel(all_live=True)
+    call = POSTED[-1]
+    assert call["url"].endswith("/guest/cancel")
+    assert call["body"] == {"job_id": "", "all": True, "force": False}
+    assert timeouts(call).read == vm_client.CANCEL_S, timeouts(call)
+    assert timeouts(call).connect <= 15.0

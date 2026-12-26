@@ -5,11 +5,13 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import time
 
 import pytest
 
 from app import agent_dispatch, drain, jobs, repo, translate_contract
 from app.db import DB
+from app.vm_client import VMError
 from app.worker import Worker
 
 
@@ -647,3 +649,243 @@ def test_a_drain_whose_runs_are_settled_says_so_when_a_job_is_still_in_hand(db, 
 
     assert any("no run is still out" in line and "1 job still in hand" in line for line in said), said
     assert not any("0 run still out" in line for line in said), said
+
+
+# --- the kill: cancel what is out instead of waiting its bound out -----------
+
+
+class _Box:
+    """The guest's half of a kill: what it says it is running, and whether it takes the ask.
+
+    `clears` says when the ask lands — on the first signal, only on the escalated one, on a later
+    healthz read (a run that takes a moment to die), or never.
+    """
+
+    def __init__(self, *, live=("a" * 12,), clears="term", reachable=True, reports_live=True):
+        self.live = [{"job_id": j, "role": "translator", "seconds": 1.0, "bound_s": 3600.0} for j in live]
+        self.clears = clears
+        self.reachable = reachable
+        self.reports_live = reports_live
+        self.reads = 0
+        self.calls: list[dict] = []
+        self.on_cancel = None
+
+    def healthz(self):
+        if not self.reachable:
+            raise VMError("the scraper VM is not reachable at 10.0.0.5:8790")
+        self.reads += 1
+        if self.clears == "poll" and self.reads > 2:
+            self.live = []
+        return {"agents": {"live": list(self.live)} if self.reports_live else {"runs": 0}}
+
+    def cancel(self, job_id="", *, all_live=False, force=False):
+        self.calls.append({"all": all_live, "force": force})
+        if self.on_cancel:
+            self.on_cancel()
+        asked = [r["job_id"] for r in self.live]
+        # `poll` is a box that takes the signal but whose run takes a moment to die: only the
+        # healthz reads above settle it, never the cancel itself.
+        if self.clears in ("term", "force") and (force or self.clears == "term"):
+            self.live = []
+        return {"cancelled": asked, "already_gone": [], "force": force, "live": [r["job_id"] for r in self.live]}
+
+
+def _out_to_the_box(db, novel, chapter_id, *, queue_job_id: int, age_s: float = 60) -> str:
+    """One run out to a box that is well inside its bound: the case a plain reap leaves alone."""
+    _sent(db, queue_job_id)
+    return _dispatched(db, novel=novel, chapter_id=chapter_id, age_s=age_s, queue_job_id=queue_job_id)
+
+
+def test_a_kill_closes_what_is_out_and_hands_the_chapter_back(db, novel, chapter):
+    """The run is young, so a drain would wait its whole bound out. A kill does not."""
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+    box = _Box()
+    said: list[str] = []
+
+    out = drain.kill(db, box, wait_s=0, sleep=lambda _s: None, say=said.append)
+
+    assert out["confirmed"] is True and out["settled"] == {"runs": 1, "redone": 1, "parked": 0}, out
+    assert db.conn.execute("select state from agent_runs").fetchone()["state"] == "timeout"
+    assert jobs.counts(db)["ready"] == 1, "the chapter is owed another run"
+    assert box.calls == [{"all": True, "force": False}], "the ask goes to the box, not to the database"
+    assert box.reads == 2, "the box was read once before the ask and once after it"
+    assert any("1 chapter back in the queue" in line for line in said), said
+    assert jobs.draining(db), "the hold outlives the kill: the caller decides when the queue goes"
+
+
+def test_a_kill_is_not_a_silent_guest_and_spends_no_attempts(db, novel, chapter):
+    """Being killed is not the box failing to answer: the chapter comes back without burning the
+    `agent_redispatch` bound that would otherwise park it for a person."""
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _sent(db, jid, attempts=99)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+
+    out = drain.kill(db, _Box(), wait_s=0, sleep=lambda _s: None, say=lambda _s: None)
+
+    assert out["settled"] == {"runs": 1, "redone": 1, "parked": 0}, out
+    assert jobs.counts(db).get("parked", 0) == 0
+    assert drain.reap(db)["runs"] == 0, "the killed run is closed, not left for a later reap"
+
+
+def test_a_kill_holds_the_queue_before_it_asks(db, novel, chapter):
+    """A chapter handed back mid-kill must not be claimable while the kill is still working."""
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+    held: list[bool] = []
+    box = _Box()
+    box.on_cancel = lambda: held.append(jobs.draining(db))
+
+    drain.kill(db, box, wait_s=0, sleep=lambda _s: None, say=lambda _s: None)
+
+    assert held == [True], "the box was asked while the queue was still claimable"
+    assert len(held) == len(box.calls), "a second ask means the first was not believed"
+
+
+def test_a_kill_waits_for_the_run_to_die_before_it_settles(db, novel, chapter):
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+    box = _Box(clears="poll")
+
+    out = drain.kill(db, box, wait_s=30, sleep=time.sleep, poll=0.01, say=lambda _s: None)
+
+    assert out["confirmed"] is True and out["settled"]["runs"] == 1, out
+    assert box.reads > 2, "the box was never asked again after the signal"
+
+
+def test_a_kill_escalates_to_sigkill_before_it_gives_up(db, novel, chapter):
+    """A run that ignored the first signal gets the second, and only then is the queue settled."""
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+    box = _Box(clears="force")
+
+    out = drain.kill(db, box, wait_s=0, sleep=lambda _s: None, say=lambda _s: None)
+
+    assert out["confirmed"] is True, out
+    assert box.calls == [{"all": True, "force": False}, {"all": True, "force": True}], box.calls
+
+
+@pytest.mark.parametrize(
+    "box,why",
+    [
+        (_Box(reachable=False), "not answering"),
+        (_Box(reports_live=False), "older than the kill"),
+        (_Box(clears="never"), "still reports"),
+    ],
+)
+def test_a_kill_that_cannot_confirm_settles_nothing(db, novel, chapter, box, why, monkeypatch):
+    """Closing a run the box may still be inside would dispatch the same job id twice, and the
+    answer for the second dispatch would be the first run's draft."""
+    monkeypatch.setattr(drain, "KILL_ESCALATE_S", 0.05)
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+    said: list[str] = []
+
+    out = drain.kill(db, box, wait_s=0, sleep=lambda _s: None, say=said.append)
+
+    assert out["confirmed"] is False and why in out["why"], out
+    assert out["settled"] == {"runs": 0, "redone": 0, "parked": 0}
+    assert db.conn.execute("select state from agent_runs").fetchone()["state"] == "dispatched"
+    assert jobs.counts(db)["done"] == 1, "the chapter was handed back to a box that may still be running it"
+    assert any("not killed" in line for line in said), said
+
+
+def test_a_kill_with_nothing_out_asks_nothing(db, novel, chapter):
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _sent(db, jid)
+    box = _Box(live=())
+    said: list[str] = []
+
+    out = drain.kill(db, box, wait_s=0, sleep=lambda _s: None, say=said.append)
+
+    assert out == {"runs": 0, "cancelled": [], "confirmed": True, "settled": {"runs": 0, "redone": 0, "parked": 0}}, out
+    assert box.calls == [] and box.reads == 0
+    assert any("nothing to kill" in line for line in said), said
+
+
+def test_a_kill_with_no_box_says_what_it_could_not_do(db, novel, chapter):
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+
+    out = drain.kill(db, None, wait_s=0, say=lambda _s: None)
+
+    assert out["confirmed"] is False and "no scraper VM" in out["why"], out
+    assert db.conn.execute("select state from agent_runs").fetchone()["state"] == "dispatched"
+
+
+# --- the kill through the CLI: who lifts the hold, and at what interval -------
+
+
+class _CliConfig:
+    @classmethod
+    def from_env(cls, env=None):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(vm_ip="10.0.0.5", vm_port=8790, submit_token="tok")
+
+
+def _run_kill_cli(db, box, monkeypatch, *extra):
+    """`drain.main --kill` against a real queue file, with the guest replaced by `box`."""
+    monkeypatch.setenv("ARMARIUM_DB", db.path)
+    monkeypatch.setattr("app.env.Config", _CliConfig)
+    monkeypatch.setattr(drain, "VMClient", lambda *args, **kwargs: box)
+    return drain.main(["--kill", "--wait", "0", *extra])
+
+
+def test_cli_kill_releases_the_hold_only_when_confirmed(db, novel, chapter, monkeypatch):
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+
+    assert _run_kill_cli(db, _Box(), monkeypatch) == 0
+    assert not jobs.draining(db), "a confirmed standalone kill has no build behind it: the queue goes"
+    assert db.conn.execute("select state from agent_runs").fetchone()["state"] == "timeout"
+    assert jobs.counts(db)["ready"] == 1
+
+
+def test_cli_kill_keeps_the_hold_when_it_cannot_confirm(db, novel, chapter, monkeypatch):
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+
+    assert _run_kill_cli(db, _Box(reachable=False), monkeypatch) == 3
+    assert jobs.draining(db), "the guest may still be inside the run: releasing would dispatch it twice"
+    assert db.conn.execute("select state from agent_runs").fetchone()["state"] == "dispatched"
+    assert jobs.counts(db)["done"] == 1
+
+
+def test_cli_kill_keep_hold_leaves_the_hold_even_when_confirmed(db, novel, chapter, monkeypatch):
+    """An update builds under the hold, so --keep-hold must outlive a confirmed kill."""
+    _n, chapter_id = chapter
+    jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
+    _out_to_the_box(db, novel, chapter_id, queue_job_id=jid)
+
+    assert _run_kill_cli(db, _Box(), monkeypatch, "--keep-hold") == 0
+    assert jobs.draining(db)
+    assert jobs.counts(db)["ready"] == 1
+
+
+def test_cli_kill_polls_at_the_kill_interval_by_default(db, monkeypatch):
+    seen: dict = {}
+
+    def fake_kill(db_, vm, *, wait_s=None, poll=None, **_kw):
+        seen.update(wait_s=wait_s, poll=poll)
+        return {"confirmed": True}
+
+    monkeypatch.setattr(drain, "kill", fake_kill)
+    monkeypatch.setenv("ARMARIUM_DB", db.path)
+    monkeypatch.setattr("app.env.Config", _CliConfig)
+    monkeypatch.setattr(drain, "VMClient", lambda *args, **kwargs: object())
+
+    assert drain.main(["--kill"]) == 0
+    assert seen == {"wait_s": drain.KILL_CONFIRM_S, "poll": drain.KILL_POLL_S}, seen
+    assert drain.main(["--kill", "--poll", "7"]) == 0
+    assert seen["poll"] == 7.0, "an explicit --poll still wins"

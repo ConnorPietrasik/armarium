@@ -154,6 +154,16 @@ def _behaviour(**edits) -> None:
     )
 
 
+def _await(what, *, limit_s: float = 15.0):
+    """Poll `what` until it answers, so a test waits for a run to go live instead of guessing."""
+    deadline = time.monotonic() + limit_s
+    while time.monotonic() < deadline:
+        if out := what():
+            return out
+        time.sleep(0.05)
+    return what()
+
+
 @pytest.fixture(autouse=True)
 def _no_stale_behaviour():
     os.environ.pop("FAKE_PI_BEHAVIOUR", None)
@@ -496,7 +506,7 @@ def test_healthz_answers_whether_agents_could_run_now(guest):
     agents = out["agents"]
     assert agents["pi"].endswith("/pi") and agents["key"] is True
     assert agents["briefs"] == ["translator"] and "concurrency" not in agents
-    assert agents["runs"] == 0 and agents["last"] is None
+    assert agents["runs"] == 0 and agents["last"] is None and agents["live"] == []
     assert agents["router"]["pushed"] is True and agents["router"]["addrs"] == ["203.0.113.9"]
 
 
@@ -532,6 +542,112 @@ def test_the_translate_route_refuses_an_impossible_job_the_same_way_the_mock_doe
         timeout=10,
     )
     assert r.status_code == 422 and "bash" in r.json()["error"]
+
+
+# --- killing a run ----------------------------------------------------------
+
+
+def _live_run(guest, submit_to) -> tuple[dict, list, threading.Thread]:
+    """One run that is still going, and the thread and answers it belongs to."""
+    _behaviour(sleep_s=60)
+    payload = _payload(submit_to=submit_to)
+    answers: list[dict] = []
+    thread = threading.Thread(target=lambda: answers.append(guest.run_agent(payload)), daemon=True)
+    thread.start()
+    assert _await(guest.live_runs), "the run never went live"
+    return payload, answers, thread
+
+
+def test_the_box_reports_the_runs_it_is_inside(guest, submit_to):
+    """`healthz` is the app's only window into what the box is running, so it has to be there."""
+    payload, answers, thread = _live_run(guest, submit_to)
+    try:
+        live = guest.healthz()["agents"]["live"]
+        assert [r["job_id"] for r in live] == [payload["job_id"][:12]]
+        assert live[0]["role"] == "translator" and live[0]["bound_s"] == 60
+    finally:
+        guest.cancel(payload["job_id"])
+        thread.join(20)
+    assert guest.live_runs() == [], "a run that ended is still reported as live"
+
+
+def test_a_cancelled_run_is_killed_and_posts_nothing(guest, submit_to, posted):
+    payload, answers, thread = _live_run(guest, submit_to)
+    said = guest.cancel(payload["job_id"])
+    assert said["cancelled"] == [payload["job_id"][:12]], said
+    thread.join(20)
+    assert not thread.is_alive(), "the run outlived its cancel"
+    assert answers[0]["state"] == "cancelled" and answers[0]["submitted"] is False, answers
+    assert posted == [], "a run the operator killed sent its half-written draft home anyway"
+    assert guest.live_runs() == []
+
+
+def test_a_killed_chapter_runs_again_under_the_same_job_id(guest, submit_to, posted):
+    """A run's id is a digest of its inputs, so the chapter a kill hands back comes back under the
+    same id — and the mark the cancel left must not condemn the run that follows it."""
+    payload, answers, thread = _live_run(guest, submit_to)
+    guest.cancel(payload["job_id"])
+    thread.join(20)
+    assert answers[0]["state"] == "cancelled"
+    _behaviour()
+    again = guest.run_agent(payload)
+    assert again["state"] == "done" and again["submitted"] is True, again
+    assert [r["job_id"] for r in posted] == [payload["job_id"]]
+    assert sorted(posted[0]["files"]) == ["draft.md"]
+
+
+def test_a_box_with_nothing_live_says_so_rather_than_killing_something(guest):
+    """An empty box is an answer, not an error: the app reads it as "the runs are gone"."""
+    assert guest.cancel(all_live=True) == {"cancelled": [], "already_gone": [], "force": False, "live": []}
+    assert guest.cancel("a" * 64)["cancelled"] == []
+
+
+def test_a_run_waiting_for_a_slot_is_out_too_and_is_killed_before_it_starts(guest, submit_to, monkeypatch):
+    """A dispatch with no slot yet has no process to signal, but the app must still be told it is
+    out: reading an empty box as "nothing is running" and handing the chapter back is how a run the
+    operator killed gets started the moment a slot frees."""
+    entered, release = threading.Event(), threading.Event()
+    started: list[str] = []
+
+    def stub(job_id, payload):
+        started.append(job_id)
+        entered.set()
+        release.wait(20)
+        return {"ok": True, "state": "done", "files": []}
+
+    monkeypatch.setattr(guest, "_agent_run", stub)
+    one = {"base_url": "https://router.example.test/v1", "model": "workhorse", "agent_concurrency": 1}
+    holding = _payload(provider=one, submit_to=submit_to)
+    first = threading.Thread(target=guest.run_agent, args=(holding,), daemon=True)
+    first.start()
+    assert entered.wait(10), "the first run never took the slot"
+    second = threading.Thread(
+        target=guest.run_agent,
+        args=(_payload(job_id="b" * 64, provider=one, submit_to=submit_to),),
+        daemon=True,
+    )
+    second.start()
+    assert _await(lambda: [r for r in guest.live_runs() if r["queued"]]), "the second run never queued"
+    try:
+        assert [r["job_id"] for r in guest.live_runs() if r["queued"]] == ["b" * 12]
+        assert guest.cancel("b" * 64)["cancelled"] == ["b" * 12]
+    finally:
+        release.set()
+        first.join(20)
+        second.join(20)
+    assert started == [holding["job_id"]], "the killed run waited for a slot and then started anyway"
+
+
+def test_the_cancel_route_answers_the_machine_token(guest):
+    url = f"http://127.0.0.1:{guest.port}/guest/cancel"
+    assert httpx.post(url, json={"all": True}, timeout=10).status_code == 401
+    out = httpx.post(
+        url,
+        json={"all": True},
+        headers={"Authorization": "Bearer machine-token"},
+        timeout=10,
+    ).json()
+    assert out["cancelled"] == [] and out["live"] == []
 
 
 def test_a_site_that_is_only_slow_is_not_reported_as_a_refusal(tmp_path):

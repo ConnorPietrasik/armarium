@@ -153,8 +153,25 @@ if [ "$1" = "-m" ] && [ "$2" = "app.drain" ]; then
   case " $* " in *" --release "*) exit 0 ;; esac
   case " $* " in *" --hold "*) exit 0 ;; esac
   case " $* " in *--dry-run*)
-    echo "  would hold the queue for up to 1m: 1 run out to the guest, 0 jobs in hand"
-    echo "    then close and re-queue whatever the guest does not answer for (1 run and 0 jobs now)"
+    case " $* " in
+      *--kill*) echo "  would ask the guest to stop 1 run and hand 1 chapter back" ;;
+      *)
+        echo "  would hold the queue for up to 1m: 1 run out to the guest, 0 jobs in hand"
+        echo "    then close and re-queue whatever the guest does not answer for (1 run and 0 jobs now)" ;;
+    esac
+    exit 0 ;;
+  esac
+  case " $* " in *--kill*)
+    case "$behaviour" in
+      kill_refused)
+        echo "  not killed: the guest is not answering (the scraper VM is not reachable); the runs are left to their bound" >&2
+        exit 3 ;;
+      kill_fail)
+        echo "cannot kill what is out in $ARMARIUM_DB: no such queue" >&2
+        exit 2 ;;
+    esac
+    echo "  killed 1 run the guest was running"
+    echo "  killed: 1 chapter back in the queue"
     exit 0 ;;
   esac
   case "$behaviour" in
@@ -558,6 +575,48 @@ def test_dry_run_reports_a_drain_without_holding_the_queue(host):
     assert "drain --dry-run" in out["py"]
     assert "drain --release" not in out["py"], "a dry run held the queue and let it go"
     assert "would hold the queue" in out["proc"].stdout
+
+
+def test_force_kills_what_is_out_instead_of_waiting_for_it(host):
+    """--force asks the guest to stop its runs: the update goes on under the hold without the wait."""
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--force",))
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["head"] == out["v2"]
+    assert "drain --kill --keep-hold" in out["py"], out["py"]
+    assert not [call for call in out["py"].splitlines() if call == "drain "], "a force still waited the bound out"
+    assert "killed: 1 chapter back in the queue" in out["proc"].stdout
+    assert "drain --release" in out["py"], "the queue was left held by an update that finished"
+
+
+def test_a_force_whose_kill_cannot_confirm_goes_on_under_the_hold(host):
+    """A box that will not say what it is running settles nothing, and the update carries on under
+    the hold rather than orphaning a run the kill could not stop."""
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--force",), queue_behaviour="kill_refused")
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert out["head"] == out["v2"]
+    assert "drain --kill --keep-hold" in out["py"], out["py"]
+    assert any(call.startswith("compose build") for call in out["docker"])
+    assert "the kill could not settle the queue" in out["proc"].stdout + out["proc"].stderr
+    assert "drain --release" in out["py"], "the queue was left held by an update that finished"
+
+
+def test_a_force_whose_kill_cannot_read_the_queue_aborts_before_the_build(host):
+    """Exit 2 from a kill is preflight, not an unconfirmed kill: a queue the kill never
+    saw must not be built over. Only exit 3 goes on under the hold."""
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--force",), queue_behaviour="kill_fail")
+    assert out["proc"].returncode == 2, out["proc"].stdout + out["proc"].stderr
+    assert "drain --kill --keep-hold" in out["py"], out["py"]
+    assert not out["docker"], "an unreadable queue aborted the update before any build"
+    assert "cannot kill the queue" in out["proc"].stdout + out["proc"].stderr
+
+
+def test_a_dry_run_with_force_reports_a_kill_and_touches_nothing(host):
+    out = host(v1_doctor="ok", v2_doctor="ok", args=("--dry-run", "--force"))
+    assert out["proc"].returncode == 0, out["proc"].stdout + out["proc"].stderr
+    assert not out["docker"]
+    assert "drain --dry-run --kill" in out["py"]
+    assert "drain --release" not in out["py"], "a dry run held the queue and let it go"
+    assert "would ask the guest to stop 1 run" in out["proc"].stdout
 
 
 def test_a_caller_drain_timeout_beats_the_env_file(host):

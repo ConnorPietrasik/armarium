@@ -24,6 +24,8 @@ from app import scrape_contract, translate_contract
 # call is not a reason for a short read.
 CONNECT_S = 10.0
 SAFETY_NET_S = 6 * 3600.0
+# A cancel is a signal and an answer, not a run: a box that takes this long is not answering.
+CANCEL_S = 30.0
 # A liveness probe, not a job: nothing is in flight to protect.
 HEALTHZ_S = 5.0
 
@@ -163,6 +165,18 @@ class VMClient:
             translate_contract.DISPATCH_PATH,
             payload,
             scrape_refused=False,
+        )
+
+    def cancel(self, job_id: str = "", *, all_live: bool = False, force: bool = False) -> dict:
+        """Ask the guest to kill a run it is inside. `all_live` takes every run the box holds.
+
+        The guest only signals the run and answers; the run's own thread reports what happened.
+        """
+        return self._post(
+            "/guest/cancel",
+            {"job_id": job_id, "all": bool(all_live), "force": bool(force)},
+            scrape_refused=False,
+            read_s=CANCEL_S,
         )
 
     def probe(self, url: str, adapter: str | None = None) -> dict:

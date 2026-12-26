@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ from app.fetch import HttpFetcher
 from app.guest.browser import BrowserBusy, Chromium, NoBrowser
 from app.pacing import Pacer
 
-AGENT_VERSION = "1.13.0"
+AGENT_VERSION = "1.14.0"
 # This module is the guest's, and the guest is the only place adapters run: the one registry that
 # executes belongs here.
 REGISTRY = Registry(executes=True)
@@ -53,6 +54,8 @@ MAX_TOKENS_ENV = f"{AT}ARMARIUM_PI_MAX_TOKENS{AT}".strip(AT)
 CONTEXT_ENV = f"{AT}ARMARIUM_PI_CONTEXT{AT}".strip(AT)
 PI_DEFAULT_CONTEXT = 131072
 PI_OUTPUT_MARGIN = 8192
+# How long a run past its bound is given to die of the SIGKILL before the exception goes anyway.
+BOUND_KILL_S = 10.0
 DEFAULT_PI_FLAGS = (
     "--no-session",
     "--no-extensions",
@@ -126,6 +129,12 @@ class Guest:
         # (`provider.agent_concurrency`), so it can move without a guest rebuild.
         self._agent_cond = threading.Condition()
         self._agent_active = 0
+        # The runs this box is inside or about to run, by job id: what `/guest/cancel` kills and
+        # what `healthz` reports, so the app can ask for a kill and be told whether it landed.
+        self._live: dict[str, dict] = {}
+        self._queued: dict[str, str] = {}
+        self._live_lock = threading.Lock()
+        self._cancelled: set[str] = set()
         self.jobs_dir = Path(self.jobs_dir or self.state_dir / "jobs")
         self.refused_adapters: dict[str, list[str]] = REGISTRY.load_dir(self.state_dir / "adapters")["refused"]
         for site_id, problems in self.refused_adapters.items():
@@ -410,6 +419,7 @@ class Guest:
                 else "",
                 "runs": len(self.agent_runs),
                 "last": self.agent_runs[-1] if self.agent_runs else None,
+                "live": self.live_runs(),
             },
             "uptime_s": round(time.time() - self.started, 1),
         }
@@ -446,19 +456,109 @@ class Guest:
             self._agent_active -= 1
             self._agent_cond.notify_all()
 
+    def live_runs(self) -> list[dict]:
+        """What this box is running or about to run, oldest first: the app's proof a cancel landed.
+
+        A dispatch still waiting for a slot is in here too. It has no process to kill yet, but the
+        app reading an empty box as "nothing is out" and handing the chapter back is how a run the
+        operator killed gets started anyway the moment a slot frees.
+        """
+        with self._live_lock:
+            waiting = [
+                {"job_id": job_id[:12], "role": role, "seconds": 0.0, "bound_s": 0.0, "queued": True}
+                for job_id, role in self._queued.items()
+            ]
+            running = [
+                {
+                    "job_id": job_id[:12],
+                    "role": str(run["role"]),
+                    "seconds": round(time.time() - float(run["started"]), 1),
+                    "bound_s": run["bound"],
+                    "queued": False,
+                }
+                for job_id, run in sorted(self._live.items(), key=lambda kv: float(kv[1]["started"]))
+            ]
+        return waiting + running
+
+    def cancel(self, job_id: str = "", *, all_live: bool = False, force: bool = False) -> dict:
+        """Kill the run(s) this box is inside, so the app need not wait their bound out.
+
+        A killed run posts nothing home: the app has already decided what its chapter owes, and a
+        draft cut short is not that answer. Idempotent, and honest about what it found —
+        `cancelled` is what died, `live` what is still out — so a caller that must know can ask
+        again, `force` escalating to SIGKILL for a run that ignored the first.
+        """
+        with self._live_lock:
+            found = dict(self._live) if all_live else ({job_id: self._live[job_id]} if job_id in self._live else {})
+            waiting = dict(self._queued) if all_live else ({job_id: self._queued[job_id]} if job_id in self._queued else {})
+            doomed = {}
+            for id_, run in found.items():
+                # A run that already ended is not this box's to kill, and marking it cancelled would
+                # poison the next dispatch of the same job id.
+                if run["proc"].poll() is None:
+                    doomed[id_] = run
+            for id_ in [*doomed, *waiting]:
+                self._cancelled.add(id_)
+        killed = [id_[:12] for id_, run in doomed.items() if _signal_group(run["proc"], force=force)]
+        killed += [id_[:12] for id_ in waiting if id_ not in doomed]
+        gone = [id_[:12] for id_ in found if id_ not in doomed]
+        return {"cancelled": killed, "already_gone": gone, "force": bool(force), "live": [r["job_id"] for r in self.live_runs()]}
+
+    def _queue(self, job_id: str, role: str) -> None:
+        """Say a dispatch is on its way, before it waits for a slot: it is out as far as the app cares."""
+        with self._live_lock:
+            # A mark left by a cancel of an earlier run of this same id must not condemn this one.
+            self._cancelled.discard(job_id)
+            self._queued[job_id] = role
+
+    def _dequeued(self, job_id: str) -> None:
+        with self._live_lock:
+            self._queued.pop(job_id, None)
+
+    def _spawn(self, cmd: list[str], work: Path, pi_env: dict[str, str], events, job_id: str, role: str, bound: float) -> subprocess.Popen:
+        """Start `pi` in a process group of its own, and record it as live until it answers."""
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(work),
+            env=pi_env,
+            stdout=events,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        with self._live_lock:
+            self._live[job_id] = {"proc": proc, "role": role, "started": time.time(), "bound": bound}
+        return proc
+
+    def _forget(self, job_id: str) -> None:
+        with self._live_lock:
+            self._live.pop(job_id, None)
+
+    def _take_cancelled(self, job_id: str) -> bool:
+        with self._live_lock:
+            marked = job_id in self._cancelled
+            self._cancelled.discard(job_id)
+            return marked
+
     def run_agent(self, payload: dict) -> dict:
         """Answer one dispatched translation job with a real `pi` run, and post the result home."""
         job_id = str(payload.get("job_id") or "")
         role = str(payload.get("role") or "")
+        self._queue(job_id, role)
         self._take_agent_slot(self._agent_cap(payload))
+        started = time.time()
         try:
-            try:
-                bound = float(payload.get("timeout_s") or translate_contract.DEFAULT_TIMEOUT_S) or 0.0
-            except TypeError, ValueError:
-                bound = 0.0
-            self._prune_kept_runs(max(bound, 0.0) * 2)
-            started = time.time()
-            run = self._agent_run(job_id, payload)
+            self._dequeued(job_id)
+            if self._take_cancelled(job_id):
+                # Killed while it waited for a slot, so `pi` never started and there is nothing to reap.
+                self._log("armarium-agent", f"{role} run {job_id[:12]}: killed before it started")
+                run = {"state": "cancelled", "reason": "the app killed this run before it started", "ok": False, "files": []}
+            else:
+                try:
+                    bound = float(payload.get("timeout_s") or translate_contract.DEFAULT_TIMEOUT_S) or 0.0
+                except TypeError, ValueError:
+                    bound = 0.0
+                self._prune_kept_runs(max(bound, 0.0) * 2)
+                run = self._agent_run(job_id, payload)
         finally:
             self._give_agent_slot()
         run["seconds"] = round(time.time() - started, 1)
@@ -627,15 +727,23 @@ class Guest:
             pi_env = self.pi_env(work)
             timeout_s = float(payload.get("timeout_s") or translate_contract.DEFAULT_TIMEOUT_S)
             with events_path.open("wb") as events:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(work),
-                    env=pi_env,
-                    stdout=events,
-                    stderr=subprocess.PIPE,
-                    timeout=timeout_s if timeout_s > 0 else None,
-                    check=False,
-                )
+                proc = self._spawn(cmd, work, pi_env, events, job_id, role, timeout_s)
+                try:
+                    _, stderr_bytes = proc.communicate(timeout=timeout_s if timeout_s > 0 else None)
+                except subprocess.TimeoutExpired:
+                    # The bound is this box's to enforce: the whole group goes, so a `pi` that
+                    # spawned a child does not outlive its run. Then it is reported the way it
+                    # always was — the exception leaves the run unanswered, as `subprocess.run` left it.
+                    _signal_group(proc, force=True)
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        proc.wait(timeout=BOUND_KILL_S)
+                    raise
+                finally:
+                    self._forget(job_id)
+                if self._take_cancelled(job_id):
+                    return {"state": "cancelled", "reason": "the app killed this run", "ok": False, "files": []}
+                returncode = proc.returncode
+                stderr = (stderr_bytes or b"").decode("utf-8", "replace").strip()
             produced = {}
             for want in payload.get("expects") or translate_contract.ROLE_OUTPUTS.get(role, []):
                 if want.endswith("/"):
@@ -644,11 +752,10 @@ class Guest:
                 path = work / want
                 if path.is_file():
                     produced[want] = path.read_text(encoding="utf-8", errors="replace")
-            stderr = (proc.stderr or b"").decode("utf-8", "replace").strip()
             events_log = _read_events(events_path)
-            if proc.returncode != 0 and not produced:
+            if returncode != 0 and not produced:
                 keep = True
-                reason = f"pi exited {proc.returncode}: {stderr[-300:] or 'no stderr'}"
+                reason = f"pi exited {returncode}: {stderr[-300:] or 'no stderr'}"
                 self._log("armarium-agent", f"{role} run {job_id[:12]} kept {work} after failure")
                 return {
                     "state": "failed",
@@ -790,6 +897,21 @@ class Guest:
         }
 
 
+def _signal_group(proc: subprocess.Popen, *, force: bool = False) -> bool:
+    """Signal a run's whole process group, so a `pi` that spawned children dies with it.
+
+    False when there was nothing to signal. The run's own thread reaps it: waiting here too would
+    race the `communicate` that is already reading its pipes.
+    """
+    if proc.poll() is not None:
+        return False
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL if force else signal.SIGTERM)
+    except OSError:
+        return False
+    return True
+
+
 def _inside(root: Path, rel: str) -> Path:
     """A job file's path, resolved *inside* the run directory or refused."""
     given = Path(str(rel))
@@ -928,6 +1050,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, self.guest.scrape(body))
             elif self.path == translate_contract.DISPATCH_PATH:
                 self._send(202, self.guest.run_agent(body))
+            elif self.path == "/guest/cancel":
+                self._send(
+                    200,
+                    self.guest.cancel(
+                        str(body.get("job_id") or ""),
+                        all_live=bool(body.get("all")),
+                        force=bool(body.get("force")),
+                    ),
+                )
             else:
                 self._send(404, {"error": "no such route"})
         except GuestError as e:

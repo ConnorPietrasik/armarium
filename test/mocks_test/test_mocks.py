@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -356,3 +358,42 @@ def test_vm_healthz_reports_adapters_the_way_the_guest_does(site, tmp_path):
         vm.refused_adapters["shape_a"] = ["boot refused"]
         vm.apply_adapter("shape_a", source)
         assert "shape_a" not in vm.healthz()["refused_adapters"], "a refusal clears when the adapter loads, as in the guest"
+
+
+def test_the_mock_box_reports_its_live_runs_and_can_be_asked_to_kill_them(site, tmp_path):
+    """The kill's contract on the box the offline suite runs against: a run that is live, a cancel
+    that ends it, and nothing posted home for the run that was killed."""
+    with MockVM(site=site, state_dir=tmp_path) as vm:
+        vm.apply_router("router.example", ["203.0.113.7"], 443)
+        vm.faults["agent_hang"] = True
+        vm.agent_hang_s = 30.0
+        payload = {
+            "job_id": "b" * 64,
+            "role": "translator",
+            "tools": ["read", "write"],
+            "files": {"chapter.md": "# 第一章\n"},
+            "timeout_s": 60,
+        }
+        answers: list[tuple[int, dict]] = []
+        thread = threading.Thread(target=lambda: answers.append(vm.translate(payload)), daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not vm.live_runs() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        try:
+            assert [r["job_id"] for r in vm.live_runs()] == ["b" * 12]
+            assert vm.healthz()["agents"]["live"][0]["role"] == "translator"
+            said = httpx.post(
+                f"http://{vm.host}:{vm.port}/guest/cancel",
+                json={"all": True},
+                headers={"Authorization": "Bearer vm-token"},
+                timeout=10,
+            ).json()
+            assert said["cancelled"] == ["b" * 12], said
+        finally:
+            thread.join(20)
+        assert not thread.is_alive(), "the run outlived its cancel"
+        assert vm.live_runs() == [], "a run that ended is still reported as live"
+        status, out = answers[0]
+        assert status == 202 and out["state"] == "cancelled" and out["submitted"] is False, out
+        assert vm.agent_results == [], "a run the app killed posted its draft home anyway"

@@ -108,7 +108,14 @@ class MockVM:
             "wrong_job_id": False,
             "agent_without_router": False,
             "no_pi": False,
+            # A run that stays live until it is cancelled or `agent_hang_s` passes, so a test can
+            # have something out to the box the way a real guest has one.
+            "agent_hang": False,
         }
+        self.agent_hang_s = 60.0
+        self.live: dict[str, dict] = {}
+        self._live_lock = threading.Lock()
+        self.cancelled: list[str] = []
         self._server: QuietServer | None = None
         self._thread: threading.Thread | None = None
         self._last_probe: dict | None = None
@@ -475,6 +482,9 @@ class MockVM:
         if not isinstance(files, dict) or not translate_contract.has_required_input(role, files):
             return 422, {"error": f"job for {role} has no {translate_contract.required_input(role)}"}
 
+        if self.faults["agent_hang"]:
+            return self._hang(str(payload.get("job_id") or ""), role, float(payload.get("timeout_s") or 0))
+
         self.translate_jobs.append(payload)
         work = self.state_dir / "jobs" / str(payload.get("job_id"))
         scripted = self.scripted(payload)
@@ -555,6 +565,51 @@ class MockVM:
             "response": reply,
         }
 
+    def cancel(self, job_id: str = "", *, all: bool = False, force: bool = False) -> dict:
+        """Kill the runs this box is inside, the way the real guest does: nothing posts home for them."""
+        with self._live_lock:
+            found = dict(self.live) if all else ({job_id: self.live[job_id]} if job_id in self.live else {})
+            for run in found.values():
+                run["cancelled"] = True
+                run["release"].set()
+            self.cancelled.extend(id_[:12] for id_ in found)
+            live = [id_[:12] for id_ in self.live]
+        return {"cancelled": [id_[:12] for id_ in found], "already_gone": [], "force": bool(force), "live": live}
+
+    def live_runs(self) -> list[dict]:
+        """What this box is running now, the way the real guest reports it in `healthz`."""
+        with self._live_lock:
+            return [
+                {
+                    "job_id": id_[:12],
+                    "role": str(run["role"]),
+                    "seconds": round(time.time() - float(run["started"]), 1),
+                    "bound_s": run["bound"],
+                }
+                for id_, run in sorted(self.live.items(), key=lambda kv: float(kv[1]["started"]))
+            ]
+
+    def _hang(self, job_id: str, role: str, bound: float) -> tuple[int, dict]:
+        """Stay inside one run until it is cancelled or its own bound passes, as a real run does."""
+        gate = threading.Event()
+        with self._live_lock:
+            self.live[job_id] = {"release": gate, "cancelled": False, "started": time.time(), "role": role, "bound": bound}
+        try:
+            gate.wait(timeout=self.agent_hang_s)
+        finally:
+            with self._live_lock:
+                run = self.live.pop(job_id, None)
+        killed = bool(run and run["cancelled"])
+        message = f"run {job_id[:12]} killed" if killed else f"run {job_id[:12]} ran out of its bound"
+        self.journal.append({"ts": time.time(), "unit": "armarium-agent", "message": message})
+        return 202, {
+            "accepted": True,
+            "job_id": job_id,
+            "submitted": False,
+            "state": "cancelled" if killed else "unsubmitted",
+            "reason": message,
+        }
+
     def _job_dir(self, work: Path, inputs: dict, produced: dict) -> None:
         """Lay the run out the way the real runner does, and clean up after it."""
         for rel, text in sorted(inputs.items()):
@@ -613,6 +668,7 @@ class _Handler(BaseHTTPRequestHandler):
                         "router": vm.router_state(),
                         "router_sha256": vm.pushed_router_sha(),
                         "runs": len(vm.dispatches),
+                        "live": vm.live_runs(),
                         "key": bool(vm.model_key),
                         "key_sha256": scrape_contract.key_sha256(vm.model_key),
                     },
@@ -664,6 +720,15 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == translate_contract.DISPATCH_PATH:
                 status, out = vm.translate(body)
                 return self._send(status, out)
+            if self.path == "/guest/cancel":
+                return self._send(
+                    200,
+                    vm.cancel(
+                        str(body.get("job_id") or ""),
+                        all=bool(body.get("all")),
+                        force=bool(body.get("force")),
+                    ),
+                )
         except ValueError as e:
             return self._send(422, {"error": str(e)})
         except Blocked as e:

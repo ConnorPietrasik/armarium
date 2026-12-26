@@ -83,7 +83,7 @@ sync:
 	@echo "nothing new is pushed unless the guest disagrees; 'make sync DRY=1' reports the difference only"
 
 update:
-	$(ENV_LOAD); ./deploy/update.sh $(if $(REF),--ref $(REF),) $(if $(DRY),--dry-run,) $(if $(filter command line,$(origin ARMARIUM_DEPS_MAX_AGE_DAYS)),--deps-max-age $(ARMARIUM_DEPS_MAX_AGE_DAYS),)
+	$(ENV_LOAD); ./deploy/update.sh $(if $(REF),--ref $(REF),) $(if $(DRY),--dry-run,) $(if $(FORCE),--force,) $(if $(filter command line,$(origin ARMARIUM_DEPS_MAX_AGE_DAYS)),--deps-max-age $(ARMARIUM_DEPS_MAX_AGE_DAYS),)
 
 doctor:
 	@echo "the doctor is the deploy gate: green before a restart, and after every sync"

@@ -27,7 +27,7 @@ fi
 # The host venv is still needed: this script reads the queue out of the database directly, and the
 # doctor it ends with runs from this checkout.
 PY="${PYTHON:-$REPO/.venv/bin/python}"
-DRY=0; REF=""; STACK_TOUCHED=0; DEPS_MAX_AGE_ARG=""
+DRY=0; REF=""; STACK_TOUCHED=0; DEPS_MAX_AGE_ARG=""; FORCE=0
 while [ $# -gt 0 ]; do case "$1" in
   --ref)
     if [ $# -lt 2 ] || [ -z "$2" ]; then echo "--ref needs a revision (try --ref <sha>)" >&2; exit 2; fi
@@ -35,10 +35,11 @@ while [ $# -gt 0 ]; do case "$1" in
   --deps-max-age)
     if [ $# -lt 2 ] || [ -z "$2" ]; then echo "--deps-max-age needs a value (try --deps-max-age <positive integer>)" >&2; exit 2; fi
     DEPS_MAX_AGE_ARG="$2"; shift 2;;
+  --force) FORCE=1; shift;;
   --dry-run) DRY=1; shift;;
   --unit) echo "--unit is gone: the app is three compose services now, and 'docker compose up -d' recreates" \
     "whichever changed." >&2; exit 2;;
-  *) echo "unknown argument: $1 (try --dry-run, --deps-max-age)" >&2; exit 2;; esac; done
+  *) echo "unknown argument: $1 (try --dry-run, --deps-max-age, --force)" >&2; exit 2;; esac; done
 if [ "$DRY" = "0" ]; then
   # Deps age floor (Servitor's IMAGE_MAX_AGE_DAYS, default 7): computed immediately after
   # argument parsing, before the DB / docker / revision preflights, the precondition
@@ -64,11 +65,29 @@ fi
 # which is the backstop for the one exit no trap covers.
 drain_hold() { # a queue this cannot read, or a bad ARMARIUM_DRAIN_TIMEOUT_S, is preflight (exit 2)
   if [ "$DRY" = "1" ]; then
-    "$PY" -m app.drain --dry-run || { echo "cannot read the queue in $ARMARIUM_DB with $PY: preflight, nothing was touched (exit 2)" >&2; exit 2; }
+    if [ "$FORCE" = "1" ]; then
+      "$PY" -m app.drain --dry-run --kill || { echo "cannot read the queue in $ARMARIUM_DB with $PY: preflight, nothing was touched (exit 2)" >&2; exit 2; }
+    else
+      "$PY" -m app.drain --dry-run || { echo "cannot read the queue in $ARMARIUM_DB with $PY: preflight, nothing was touched (exit 2)" >&2; exit 2; }
+    fi
     return
   fi
   # A drain that fails part-way may already have closed and re-queued runs (it releases the hold
   # on its way out), so only the stack is untouched here: no rebuild has started.
+  if [ "$FORCE" = "1" ]; then
+    # `--force` asks the guest to stop its runs instead of waiting their bound out. A kill that
+    # cannot confirm (exit 3) settles nothing and says why, and the hold it set stays: the build then goes on
+    # under it rather than orphaning a run, which is what a drain that ran out of budget does too.
+    # Any other failure (exit 2: a queue this cannot read) is preflight, like a drain's — abort
+    # before any rebuild instead of building over a queue the kill never saw.
+    rc=0; "$PY" -m app.drain --kill --keep-hold || rc=$?
+    case "$rc" in
+      0) ;;
+      3) echo "  the kill could not settle the queue (see above); the hold stays and the build goes on under it" >&2 ;;
+      *) echo "cannot kill the queue in $ARMARIUM_DB with $PY: preflight, nothing was touched (exit 2)" >&2; exit 2 ;;
+    esac
+    return
+  fi
   "$PY" -m app.drain || { echo "cannot drain the queue in $ARMARIUM_DB with $PY: aborting before any rebuild (exit 2)" >&2; exit 2; }
 }
 drain_release() { "$PY" -m app.drain --release >/dev/null 2>&1 || true; }

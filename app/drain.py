@@ -15,6 +15,10 @@ which no trap covers — is the one that cannot clear it.
 own bound has already passed. A run the update abandons *young* is left to the loop that picks the
 chapter up again — `silent_run_guard` waits for it, re-dispatches it, and closes it only once the
 chapter has had `agent_redispatch` more tries. Nothing here starts or stops work on a timer.
+
+`kill` is the same settling for an operator who will not wait: the guest is asked to stop its runs,
+and only once the box has said they are gone is the queue settled. See `kill` for why it is that way
+round.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ import time
 
 from app import jobs, repo, translate_contract
 from app.db import DB
+from app.vm_client import VMClient, VMError
 
 # How long the hold outlives the wait. The build and the recreate run with the queue held and a
 # cold build is minutes, so this is a backstop for the exit no trap can cover, not a plan.
@@ -47,6 +52,12 @@ SAYS_MAX = 10
 # `timeout_s` and *then* posts what happened, so closing at the bound itself would close over an
 # answer that is already on its way.
 REAP_GRACE_S = 60.0
+# How long a kill waits for the guest to say the run it was told to kill is gone, how long it gives
+# a SIGTERM before escalating to SIGKILL, and how often it looks while it waits.
+KILL_CONFIRM_S = 20.0
+KILL_ESCALATE_S = 5.0
+KILL_POLL_S = 0.5
+KILLED_REASON = "the operator killed the run"
 
 
 def in_flight(db: DB) -> tuple[int, int]:
@@ -138,7 +149,7 @@ def _latest_run_id(db: DB, run: dict) -> str | None:
     return None if row is None else str(row["job_id"])
 
 
-def reap(db: DB, *, ts: float | None = None) -> dict:
+def reap(db: DB, *, ts: float | None = None, killed: bool = False) -> dict:
     """Close the runs the guest will not answer for, and hand their work back to the queue.
 
     The bound is the guest's own (`agent_timeout_s`, the `timeout_s` its run is killed at), so a run
@@ -152,17 +163,25 @@ def reap(db: DB, *, ts: float | None = None) -> dict:
     the guard applies. Work is handed back once per scope, from the newest run in it: an older
     orphan superseded by a run that answered, is still young, or was already handed back has its
     row closed, but hands nothing back a second time.
+
+    `killed` is the same close for a run an operator cancelled rather than one that went silent:
+    every run out is closed whatever its age, and the hand-back spends no attempts, because being
+    killed is not the guest failing to answer.
     """
     now = repo.now() if ts is None else ts
     bound = agent_bound(db)
     again = translate_contract.redispatches(db.setting("provider"))
+    said = KILLED_REASON if killed else f"the guest answered nothing for {bound:.0f}s"
+    # A kill closes what is out *now*, so the cutoff is the instant itself, a second wide to catch a
+    # run recorded in the same one. The hold is already in force, so nothing newer can appear.
+    cutoff = now + 1.0 if killed else orphan_cutoff(db, ts=now)
     redone = parked = 0
     # Close and hand back under one BEGIN IMMEDIATE (close_dispatched_before nests as a savepoint),
     # so an answer or another actor deciding the row cannot land between the close and the hand-back
     # and be clobbered by it — and a failure in either half rolls both back, leaving the run
     # `dispatched` for a later reap instead of closed with nothing handed back.
     with db.write_transaction():
-        closed = repo.close_dispatched_before(db, orphan_cutoff(db, ts=now), reason=f"the guest answered nothing for {bound:.0f}s", ts=now)
+        closed = repo.close_dispatched_before(db, cutoff, reason=said, ts=now)
         if not closed:
             return {"runs": 0, "redone": 0, "parked": 0}
         groups: dict[tuple[str, int, str], list[dict]] = {}
@@ -182,8 +201,7 @@ def reap(db: DB, *, ts: float | None = None) -> dict:
             # has already been decided by someone else.
             if job is None or job.get("state") not in ("done", "claimed"):
                 continue
-            said = f"the guest answered nothing for {bound:.0f}s"
-            if int(job.get("attempts") or 0) > again:
+            if not killed and int(job.get("attempts") or 0) > again:
                 jobs.park(db, int(queue_id), said)
                 parked += 1
             elif jobs.redo(db, int(queue_id), reason=said) == 1:
@@ -194,8 +212,101 @@ def reap(db: DB, *, ts: float | None = None) -> dict:
     if parked:
         give_back.append(f"{_plural(parked, 'chapter')} parked for a person")
     detail = f"; {', '.join(give_back)}" if give_back else "; nothing handed back"
-    db.event("agent", f"{_plural(len(closed), 'run')} the guest never answered for were closed{detail}")
+    went = "were killed" if killed else "the guest never answered for were closed"
+    db.event("agent", f"{_plural(len(closed), 'run')} {went}{detail}")
     return {"runs": len(closed), "redone": redone, "parked": parked}
+
+
+def _ask_what_is_live(vm: VMClient) -> tuple[list[dict] | None, str]:
+    """`(what the guest says it is running, why it could not say so)`.
+
+    A guest that will not answer, and a guest that answers without a `live` list at all, are
+    different failures with different fixes — one is a box that is down, the other an image older
+    than the kill — and neither may be read as an empty box.
+    """
+    try:
+        info = vm.healthz()
+    except VMError as e:
+        return None, f"the guest is not answering ({e.reason})"
+    agents = info.get("agents") if isinstance(info, dict) else None
+    live = agents.get("live") if isinstance(agents, dict) else None
+    if not isinstance(live, list):
+        return None, "the guest will not say what it is running (an image older than the kill)"
+    return live, ""
+
+
+def kill(
+    db: DB,
+    vm: VMClient | None,
+    *,
+    wait_s: float | None = None,
+    sleep=time.sleep,
+    say=print,
+    poll: float = KILL_POLL_S,
+) -> dict:
+    """Cancel what the guest is running and hand the chapters back, instead of waiting their bound out.
+
+    The guest is the only place a run can be stopped, so this asks it first and settles the queue
+    only once the box has said the run is gone. Re-dispatching a chapter whose run is still out
+    would send the same job id twice — a run's id is a digest of its inputs — and the answer that
+    came back for the second dispatch would be the first run's draft, written by a run the operator
+    had just killed. A box that will not answer, or a run that will not die, is therefore reported
+    and left to its bound: that wait is what this skips when it can, not a reason to guess.
+
+    The hold is left set, as `drain`'s is: the caller decides when the queue may go.
+    """
+    wait = KILL_CONFIRM_S if wait_s is None else wait_s
+    hold(db, wait + HOLD_SLACK_S)
+    out, in_hand = in_flight(db)
+    say(f"  killing: {_plural(out, 'run')} out to the guest, {_plural(in_hand, 'job')} in hand")
+
+    def refused(why: str) -> dict:
+        say(f"  not killed: {why}")
+        return {"runs": out, "cancelled": [], "confirmed": False, "why": why, "settled": {"runs": 0, "redone": 0, "parked": 0}}
+
+    if out == 0:
+        say("  nothing is out to the guest: there is nothing to kill")
+        return {"runs": 0, "cancelled": [], "confirmed": True, "settled": {"runs": 0, "redone": 0, "parked": 0}}
+    if vm is None:
+        return refused("no scraper VM is configured, so there is nothing to ask; the runs are left to their bound")
+    live, why = _ask_what_is_live(vm)
+    if live is None:
+        return refused(f"{why}; the runs are left to their bound")
+    try:
+        cancelled = [str(x) for x in (vm.cancel(all_live=True).get("cancelled") or [])]
+    except VMError as e:
+        return refused(f"the guest would not take the kill ({e.reason}); the runs are left to their bound")
+    deadline = time.monotonic() + wait
+    while live and time.monotonic() < deadline:
+        sleep(poll)
+        live, why = _ask_what_is_live(vm)
+    if live:
+        # One read before escalating: a box that took the signal has usually already said so.
+        live, why = _ask_what_is_live(vm)
+    if live:
+        # A run that ignored the first signal gets the second, and its own window to die in: the
+        # box has to kill the group and reap it before `healthz` can say it is gone.
+        with contextlib.suppress(VMError):
+            vm.cancel(all_live=True, force=True)
+        deadline = time.monotonic() + KILL_ESCALATE_S
+        while live and time.monotonic() < deadline:
+            sleep(poll)
+            live, why = _ask_what_is_live(vm)
+    if live is None:
+        return refused(f"{why}; nothing was closed")
+    if live:
+        names = ", ".join(str(r.get("job_id") or "?") for r in live[:5])
+        return refused(f"the guest still reports {names} running; nothing was closed and the runs are left to their bound")
+    if cancelled:
+        say(f"  killed {_plural(len(cancelled), 'run')} the guest was running")
+    settled = reap(db, killed=True)
+    give_back = []
+    if settled["redone"]:
+        give_back.append(f"{_plural(settled['redone'], 'chapter')} back in the queue")
+    if settled["parked"]:
+        give_back.append(f"{_plural(settled['parked'], 'chapter')} parked for a person")
+    say(f"  killed: {', '.join(give_back) or 'nothing had a chapter to hand back'}")
+    return {"runs": out, "cancelled": cancelled, "confirmed": True, "settled": settled}
 
 
 def hold(db: DB, seconds: float, *, by: str = "deploy/update.sh") -> None:
@@ -363,8 +474,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--release", action="store_true", help="let the queue go and stop (every exit of deploy/update.sh says this)")
     ap.add_argument("--hold", action="store_true", help="set the hold and stop (a rollback re-holds after the new stack was released)")
+    ap.add_argument(
+        "--kill",
+        action="store_true",
+        help="ask the guest to stop its runs and hand the chapters back, instead of waiting their bound out",
+    )
+    ap.add_argument(
+        "--keep-hold",
+        action="store_true",
+        help="leave the hold set after a --kill (an update builds under it); without it, a confirmed kill releases it",
+    )
     ap.add_argument("--dry-run", action="store_true", help="report what a drain would do and touch nothing")
-    ap.add_argument("--poll", type=float, default=POLL_S, help="seconds between reads of the queue")
+    ap.add_argument("--poll", type=float, default=None, help="seconds between reads (default: 0.5s for --kill, 2s for a drain)")
     args = ap.parse_args(argv)
 
     path = (os.environ.get("ARMARIUM_DB") or "").strip()
@@ -406,6 +527,40 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return 0
 
+    if args.kill:
+        from app.env import Config
+
+        cfg = Config.from_env()
+        vm = VMClient(cfg.vm_ip, cfg.vm_port, cfg.submit_token) if cfg.vm_ip else None
+        if args.dry_run:
+            runs, jobs_in_hand = in_flight(db)
+            print(f"  would ask the guest to stop {_plural(runs, 'run')} and hand their chapters back")
+            print(f"    now: {_plural(runs, 'run')} out to the guest, {_plural(jobs_in_hand, 'job')} in hand")
+            if vm is None:
+                print("    no scraper VM is configured: nothing could be killed")
+            else:
+                live, why = _ask_what_is_live(vm)
+                print(f"    {why or str(len(live)) + ' run(s) out to the guest'}")
+            return 0
+        try:
+            out = kill(
+                db,
+                vm,
+                wait_s=args.wait if args.wait is not None else KILL_CONFIRM_S,
+                poll=args.poll if args.poll is not None else KILL_POLL_S,
+            )
+        except (sqlite3.Error, OSError) as e:
+            # Leave the hold set: it expires on its own, and releasing it over a kill that
+            # did not settle would let loops dispatch into runs the guest may still hold.
+            print(f"cannot kill what is out in {path}: {e}", file=sys.stderr)
+            return 2
+        if out["confirmed"] and not args.keep_hold:
+            # A confirmed kill on its own is followed by no build, so this call lifts the hold.
+            # An unconfirmed one keeps it, and --keep-hold keeps it for the build that follows.
+            with contextlib.suppress(sqlite3.Error):
+                release(db)
+        return 0 if out["confirmed"] else 3
+
     def bye(signum: int, _frame) -> None:
         with contextlib.suppress(sqlite3.Error):
             release(db)
@@ -424,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
         print("--wait cannot be negative", file=sys.stderr)
         return 2
     try:
-        drain(db, wait_s=wait, dry=args.dry_run, poll=args.poll)
+        drain(db, wait_s=wait, dry=args.dry_run, poll=args.poll if args.poll is not None else POLL_S)
     except (sqlite3.Error, OSError) as e:
         print(f"cannot drain {path}: {e}", file=sys.stderr)
         return 2

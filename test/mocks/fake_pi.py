@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -47,6 +48,11 @@ def main() -> int:
         target.write_text(str(text), encoding="utf-8")
     if scripted.get("side_effect"):
         pathlib.Path(scripted["side_effect"]).write_text("the agent wrote outside its directory", encoding="utf-8")
+
+    # A run that takes a while, so a test can have one live and cancel it.
+    nap = float(scripted.get("sleep_s") or 0)
+    if nap > 0:
+        time.sleep(nap)
 
     for event in scripted.get("events") or DEFAULT_EVENTS:
         print(json.dumps(event))

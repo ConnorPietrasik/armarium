@@ -213,6 +213,15 @@ screen, which says the queue is held and how much of the hold is left.
 `python -m app.drain --release` clears a hold by hand; a hold from a
 killed update expires on its own.
 
+When you would rather not wait at all, `python -m app.drain --kill`
+(or `sudo make update FORCE=1`) asks the guest to stop its runs and
+hands the chapters back at once. The guest is the only place a run can
+be stopped, so nothing is closed until the box has said the run is
+gone: a run's id is a digest of its inputs, so re-dispatching a chapter
+whose run is still out would send the same id twice and take the first
+run's draft for the second one's answer. A box that will not answer, or
+a run that will not die, is reported and left to its bound.
+
 ## The API contract
 
 `openapi.json` at the repo root is the HTTP contract of the UI listener:
