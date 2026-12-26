@@ -584,18 +584,16 @@ def test_the_app_pushes_the_router_and_the_guest_reports_what_it_holds(agent, cl
     assert out["restart"] is False and "in_effect" in out
 
     on_disk = json.loads((agent.router_conf).read_text(encoding="utf-8"))
-    assert on_disk["host"] == "router.example" and on_disk["addrs"] == ["203.0.113.7"]
-    assert on_disk["port"] == 443 and on_disk["note"] == "provider moved"
-    assert set(on_disk) >= {"host", "addrs", "port"}
+    assert len(on_disk["exceptions"]) == 1
+    entry = on_disk["exceptions"][0]
+    assert entry["host"] == "router.example" and entry["addrs"] == ["203.0.113.7"]
+    assert entry["port"] == 443 and entry["note"] == "provider moved"
 
     health = client.healthz()
-    assert health["router"] == {
-        "pushed": True,
-        "host": "router.example",
-        "addrs": ["203.0.113.7"],
-        "port": 443,
-        "pushed_utc": health["router"]["pushed_utc"],
-    }
+    assert health["router"]["pushed"] is True
+    assert health["router"]["exceptions"][0]["host"] == "router.example"
+    assert health["router"]["exceptions"][0]["addrs"] == ["203.0.113.7"]
+    assert health["router"]["exceptions"][0]["port"] == 443
 
 
 def test_a_router_exception_is_addresses_and_not_names(agent, client):
@@ -614,7 +612,7 @@ def test_a_router_exception_is_addresses_and_not_names(agent, client):
             timeout=10,
         )
         assert r.status_code == 422, (bad, r.status_code, r.text)
-    assert agent.router_state() == {"pushed": False}
+    assert agent.router_state() == {"pushed": False, "exceptions": []}
     assert not agent.router_conf.exists()
 
     ok = httpx.post(
@@ -686,7 +684,7 @@ def test_the_mock_and_the_real_guest_answer_the_push_the_same_way(agent, client,
         assert real["applied"] == fake["applied"] and set(real) == set(fake)
         # Two separate pushes, so the wall-clock stamp can straddle a second between them.
         real_state, fake_state = client.healthz()["router"], vm.healthz()["router"]
-        assert real_state.pop("pushed_utc") and fake_state.pop("pushed_utc")
+        assert real_state["exceptions"][0].pop("pushed_utc") and fake_state["exceptions"][0].pop("pushed_utc")
         assert fake_state == real_state
         assert vm.healthz()["firewall"]["egress"]["hosts_pin"] == f"{payload['host']} -> 203.0.113.7"
 
@@ -729,3 +727,40 @@ def test_a_top_up_asks_the_real_guest_for_exactly_the_pages_named(split_site, ag
     topped = client.fetch_pages(seed, extra=[piece], limit=3)
     assert [p["url"] for p in topped["pages"]] == [piece], topped["pages"]
     assert topped["pages"][0]["asked_for"] is True, topped["pages"][0]
+
+
+def test_router_pushes_merge_and_a_second_endpoint_is_kept(agent, client):
+    """Two providers means two exceptions; pushing one must not evict the other."""
+    first = client.push_router("router.example", ["203.0.113.7"], 443)
+    second = client.push_router("other.example", ["198.51.100.4"], 8443)
+    assert second["sha256"] != first["sha256"], "the set digest moved when the set grew"
+    state = agent.router_state()
+    assert state["pushed"] is True and len(state["exceptions"]) == 2
+    hosts = {e["host"]: e["addrs"] for e in state["exceptions"]}
+    assert hosts == {"router.example": ["203.0.113.7"], "other.example": ["198.51.100.4"]}
+    # Re-pushing the first with new addresses replaces only its own entry.
+    client.push_router("router.example", ["203.0.113.8"], 443)
+    hosts = {e["host"]: e["addrs"] for e in agent.router_state()["exceptions"]}
+    assert hosts == {"router.example": ["203.0.113.8"], "other.example": ["198.51.100.4"]}
+
+
+def test_model_probe_uses_the_guest_own_key(agent, client):
+    agent.api_key = "key-one"
+    client.push_router("router.example", ["203.0.113.7"], 443)
+    from app import scrape_contract
+
+    out = client.model_probe("http://127.0.0.1:9/v1/models")
+    assert out["key_sha256"] == scrape_contract.key_sha256("key-one")
+
+
+def test_router_removal_takes_one_exception_out_and_is_idempotent(agent, client):
+    client.push_router("router.example", ["203.0.113.7"], 443)
+    client.push_router("other.example", ["198.51.100.4"], 8443)
+    out = client.remove_router("router.example", 443)
+    assert out["removed"] is True and out["changed"] is True, out
+    assert [e["host"] for e in agent.router_state()["exceptions"]] == ["other.example"]
+    again = client.remove_router("router.example", 443)
+    assert again["removed"] is False and again["changed"] is False, again
+    client.remove_router("other.example", 8443)
+    assert agent.router_state() == {"pushed": False, "exceptions": []}
+    assert not agent.router_conf.exists()

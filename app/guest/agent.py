@@ -144,13 +144,13 @@ class Guest:
         self.agent_root.mkdir(parents=True, exist_ok=True)
         self.browser = self.browser or Chromium(proxy=self.proxy or "", profiles=self.state_dir / "browsers")
         self.router_conf = Path(self.router_conf or self.state_dir / "router-exception.json")
-        self.router: dict = {}
+        self.router: dict = {"exceptions": []}
         if self.router_conf.exists():
             try:
                 back = json.loads(self.router_conf.read_text(encoding="utf-8"))
-                self.router = back if isinstance(back, dict) else {}
+                self.router = {"exceptions": scrape_contract.router_exceptions(back)}
             except ValueError, OSError:
-                self.router = {}
+                self.router = {"exceptions": []}
 
     def _load_probe_cache(self) -> None:
         self.probe_cache_path = self.state_dir / "probe_cache.json"
@@ -191,8 +191,11 @@ class Guest:
         except OSError as e:
             self.reload_requests_stuck = str(e)
 
+    def _exceptions(self) -> list[dict]:
+        return list((self.router or {}).get("exceptions") or [])
+
     def apply_router(self, host: str, addrs: list[str], port: int = 443, note: str = "") -> dict:
-        """Open the model router to the agent's own uid, by literal address."""
+        """Open a model router to the agent's own uid, by literal address. Merges by (host, port)."""
         host = host.strip()
         if not host or len(host) > 253 or any(c.isspace() for c in host):
             raise GuestError(f"router host is not a host: {host!r}", status=422)
@@ -208,36 +211,30 @@ class Guest:
             literals = [str(ipaddress.ip_address(str(a).strip())) for a in addrs]
         except ValueError as e:
             raise GuestError(f"router addresses must be literal addresses, not names: {e}", status=422) from e
-        payload = json.dumps(
-            {
-                "host": host,
-                "addrs": literals,
-                "port": port,
-                "note": note,
-                "pushed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            },
-            indent=1,
-        )
-        digest = scrape_contract.router_sha256(host, literals, port)
+        entry = {
+            "host": host,
+            "addrs": literals,
+            "port": port,
+            "note": note,
+            "pushed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
         with self._lock:
-            before = (
-                scrape_contract.router_sha256(
-                    str(self.router.get("host") or ""),
-                    [str(a) for a in self.router.get("addrs") or []],
-                    int(self.router.get("port") or 0),
-                )
-                if self.router and self.router.get("addrs")
-                else ""
-            )
+            exceptions = [
+                e for e in self._exceptions() if (str(e.get("host") or "").lower(), int(e.get("port") or 0)) != (host.lower(), port)
+            ]
+            exceptions.append(entry)
+            payload = json.dumps({"exceptions": exceptions}, indent=1)
+            digest = scrape_contract.router_sha256_set(exceptions)
+            before = scrape_contract.router_sha256_set(self._exceptions()) if self._exceptions() else ""
             try:
                 self.router_conf.parent.mkdir(parents=True, exist_ok=True)
                 _atomic_write(self.router_conf, payload)
                 back = json.loads(self.router_conf.read_text(encoding="utf-8"))
             except (OSError, ValueError) as e:
                 raise GuestError(f"cannot write the router exception at {self.router_conf}: {e}") from e
-            if [str(a) for a in back.get("addrs") or []] != literals or int(back.get("port") or 0) != port:
+            if scrape_contract.router_sha256_set(scrape_contract.router_exceptions(back)) != digest:
                 raise GuestError(f"router exception read back as {back}, expected {payload}")
-            self.router = back
+            self.router = {"exceptions": exceptions}
             self._request_firewall_reload(digest)
         self._log(
             "armarium-nft",
@@ -251,10 +248,60 @@ class Guest:
             "restart": False,
         }
 
+    def remove_router(self, host: str, port: int = 443) -> dict:
+        """Take one router exception out of the set, by (host, port). Idempotent."""
+        host = str(host or "").strip()
+        if not host or len(host) > 253 or any(c.isspace() for c in host):
+            raise GuestError(f"router host is not a host: {host!r}", status=422)
+        try:
+            port = int(port)
+        except (TypeError, ValueError) as e:
+            raise GuestError(f"router port is not a number: {port!r}", status=422) from e
+        if not 0 < port < 65536:
+            raise GuestError(f"router port out of range: {port}", status=422)
+        with self._lock:
+            remaining = [
+                e for e in self._exceptions() if (str(e.get("host") or "").lower(), int(e.get("port") or 0)) != (host.lower(), port)
+            ]
+            if len(remaining) == len(self._exceptions()):
+                return {
+                    "removed": False,
+                    "host": host,
+                    "port": port,
+                    "sha256": scrape_contract.router_sha256_set(self._exceptions()) if self._exceptions() else "",
+                    "changed": False,
+                    "restart": False,
+                }
+            if remaining:
+                payload = json.dumps({"exceptions": remaining}, indent=1)
+                digest = scrape_contract.router_sha256_set(remaining)
+                try:
+                    self.router_conf.parent.mkdir(parents=True, exist_ok=True)
+                    _atomic_write(self.router_conf, payload)
+                    back = json.loads(self.router_conf.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as e:
+                    raise GuestError(f"cannot write the router exception at {self.router_conf}: {e}") from e
+                if scrape_contract.router_sha256_set(scrape_contract.router_exceptions(back)) != digest:
+                    raise GuestError(f"router exception read back as {back}, expected {payload}")
+                self.router = {"exceptions": remaining}
+                self._request_firewall_reload(digest)
+            else:
+                try:
+                    self.router_conf.unlink(missing_ok=True)
+                except OSError as e:
+                    raise GuestError(f"cannot remove the router exception at {self.router_conf}: {e}") from e
+                self.router = {"exceptions": []}
+                # "none" names the request file; the script's empty-set path
+                # cleans every request file once it has installed no exception.
+                self._request_firewall_reload("none")
+                digest = ""
+        self._log("armarium-nft", f"router exception removed: {host} port {port}; armarium-nft.path reinstalls the rules")
+        return {"removed": True, "host": host, "port": port, "sha256": digest, "changed": True, "restart": False}
+
     def model_probe(self, models_url: str = "") -> dict:
-        """Call the model router with the key this box was built with, and report what came back."""
+        """Call the model router with the one key this box was built with, and report what came back."""
         url = str(models_url or "").strip()
-        if not (self.router or {}).get("addrs"):
+        if not self._exceptions():
             out = scrape_contract.model_probe(
                 url,
                 self.api_key,
@@ -273,14 +320,21 @@ class Guest:
 
     def router_state(self) -> dict:
         """What this box was told it may reach, as the pushed file says — not as the app hoped."""
-        if not self.router:
-            return {"pushed": False}
+        exceptions = self._exceptions()
+        if not exceptions:
+            return {"pushed": False, "exceptions": []}
         return {
             "pushed": True,
-            "host": str(self.router.get("host") or ""),
-            "addrs": [str(a) for a in self.router.get("addrs") or []],
-            "port": int(self.router.get("port") or 0),
-            "pushed_utc": str(self.router.get("pushed_utc") or ""),
+            "exceptions": [
+                {
+                    "host": str(e.get("host") or ""),
+                    "addrs": [str(a) for a in e.get("addrs") or []],
+                    "port": int(e.get("port") or 0),
+                    "pushed_utc": str(e.get("pushed_utc") or ""),
+                    "sha256": scrape_contract.router_sha256(str(e.get("host") or ""), e.get("addrs") or [], int(e.get("port") or 0)),
+                }
+                for e in exceptions
+            ],
         }
 
     # --- adapters ---------------------------------------------------------
@@ -410,13 +464,7 @@ class Guest:
                 if (self.config_root / "roles").is_dir()
                 else [],
                 "router": self.router_state(),
-                "router_sha256": scrape_contract.router_sha256(
-                    str(self.router.get("host") or ""),
-                    [str(a) for a in self.router.get("addrs") or []],
-                    int(self.router.get("port") or 443),
-                )
-                if self.router.get("addrs")
-                else "",
+                "router_sha256": scrape_contract.router_sha256_set(self._exceptions()) if self._exceptions() else "",
                 "runs": len(self.agent_runs),
                 "last": self.agent_runs[-1] if self.agent_runs else None,
                 "live": self.live_runs(),
@@ -635,9 +683,7 @@ class Guest:
             )
         if not shutil.which(self.pi_bin):
             raise GuestError(f"pi is not installed in this box (no {self.pi_bin!r} on PATH)", status=503)
-        if not self.api_key:
-            raise GuestError(f"no {KEY_ENV} in the guest environment: the agents have no key", status=503)
-        if not (self.router or {}).get("addrs"):
+        if not self._exceptions():
             raise GuestError(
                 "no router exception installed: the agents cannot reach the model",
                 status=409,
@@ -647,12 +693,14 @@ class Guest:
             raise GuestError(f"this image has no brief for {role} at {brief}", status=422)
         provider = payload.get("provider") or {}
         base = str(provider.get("base_url") or "").strip()
-        model = str(provider.get("roles", {}).get(role, {}).get("model") or provider.get("model") or "").strip()
+        model = str(provider.get("model") or "").strip()
         if not base.startswith("http") or not model:
             raise GuestError(
                 f"job names base {base!r} and model {model!r}: the agents would be pointed at nothing",
                 status=422,
             )
+        if not self.api_key:
+            raise GuestError(f"no {KEY_ENV} in the guest environment: the agents have no key", status=503)
         submit_to = str(payload.get("submit_to") or self.submit_url or "").rstrip("/")
         if not submit_to:
             raise GuestError("no submit address: the result would have nowhere to go", status=422)
@@ -672,16 +720,14 @@ class Guest:
                 target = _inside(work, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text, encoding="utf-8")
-            role_provider = dict((provider.get("roles") or {}).get(role) or {})
 
             def _room(key: str, setting: str, default: int) -> int:
-                for source in (role_provider, provider):
-                    try:
-                        value = int(source.get(key) or 0)
-                    except TypeError, ValueError:
-                        value = 0
-                    if value > 0:
-                        return value
+                try:
+                    value = int(provider.get(key) or 0)
+                except TypeError, ValueError:
+                    value = 0
+                if value > 0:
+                    return value
                 try:
                     return int(os.environ.get(setting) or 0) or default
                 except TypeError, ValueError:
@@ -689,9 +735,14 @@ class Guest:
 
             context = _room("context_window", CONTEXT_ENV, PI_DEFAULT_CONTEXT)
             max_tokens = _room("max_output_tokens", MAX_TOKENS_ENV, max(context - PI_OUTPUT_MARGIN, 1))
+            template_text = template.read_text(encoding="utf-8")
+            if KEY_PLACEHOLDER not in template_text:
+                raise GuestError(
+                    f"{template} has no {KEY_PLACEHOLDER}: refusing to run a model file that may hold a key",
+                    status=500,
+                )
             rendered = (
-                template.read_text(encoding="utf-8")
-                .replace(BASE_PLACEHOLDER, base)
+                template_text.replace(BASE_PLACEHOLDER, base)
                 .replace(MODEL_PLACEHOLDER, model)
                 .replace(CONTEXT_PLACEHOLDER, str(context))
                 .replace(MAX_TOKENS_PLACEHOLDER, str(max_tokens))
@@ -702,11 +753,8 @@ class Guest:
                 raise GuestError(f"{template} renders to something pi cannot read: {e}", status=500) from e
             if not int(declared.get("maxTokens") or 0):
                 raise GuestError(f"{template} declares no maxTokens", status=500)
-            if KEY_PLACEHOLDER not in rendered:
-                raise GuestError(
-                    f"{template} has no {KEY_PLACEHOLDER}: refusing to run a model file that may hold a key",
-                    status=500,
-                )
+            if KEY_PLACEHOLDER not in rendered or any(p in rendered for p in PLACEHOLDERS):
+                raise GuestError(f"{template} did not render: refusing to run a model file that may hold a key", status=500)
             (agent_dir / "models.json").write_text(rendered, encoding="utf-8")
             os.chmod(agent_dir / "models.json", 0o600)
             cmd = [
@@ -1025,6 +1073,8 @@ class _Handler(BaseHTTPRequestHandler):
                         str(body.get("note") or ""),
                     ),
                 )
+            elif self.path == "/guest/router/remove":
+                self._send(200, self.guest.remove_router(str(body.get("host") or ""), body.get("port", 443)))
             elif self.path == "/guest/model_probe":
                 self._send(200, self.guest.model_probe(str(body.get("models_url") or "")))
             elif self.path == "/guest/adapter":
@@ -1104,7 +1154,7 @@ def from_env() -> Guest:
         state_dir=Path(state),
         pi_bin=(os.environ.get("ARMARIUM_GUEST_PI_BIN") or "pi").strip() or "pi",
         config_root=Path(config) if config else Path(GUEST_AGENT_CONFIG),
-        api_key=(os.environ.get("ARMARIUM_LLM_API_KEY") or "").strip(),
+        api_key=(os.environ.get(KEY_ENV) or "").strip(),
     )
 
 

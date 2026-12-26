@@ -311,9 +311,7 @@ def test_the_guest_receives_a_directory_and_the_tools_the_app_configured(agents)
     assert job["system_prompt"] == f"{agent_config.GUEST_ROOT}/roles/translator.md"
     assert job["submit_to"].endswith("/machine/translate")
     assert job["targets"] == {"青云宗": "Qingyun Sect", "明野": "Ming Ye"}
-    assert not any("key" in k for k in job["provider"]), (
-        "the secret stays in the app: the guest is told where the router is, not what the key is"
-    )
+    assert not any("key" in k for k in job["provider"]), "the secret stays in the app: the guest reads its one key from its own environment"
 
 
 def test_the_job_directory_is_kept_before_it_is_sent(agents):

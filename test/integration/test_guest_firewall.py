@@ -231,3 +231,31 @@ def test_a_router_on_a_private_address_is_not_dropped_on_its_way_to_the_model(tm
     # one address is above it by design
     proxy = next((i for i, r in enumerate(chain) if "skuid 990" in r and " ip daddr " not in r), None)
     assert proxy is not None and drop < proxy, f"while the proxy still may not reach it: {chain}"
+
+
+def test_a_set_of_router_exceptions_renders_one_rule_each(tmp_path):
+    """Two providers means two holes; the ruleset must open both, and only those two."""
+    ruleset, proc = render(
+        tmp_path,
+        router=json.dumps(
+            {
+                "exceptions": [
+                    {"host": "router.home", "addrs": ["10.0.0.187"], "port": 443},
+                    {"host": "fast.example", "addrs": ["198.51.100.4"], "port": 8443},
+                ]
+            }
+        ),
+    )
+    assert proc.returncode == 0, proc.stderr
+    chain = output_chain(ruleset)
+    assert any("10.0.0.187" in r and "tcp dport 443" in r for r in chain), chain
+    assert any("198.51.100.4" in r and "tcp dport 8443" in r for r in chain), chain
+    assert sum(1 for r in chain if "skuid 991" in r) == 2, chain
+
+
+def test_the_state_writer_emits_per_exception_router_exceptions():
+    """`wait_for_router` confirms one exception in a set from the per-exception
+    list; the state file the script writes must carry it, not only the set digest."""
+    script = NFT.read_text(encoding="utf-8")
+    assert "FIREWALL_ROUTER_EXCEPTIONS" in script, "the parse must hand the exceptions to the state writer"
+    assert '"router_exceptions": router_exceptions' in script, "the state file must report every exception"

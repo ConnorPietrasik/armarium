@@ -13,7 +13,7 @@ import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from app import (
     adapter_loop,
@@ -28,7 +28,7 @@ from app import (
 )
 from app.db import DB
 from app.jobs import Job
-from app.llm import LLM, LLModelError, Provider
+from app.llm import LLM, LLModelError, Provider, Providers
 from app.quiet import QuietWindow
 from app.store import Store
 from app.vm_client import VMClient, VMError
@@ -45,10 +45,6 @@ PURPOSES: dict[str, tuple[str, ...]] = {
     "scrape": SCRAPE_TYPES,
     "agent": AGENT_TYPES,
 }
-
-# A run window that blocks at every minute: what an unusable provider window defers to, so a
-# bad setting holds agent work instead of crashing the loop or dispatching outside the hours.
-RUN_WINDOW_BLOCKED = {"start": "00:00", "end": "00:00"}
 
 # `novels.poll_meta_recorded` as a bitmask: which source fields a poll probe has recorded.
 # Per field, not one flag for all three, so a probe that misses a field leaves it for a later one.
@@ -271,7 +267,7 @@ class Worker:
     _served: dict[str, tuple[str, ...] | None] = field(default_factory=dict, init=False)
     _served_at: dict[str, float] = field(default_factory=dict, init=False)
     _busy: dict | None = field(default=None, init=False)
-    _windows: dict[str, int] | None = field(default=None, init=False)
+    _windows: dict[tuple[str, str], int] | None = field(default=None, init=False)
     _windows_at: float = field(default=0.0, init=False)
     _beats: int = field(default=0, init=False)
     _stop: bool = field(default=False, init=False)
@@ -326,38 +322,11 @@ class Worker:
 
     # --- provider ---------------------------------------------------------
 
+    def providers(self) -> Providers:
+        return Providers.from_settings(self.db.setting("provider") or {})
+
     def provider(self) -> Provider:
-        return Provider.from_settings(self.db.setting("provider") or {})
-
-    @property
-    def run_window(self) -> dict | None:
-        """The provider's run window, and only for agent work.
-
-        It is a bound on the model — when the router will serve — and passing it to the scrape loop
-        would stop fetching on the router's schedule. What stops fetching is `quiet_window`, which
-        is a property of the sites and not of the translation.
-        """
-        if self.purpose != "agent":
-            return None
-        try:
-            window = self.provider().run_window
-        except (ValueError, TypeError, AttributeError, KeyError, sqlite3.Error) as e:
-            # Unusable provider settings (or a database that will not answer)
-            # must not crash the loop before the handler can park/wait the
-            # job with the reason named; the handler reads the same settings
-            # and fails the same way, so nothing dispatches on a bad config.
-            self.log(f"run window: provider config unusable: {e}")
-            return None
-        if window is None:
-            return None
-        # Both bounds absent is no window at all, as `window_blocks` reads it:
-        # only a window with one bound missing or a bad bound defers work.
-        if isinstance(window, dict) and not window.get("start") and not window.get("end"):
-            return None
-        if not isinstance(window, dict) or not jobs.is_hm(window.get("start")) or not jobs.is_hm(window.get("end")):
-            self.log(f"run window: malformed provider window: {window!r}")
-            return RUN_WINDOW_BLOCKED
-        return window
+        return self.providers().base_provider()
 
     @property
     def quiet_window(self) -> QuietWindow:
@@ -382,12 +351,17 @@ class Worker:
             "wait_s": dark + 1.0,
         }
 
-    def llm(self) -> LLM:
-        return LLM(self.provider())
+    def llm(self, role: str | None = None) -> LLM:
+        if role is None:
+            return LLM(self.provider())
+        resolved = self.providers().resolve(role)
+        if not resolved.base_url or not resolved.model:
+            raise ValueError(f"{role} has no configured provider")
+        return LLM(resolved)
 
     def preflight(self, *, force: bool = False) -> dict:
         if self._preflight is None or force:
-            res = self.llm().preflight()
+            res = self.providers().preflight()
             self._preflight = res.as_dict()
             self.db.set_setting("preflight", self._preflight)
             self.db.event("preflight", f"{self._preflight['ok']}: {self._preflight['reason']}")
@@ -433,7 +407,7 @@ class Worker:
         only burns attempts and power.
         """
         try:
-            prov = self.provider().for_role(role)
+            prov = self.providers().resolve(role)
         except (ValueError, TypeError, AttributeError, KeyError, sqlite3.Error) as e:
             # Unusable provider settings, as in `run_window`: the handler reads the same settings and
             # parks with the reason named, so a gate that raised here would turn that into a crash.
@@ -476,11 +450,32 @@ class Worker:
             if role is None:
                 continue
             if role not in holds:
-                holds[role] = self.model_hold_for(role)
+                holds[role] = self.model_hold_for(role) or self.window_hold_for(role)
             if holds[role]:
                 held.add(type_)
                 reasons.add(holds[role])
         return frozenset(held), reasons
+
+    def window_hold_for(self, role: str) -> str | None:
+        """Why a job for `role` may not be claimed on its provider's run window, or None.
+
+        Agent work only: the window says when *that router* serves. A malformed window
+        holds only this role's types, as `jobs.window_blocks` blocks rather than raises.
+        """
+        if self.purpose != "agent":
+            return None
+        try:
+            window = self.providers().resolve(role).run_window
+        except (ValueError, TypeError, AttributeError, KeyError, sqlite3.Error) as e:
+            self.log(f"window hold: provider config unusable: {e}")
+            return None
+        if window is None:
+            return None
+        if isinstance(window, dict) and not window.get("start") and not window.get("end"):
+            return None
+        if not jobs.window_blocks(window, repo.now()):
+            return None
+        return f"run window: {role} waits for its provider's window {window!r}"
 
     @staticmethod
     def _role_for_type(type_: str) -> str | None:
@@ -489,23 +484,33 @@ class Worker:
             return "translator"
         return translate_contract.JOB_ROLE.get(type_) if type_ in AGENT_TYPES else None
 
-    def model_windows(self, *, force: bool = False) -> dict[str, int]:
-        """model id -> the window the router says that model has, from its own `/models` answer."""
+    def model_windows(self, *, force: bool = False) -> dict[tuple[str, str], int]:
+        """(endpoint, model id) -> the window that endpoint says the model has.
+
+        Keyed by endpoint too: the same model id on two routers can advertise
+        different windows, and a role must be told its own router's number.
+        """
         now = time.time()
         if not force and self._windows is not None and now - self._windows_at < self.WINDOW_TTL_S:
             return self._windows
-        got: dict[str, int] = {}
-        try:
-            for d in self.llm().list_model_details():
-                mid = str(d.get("id") or "")
-                win = d.get("max_model_len") or d.get("context_length") or d.get("max_context_length")
-                if mid and win:
-                    with contextlib.suppress(TypeError, ValueError):
-                        got[mid] = int(win)
-        except LLModelError as e:
-            self.log(f"model windows: {e.reason}")
-        except OSError as e:
-            self.log(f"model windows: {e}")
+        got: dict[tuple[str, str], int] = {}
+        for definition in self.providers().definitions().values():
+            if not definition.base_url:
+                continue
+            client = LLM(replace(definition, timeout_s=self.PROBE_TIMEOUT_S))
+            try:
+                for d in client.list_model_details():
+                    mid = str(d.get("id") or "")
+                    win = d.get("max_model_len") or d.get("context_length") or d.get("max_context_length")
+                    if mid and win:
+                        with contextlib.suppress(TypeError, ValueError):
+                            got[(definition.base_url, mid)] = int(win)
+            except LLModelError as e:
+                self.log(f"model windows: {e.reason}")
+            except OSError as e:
+                self.log(f"model windows: {e}")
+            finally:
+                client.close()
         self._windows, self._windows_at = got, now
         return got
 
@@ -521,11 +526,10 @@ class Worker:
         # asks nothing. Held reasons are said once per change, because an idle loop asks every
         # tick.
         held_types, held_seen = self.model_gates()
-        window = self.run_window
         for _ in range(max_jobs):
             if self._stop:
                 break
-            job = jobs.claim(self.db, self.name, self.types, window=window, held_types=held_types)
+            job = jobs.claim(self.db, self.name, self.types, held_types=held_types)
             if job is None:
                 break
             self._busy = {"job": job.id, "type": job.type, "started_at": repo.now()}
@@ -739,17 +743,28 @@ class Worker:
         return socket.getaddrinfo(host, port)
 
     def dispatch_provider(self, role: str) -> dict:
-        """The provider settings as the *guest* needs them: resolved per role, and carrying the model's own numbers."""
+        """The provider settings as the *guest* needs them: resolved per role, and carrying the model's own numbers.
+
+        Only the resolved endpoint and the global agent bounds travel: the guest trusts
+        this dict, so a role's provider must be fully resolved here, not re-derived there.
+        """
         settings = dict(self.db.setting("provider") or {})
-        resolved = self.provider().for_role(role)
-        learned = self.model_windows().get(resolved.model or "") or 0
-        for key, value in (
-            ("context_window", resolved.context_window or self.provider().context_window or learned),
-            ("max_output_tokens", resolved.max_output_tokens),
-        ):
-            if value:
-                settings[key] = int(value)
-        return settings
+        resolved = self.providers().resolve(role)
+        if not resolved.base_url or not resolved.model:
+            raise ValueError(f"{role} has no configured provider")
+        learned = self.model_windows().get((resolved.base_url, resolved.model)) or 0
+        out: dict[str, Any] = {
+            "base_url": resolved.base_url,
+            "model": resolved.model,
+        }
+        if resolved.context_window or learned:
+            out["context_window"] = int(resolved.context_window or learned)
+        if resolved.max_output_tokens:
+            out["max_output_tokens"] = int(resolved.max_output_tokens)
+        for key in ("agent_concurrency", "agent_timeout_s", "agent_redispatch"):
+            if settings.get(key) is not None:
+                out[key] = settings[key]
+        return out
 
     def handle_metadata(self, job: Job) -> dict:
         """Translate one novel's metadata with the translator model, in this process."""
@@ -761,7 +776,7 @@ class Worker:
             self.db.event("metadata", f"metadata skipped ({novel['state']})", job.novel_id)
             return {"ok": False, "wait_s": RETRY_S, "reason": f"novel is {novel['state']}"}
         try:
-            client = self.llm()
+            client = self.llm("translator")
         except sqlite3.Error as e:
             return {"ok": False, "wait_s": RETRY_S, "reason": f"metadata database: {e}"}
         except (ValueError, TypeError, AttributeError, KeyError) as e:
@@ -797,7 +812,10 @@ class Worker:
         if not self.submit_url:
             return {"ok": False, "reason": "no submit url: the guest has nowhere to return the result"}
         role = role_for(job)
-        provider = self.dispatch_provider(role)
+        try:
+            provider = self.dispatch_provider(role)
+        except (ValueError, TypeError, AttributeError, KeyError) as e:
+            return {"ok": False, "park": True, "reason": f"{role} provider config: {e}"}
         try:
             tools = agent_config.tools(role)
             job_spec = agent_loop.build_job(
@@ -887,7 +905,10 @@ class Worker:
         if dark:
             return dark
         role = role_for(job)
-        settings = dict(self.db.setting("provider") or {})
+        try:
+            provider = self.dispatch_provider(role)
+        except (ValueError, TypeError, AttributeError, KeyError) as e:
+            return {"ok": False, "park": True, "reason": f"{role} provider config: {e}"}
         in_flight = repo.latest_agent_run_for_novel(self.db, novel_id, role)
         verdict = self.silent_run_guard(job, role, in_flight, subject=f"adapter {site_id}")
         if verdict is not None:
@@ -921,7 +942,7 @@ class Worker:
             self.store,
             self.vm,
             job=spec,
-            provider=settings,
+            provider=provider,
             submit_url=self.submit_url,
             tools=agent_config.tools(role),
             queue_job_id=job.id,

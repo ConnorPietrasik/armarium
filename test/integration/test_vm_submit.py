@@ -696,3 +696,28 @@ def test_the_doctor_compares_the_table_with_what_the_guest_actually_holds(vm, vm
     adapters_runtime.sync_to_vm(VMClient("127.0.0.1", vm.port, "vm-token"), db, store)
     held = doctor.check_guest_adapters(vm_client, db, store)
     assert held.state == "ok", held.detail
+
+
+def test_check_providers_single_definition_sees_role_assignments(router, monkeypatch):
+    """One definition is still probed through the registry: a role assigned to
+    a missing provider, or to a model the endpoint does not serve, fails."""
+    from app.doctor import check_providers
+    from app.llm import Providers
+
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    dangling = Providers.from_settings(
+        {
+            "providers": {"default": {"base_url": router.base_url, "model": router.model, "retries": 0}},
+            "roles": {"fixer": {"provider": "gone"}},
+        }
+    )
+    checks = check_providers(dangling)
+    assert len(checks) == 1 and checks[0].name == "model_router" and checks[0].state == "fail", checks
+    missing_model = Providers.from_settings(
+        {
+            "providers": {"default": {"base_url": router.base_url, "model": router.model, "retries": 0}},
+            "roles": {"translator": {"model": "not-served"}},
+        }
+    )
+    checks = check_providers(missing_model)
+    assert checks[0].state == "fail" and "not-served" in checks[0].detail, checks

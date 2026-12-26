@@ -14,7 +14,6 @@ def provider(router) -> Provider:
         {
             "base_url": router.base_url,
             "model": "radiance",
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "retries": 0,
         }
     )
@@ -47,7 +46,6 @@ def test_preflight_reports_an_unreachable_endpoint(monkeypatch):
         {
             "base_url": "http://127.0.0.1:1/v1",
             "model": "m",
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "retries": 0,
         }
     )
@@ -110,12 +108,13 @@ def test_a_non_json_body_is_a_transport_error(router, provider, monkeypatch):
         LLM(provider).chat([{"role": "system", "content": "Reviewer — task contract"}, {"role": "user", "content": "x"}])
 
 
-def test_settings_roundtrip_keeps_the_key_out_of_the_database(db, router):
-    """The DB stores the env var *name*, never the secret."""
-    db.set_setting("provider", {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"})
+def test_settings_roundtrip_keeps_the_key_out_of_the_database(db, router, monkeypatch):
+    """The DB stores the provider, never the secret; the one key comes from the env."""
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    db.set_setting("provider", {"base_url": router.base_url, "model": "radiance"})
     raw = db.conn.execute("select value_json from settings where key = 'provider'").fetchone()["value_json"]
-    assert MOCK_KEY not in raw and "ARMARIUM_LLM_API_KEY" in raw
-    assert Provider.from_settings(db.setting("provider")).api_key_env == "ARMARIUM_LLM_API_KEY"
+    assert MOCK_KEY not in raw
+    assert Provider.from_settings(db.setting("provider")).api_key() == MOCK_KEY
 
 
 # --- what the request looks like ------------------------------------------------
@@ -127,7 +126,6 @@ def _prov(router, **kw) -> Provider:
             {
                 "base_url": router.base_url,
                 "model": "radiance",
-                "api_key_env": "ARMARIUM_LLM_API_KEY",
                 "retries": 0,
             },
             **kw,
@@ -197,7 +195,6 @@ def test_a_role_can_use_its_own_model(router, monkeypatch):
         {
             "base_url": router.base_url,
             "model": "radiance",
-            "api_key_env": ROLE_KEY,
             "roles": {
                 "translator": {"model": "Qwen4-35B"},
                 "reviewer": {"model": "Qwen3.8-27B"},
@@ -226,7 +223,6 @@ def test_role_overrides_are_filtered_to_roles_and_keys_that_exist(router):
         {
             "base_url": router.base_url,
             "model": "radiance",
-            "api_key_env": ROLE_KEY,
             "roles": {
                 "translator": {"model": "Qwen4-35B", "concurrency": 99, "temperature": 1.7},
                 "reviewr": {"model": "typo"},
@@ -262,7 +258,6 @@ def test_preflight_names_the_role_that_asked_for_a_model_that_is_not_there(route
         {
             "base_url": router.base_url,
             "model": "radiance",
-            "api_key_env": ROLE_KEY,
             "roles": {"reviewer": {"model": "Qwen9-900B"}},
         }
     )
@@ -289,3 +284,299 @@ def test_timeout_s_0_means_the_client_never_gives_up():
     assert open_ended._client.timeout.read is None, httpx.Timeout
     assert Provider.from_settings({"base_url": "x", "model": "m", "timeout_s": 0}).timeout_s == 0
     open_ended.close(), bounded.close()
+
+
+# --- named providers per role ------------------------------------------------
+
+
+def _new_shape(router, *, fast=None):
+    return {
+        "providers": {
+            "default": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+            **({"fast": fast} if fast else {}),
+        },
+        "roles": {},
+        "agent_concurrency": 2,
+    }
+
+
+def test_registry_resolves_a_role_to_its_provider_with_overrides(router, monkeypatch):
+    from app.llm import Providers
+
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    reg = Providers.from_settings(_new_shape(router, fast={"base_url": "https://fast.example/v1", "model": "fast-model", "retries": 1}))
+    reg._assignments["fixer"] = {"provider": "fast", "max_output_tokens": 9000}
+    resolved = reg.resolve("fixer")
+    assert (resolved.base_url, resolved.model) == ("https://fast.example/v1", "fast-model")
+    assert resolved.api_key() == MOCK_KEY, "every provider uses the one key"
+    assert resolved.max_output_tokens == 9000 and resolved.retries == 1
+    assert reg.resolve("reviewer").model == "radiance", "an unassigned role inherits default"
+    assert reg.provider_id_for("fixer") == "fast" and reg.provider_id_for("reviewer") == "default"
+
+
+def test_registry_dangling_assignment_is_unconfigured_not_default(router):
+    from app.llm import Providers
+
+    reg = Providers.from_settings(
+        {"providers": {"default": {"base_url": router.base_url, "model": "radiance"}}, "roles": {"fixer": {"provider": "gone"}}}
+    )
+    assert reg.resolve("fixer").base_url == "" and reg.resolve("fixer").model == ""
+    assert reg.provider_id_for("fixer") is None
+
+
+def test_legacy_role_with_its_own_base_url_becomes_a_derived_provider(router):
+    from app.llm import Providers, normalize_provider_settings
+
+    norm = normalize_provider_settings(
+        {
+            "base_url": router.base_url,
+            "model": "radiance",
+            "roles": {"translator": {"model": "t-model", "base_url": "https://other.example/v1"}},
+        }
+    )
+    assert norm["providers"]["translator"]["base_url"] == "https://other.example/v1"
+    assert norm["roles"]["translator"] == {"provider": "translator", "model": "t-model"}
+    reg = Providers.from_settings(norm)
+    assert reg.resolve("translator").model == "t-model"
+    assert reg.resolve("reviewer").base_url == router.base_url
+
+
+def test_preflight_checks_each_role_at_its_own_endpoint(router, monkeypatch):
+    from app.llm import Providers
+    from test.mocks.llm_server import MockRouter
+
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    with MockRouter(model="fast-model") as other:
+        reg = Providers.from_settings(
+            {
+                "providers": {
+                    "default": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+                    "fast": {"base_url": other.base_url, "model": "fast-model", "retries": 0},
+                },
+                "roles": {"fixer": {"provider": "fast"}},
+            }
+        )
+        res = reg.preflight()
+        assert res.ok, res.reason
+        assert res.providers["fast"]["ok"] and res.providers["default"]["ok"]
+        assert res.roles["fixer"] == "fast-model"
+        other.faults(models=["some-other-model"])
+        assert not reg.preflight().ok, "a missing model at the fast endpoint must fail the whole preflight"
+
+
+def test_preflight_reports_the_one_missing_key(router, monkeypatch):
+    from app.llm import Providers
+
+    monkeypatch.delenv("ARMARIUM_LLM_API_KEY", raising=False)
+    reg = Providers.from_settings(
+        {
+            "providers": {
+                "default": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+                "fast": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+            },
+            "roles": {"fixer": {"provider": "fast"}},
+        }
+    )
+    res = reg.preflight()
+    assert not res.ok and "ARMARIUM_LLM_API_KEY" in res.reason
+
+
+def test_provider_settings_rejected_catches_bad_references_and_types(router):
+    from app.llm import provider_settings_rejected
+
+    good = _new_shape(router)
+    assert provider_settings_rejected(good) == []
+    assert provider_settings_rejected({"providers": {}}) != []
+    assert provider_settings_rejected({"providers": {"Bad Id": {"base_url": "https://x/v1"}}}) != []
+    assert provider_settings_rejected({"providers": {"default": {"base_url": "ftp://x"}}}) != []
+    assert provider_settings_rejected({"providers": {"default": {"base_url": "https://x/v1", "retries": -1}}}) != []
+    assert provider_settings_rejected({**good, "roles": {"fixer": {"provider": "gone"}}}) != []
+    assert provider_settings_rejected({**good, "roles": {"typo": {"provider": "default"}}}) != []
+    assert provider_settings_rejected({**good, "roles": {"fixer": {"provider": "default", "base_url": "https://x/v1"}}}) != []
+
+
+def test_for_role_keeps_a_provider_with_empty_fields_empty(router):
+    """A provider with no window/caps must not inherit the base provider's."""
+    from app.llm import Provider as P
+
+    p = P.from_settings(
+        {
+            "providers": {
+                "default": {
+                    "base_url": "https://a.example/v1",
+                    "model": "m1",
+                    "timeout_s": 111,
+                    "retries": 1,
+                    "extra_headers": {"X": "a"},
+                    "run_window": {"start": "08:00", "end": "22:00"},
+                    "max_output_tokens": 100,
+                    "context_window": 1000,
+                },
+                "fast": {
+                    "base_url": "https://b.example/v1",
+                    "model": "m2",
+                    "timeout_s": 0,
+                    "retries": 0,
+                    "extra_headers": {},
+                    "run_window": None,
+                    "max_output_tokens": None,
+                    "context_window": None,
+                },
+            },
+            "roles": {"fixer": {"provider": "fast"}},
+        }
+    )
+    got = p.for_role("fixer")
+    assert (got.base_url, got.model, got.timeout_s, got.retries) == ("https://b.example/v1", "m2", 0.0, 0), got
+    assert got.run_window is None and got.max_output_tokens is None and got.context_window is None and got.extra_headers == {}, got
+
+
+def test_a_sole_provider_without_the_default_name_is_inherited(router):
+    from app.llm import Provider as P
+    from app.llm import Providers
+
+    settings = {"providers": {"only": {"base_url": router.base_url, "model": "radiance"}}, "roles": {}}
+    reg = Providers.from_settings(settings)
+    assert reg.resolve("translator").base_url == router.base_url
+    assert reg.provider_id_for("translator") == "only"
+    assert P.from_settings(settings).for_role("translator").model == "radiance"
+
+
+def test_legacy_role_with_only_a_different_base_url_is_migrated(router):
+    from app.llm import Providers, normalize_provider_settings
+
+    norm = normalize_provider_settings(
+        {"base_url": router.base_url, "model": "radiance", "roles": {"reviewer": {"base_url": "https://other.example/v1"}}}
+    )
+    assert norm["roles"]["reviewer"] == {"provider": "reviewer"}, norm
+    assert Providers.from_settings(norm).resolve("reviewer").base_url == "https://other.example/v1"
+
+
+def test_null_timeout_and_retries_are_accepted_and_read_as_defaults():
+    from app.llm import Providers, provider_settings_rejected
+
+    settings = {"providers": {"default": {"base_url": "https://x/v1", "model": "m", "timeout_s": None, "retries": None}}}
+    assert provider_settings_rejected(settings) == []
+    definition = Providers.from_settings(settings).definitions()["default"]
+    assert definition.timeout_s == 1800.0 and definition.retries == 3
+
+
+def test_preflight_probes_every_endpoint_when_the_first_fails(router, monkeypatch):
+    from app.llm import Providers
+    from test.mocks.llm_server import MockRouter
+
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    router.faults(models=["some-other-model"])
+    with MockRouter(model="fast-model") as other:
+        reg = Providers.from_settings(
+            {
+                "providers": {
+                    "default": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+                    "fast": {"base_url": other.base_url, "model": "fast-model", "retries": 0},
+                },
+                "roles": {"fixer": {"provider": "fast"}},
+            }
+        )
+        res = reg.preflight()
+        assert not res.ok
+        assert res.providers["default"]["ok"] is False
+        assert res.providers["fast"]["ok"] is True, res.providers
+
+
+def test_provider_id_for_prefers_default_when_it_is_not_first(router):
+    from app.llm import Providers
+
+    reg = Providers.from_settings(
+        {
+            "providers": {
+                "fast": {"base_url": "https://fast.example/v1", "model": "f"},
+                "default": {"base_url": router.base_url, "model": "radiance"},
+            },
+            "roles": {},
+        }
+    )
+    assert reg.resolve("translator").base_url == router.base_url
+    assert reg.provider_id_for("translator") == "default"
+    assert reg.provider_id_for("no-such-role") == "default"
+
+
+def test_a_role_assigned_to_a_non_string_provider_resolves_to_nothing(router):
+    from app.llm import Providers
+
+    reg = Providers.from_settings(
+        {
+            "providers": {"default": {"base_url": router.base_url, "model": "radiance"}},
+            "roles": {"fixer": {"provider": ["default"]}},
+        }
+    )
+    assert reg.resolve("fixer").base_url == "" and reg.resolve("fixer").model == ""
+    assert reg.provider_id_for("fixer") is None
+
+
+def test_provider_settings_rejected_reports_an_unhashable_role_provider():
+    from app.llm import provider_settings_rejected
+
+    bad = provider_settings_rejected(
+        {
+            "providers": {"default": {"base_url": "https://x/v1", "model": "m"}},
+            "roles": {"fixer": {"provider": ["default"]}},
+        }
+    )
+    assert bad, "an unhashable provider value is a 400, not a crash"
+
+
+def test_preflight_attributes_ids_when_default_is_listed_second(router, monkeypatch):
+    from app.llm import Providers
+    from test.mocks.llm_server import MockRouter
+
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    with MockRouter(model="fast-model") as other:
+        reg = Providers.from_settings(
+            {
+                "providers": {
+                    "fast": {"base_url": other.base_url, "model": "fast-model", "retries": 0},
+                    "default": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+                },
+                "roles": {"fixer": {"provider": "fast"}},
+            }
+        )
+        res = reg.preflight()
+        assert res.ok, res.reason
+        assert res.providers["default"]["ok"] and res.providers["fast"]["ok"], res.providers
+
+
+def test_preflight_still_probes_the_configured_provider_when_a_sibling_has_no_model(router, monkeypatch):
+    from app.llm import Providers
+
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    reg = Providers.from_settings(
+        {
+            "providers": {
+                "default": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+                "empty": {"base_url": router.base_url, "model": "", "retries": 0},
+            },
+            "roles": {"fixer": {"provider": "empty"}},
+        }
+    )
+    res = reg.preflight()
+    assert not res.ok
+    assert res.providers["default"]["ok"], res.providers
+    assert res.providers["empty"]["ok"] is False, res.providers
+
+
+def test_preflight_reports_both_ids_when_providers_share_an_endpoint(router, monkeypatch):
+    from app.llm import Providers
+
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", MOCK_KEY)
+    reg = Providers.from_settings(
+        {
+            "providers": {
+                "default": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+                "fast": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+            },
+            "roles": {"fixer": {"provider": "fast"}},
+        }
+    )
+    res = reg.preflight()
+    assert res.ok, res.reason
+    assert res.providers["default"]["ok"] and res.providers["fast"]["ok"], res.providers

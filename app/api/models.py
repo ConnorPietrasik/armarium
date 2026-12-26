@@ -787,12 +787,14 @@ class Settings(Payload):
 
 class Preflight(Payload):
     """Whether the configured model is actually loaded, and how fast it answered.
-    `roles` is every model this provider will call, by role."""
+    `roles` is every model this provider will call, by role; `providers` is the
+    per-provider probe result, keyed by provider id."""
 
     ok: bool
     reason: str
     models: list[str]
     roles: dict[str, str]
+    providers: dict[str, dict[str, Any]] = {}
     latency_ms: int | None
     checked_at: float
 

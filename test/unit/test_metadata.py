@@ -221,7 +221,6 @@ def test_the_worker_runs_metadata_with_the_translator_model(db, store, router, m
         {
             "base_url": router.base_url,
             "model": "radiance",
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "retries": 0,
             "roles": {"translator": "translator-model"},
         },
@@ -254,7 +253,7 @@ def test_a_router_failure_waits_instead_of_failing(db, store, router, monkeypatc
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
     db.set_setting(
         "provider",
-        {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY", "retries": 0},
+        {"base_url": router.base_url, "model": "radiance", "retries": 0},
     )
     novel_id, _c1, _c2, _c3 = _seed(db)
     router.faults(status={"radiance": 500})
@@ -273,7 +272,6 @@ def test_translator_role_override_uses_the_role_model(db, store, router, monkeyp
         {
             "base_url": router.base_url,
             "model": "radiance",
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "retries": 0,
             "roles": {"translator": "translator-model"},
         }
@@ -469,7 +467,7 @@ def test_a_non_retryable_router_error_parks_instead_of_waiting(db, store, router
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
     db.set_setting(
         "provider",
-        {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY", "retries": 0},
+        {"base_url": router.base_url, "model": "radiance", "retries": 0},
     )
     novel_id, _c1, _c2, _c3 = _seed(db)
     router.faults(status={"radiance": 401})
@@ -486,7 +484,7 @@ def test_a_bad_reply_parks_instead_of_failing(db, store, router, monkeypatch):
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
     db.set_setting(
         "provider",
-        {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY", "retries": 0},
+        {"base_url": router.base_url, "model": "radiance", "retries": 0},
     )
     novel_id, _c1, _c2, _c3 = _seed(db)
     router.script(radiance=[{"title": "例书", "author": "Sample Author", "synopsis": "A short introduction."}])
@@ -732,7 +730,7 @@ def test_a_database_error_in_metadata_waits_and_bad_provider_config_parks(db, st
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
     db.set_setting(
         "provider",
-        {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY", "retries": 0},
+        {"base_url": router.base_url, "model": "radiance", "retries": 0},
     )
     novel_id = repo.create_novel(db, "https://shape-a.example/read/27965/", title="例书")
 

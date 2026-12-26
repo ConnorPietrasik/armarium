@@ -379,7 +379,7 @@ def set_provider_from_outside(db_path: Path, router) -> None:
             "on conflict(key) do update set value_json = excluded.value_json, updated_at = excluded.updated_at",
             (
                 "provider",
-                json.dumps({"base_url": router.base_url, "model": router.model, "api_key_env": "ARMARIUM_LLM_API_KEY", "retries": 0}),
+                json.dumps({"base_url": router.base_url, "model": router.model, "retries": 0}),
                 time.time(),
             ),
         )

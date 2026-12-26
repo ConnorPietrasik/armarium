@@ -20,7 +20,6 @@ from app.worker import (
     PLAN_PREFIX,
     PRUNE_AFTER_S,
     RETRY_S,
-    RUN_WINDOW_BLOCKED,
     Sites,
     Worker,
     _started,
@@ -353,9 +352,9 @@ def test_the_providers_run_window_stops_translation_and_not_scraping(db, store, 
 
     scrape = Worker(db=db, store=store, name="host:1:1:scrape:1", purpose="scrape")
     agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
-    assert scrape.run_window is None, "the router's hours are not the scraper's"
-    assert agent.run_window == window
-    assert jobs.claim(db, "w", agent.types, window=agent.run_window) is None, "translation waits for the router"
+    assert scrape.window_hold_for("translator") is None, "the router's hours are not the scraper's"
+    assert agent.window_hold_for("translator"), "translation waits for the router"
+    assert jobs.claim(db, "w", agent.types, window=window) is None, "translation waits for the router"
     assert jobs.counts(db)["ready"] == 1, "and the job is waiting, not lost"
     assert scrape.tick(), "a scrape loop fetches through the router's quiet hours"
 
@@ -516,14 +515,14 @@ def test_run_window_survives_a_database_error(db, store, monkeypatch):
 
     monkeypatch.setattr(db, "setting", locked)
     agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
-    assert agent.run_window is None, "a database error must not crash the loop before the handler can wait"
+    assert agent.window_hold_for("translator") is None, "a database error must not crash the loop before the handler can wait"
 
 
 def test_a_malformed_run_window_defers_instead_of_crashing(db, store, novel, chapter):
     for bad in ({"start": "bogus", "end": "22:00"}, {"start": "25:00", "end": "22:00"}, {"start": "09:00"}, "09:00-22:00"):
         db.set_setting("provider", {"base_url": "https://llm.example/v1", "model": "m", "run_window": bad})
         agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
-        assert agent.run_window == RUN_WINDOW_BLOCKED, bad
+        assert agent.window_hold_for("translator"), bad
         assert jobs.window_blocks(bad, repo.now()) is True, bad
     assert jobs.window_blocks({"start": "bogus", "end": "22:00"}, repo.now()) is True, "malformed bounds block, they do not raise"
     assert jobs.window_blocks("not a window", repo.now()) is True
@@ -533,7 +532,7 @@ def test_an_empty_run_window_is_no_window(db, store):
     for empty in ({}, {"start": None, "end": None}, {"start": "", "end": ""}):
         db.set_setting("provider", {"base_url": "https://llm.example/v1", "model": "m", "run_window": empty})
         agent = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
-        assert agent.run_window is None, empty
+        assert agent.window_hold_for("translator") is None, empty
         assert jobs.window_blocks(empty, repo.now()) is False, empty
 
 
@@ -861,7 +860,6 @@ def _provider_on(db, router, monkeypatch, *, model: str = "radiance", base_url: 
         {
             "base_url": router.base_url if base_url is None else base_url,
             "model": model,
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "retries": 0,
             "roles": roles or {},
         },
@@ -1013,3 +1011,83 @@ def test_the_gate_believes_a_verdict_for_the_ttl(db, store, router, monkeypatch)
 
     assert worker.served_for(worker.provider(), force=True) == ("some-other-model",)
     assert "some-other-model" in (worker.model_hold_for("translator") or "")
+
+
+def test_dispatch_provider_resolves_the_roles_own_provider(db, store, router, monkeypatch):
+    """The guest must be pointed at the role's endpoint, not the default's."""
+    from test.mocks.llm_server import MockRouter
+
+    with MockRouter(model="fast-model") as other:
+        monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
+        db.set_setting(
+            "provider",
+            {
+                "providers": {
+                    "default": {"base_url": router.base_url, "model": "radiance", "retries": 0},
+                    "fast": {"base_url": other.base_url, "model": "fast-model", "retries": 0},
+                },
+                "roles": {"fixer": {"provider": "fast", "max_output_tokens": 9000}},
+                "agent_concurrency": 2,
+                "agent_timeout_s": 3600,
+                "agent_redispatch": 2,
+            },
+        )
+        worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+        out = worker.dispatch_provider("fixer")
+        assert out == {
+            "base_url": other.base_url,
+            "model": "fast-model",
+            "max_output_tokens": 9000,
+            "agent_concurrency": 2,
+            "agent_timeout_s": 3600,
+            "agent_redispatch": 2,
+        }, out
+        assert worker.dispatch_provider("reviewer")["base_url"] == router.base_url
+
+
+def test_dispatch_provider_refuses_a_dangling_assignment(db, store, router, monkeypatch):
+    monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
+    db.set_setting(
+        "provider",
+        {
+            "providers": {"default": {"base_url": router.base_url, "model": "radiance", "retries": 0}},
+            "roles": {"fixer": {"provider": "gone"}},
+        },
+    )
+    worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+    try:
+        worker.dispatch_provider("fixer")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a dangling assignment must refuse dispatch, not fall back to default")
+
+
+def test_a_run_window_holds_only_its_own_providers_roles(db, store, router, monkeypatch):
+    """One router's hours hold its roles; the other router's roles still claim."""
+    from test.mocks.llm_server import MockRouter
+
+    with MockRouter(model="fast-model") as other:
+        monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
+        db.set_setting(
+            "provider",
+            {
+                "providers": {
+                    "default": {
+                        "base_url": router.base_url,
+                        "model": "radiance",
+                        "retries": 0,
+                        "run_window": _window_that_blocks_now(),
+                    },
+                    "fast": {"base_url": other.base_url, "model": "fast-model", "retries": 0},
+                },
+                "roles": {"fixer": {"provider": "fast"}},
+            },
+        )
+        worker = Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent")
+        assert worker.window_hold_for("translator"), "default's window is closed now"
+        assert worker.window_hold_for("fixer") is None, "fast has no window"
+        _job(db, state="ready", type_="translate")
+        _job(db, state="ready", type_="fix")
+        held, _reasons = worker.model_gates()
+        assert "translate" in held and "fix" not in held, held

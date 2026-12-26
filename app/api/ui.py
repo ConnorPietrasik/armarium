@@ -74,7 +74,7 @@ from app.library import reconcile as library_reconcile
 from app.library import rename as library_rename
 from app.library.layout import Library, root_beside
 from app.library.layout import at as library_at
-from app.llm import LLM, Provider
+from app.llm import Providers, provider_settings_rejected
 from app.pipeline import anomaly
 from app.quiet import QuietWindow
 from app.quiet import rejected as quiet_rejected
@@ -1079,6 +1079,10 @@ def create_ui_app(
             bad = quiet_rejected(body["quiet_window"])
             if bad:
                 return JSONResponse({"error": "; ".join(bad)}, status_code=400)
+        if body.get("provider") is not None:
+            bad = provider_settings_rejected(body["provider"])
+            if bad:
+                return JSONResponse({"error": "; ".join(bad)}, status_code=400)
         changed = sorted(k for k in body if k in _SETTINGS_KEYS)
         for key in changed:
             db.set_setting(key, body[key])
@@ -1091,9 +1095,7 @@ def create_ui_app(
     )
     def preflight():
         """Ask the configured model for a token: the answer when it is not loaded is the same body, refused with a 409."""
-        provider = Provider.from_settings(db.setting("provider") or {})
-        llm = LLM(provider)
-        res = llm.preflight()
+        res = Providers.from_settings(db.setting("provider") or {}).preflight()
         db.set_setting("preflight", res.as_dict())
         db.event("preflight", res.reason)
         return JSONResponse(res.as_dict(), status_code=200 if res.ok else 409)

@@ -72,10 +72,7 @@ def model_probe(models_url: str, api_key: object, *, timeout_s: float = MODEL_PR
         out["reason"] = blocked
         return out
     if not out["key"]:
-        out["reason"] = (
-            "this box has no model key (ARMARIUM_LLM_API_KEY is empty in /etc/armarium/guest.env), so no "
-            "agent it spawns can call the router"
-        )
+        out["reason"] = "this box has no model key in its environment, so no agent it spawns can call the router"
         return out
     if not out["url"]:
         out["reason"] = "no models URL was given to probe"
@@ -134,12 +131,64 @@ def router_sha256(host: str, addrs: object, port: int) -> str:
     return hashlib.sha256(json.dumps({"host": str(host or "").strip().lower(), "addrs": cleaned, "port": int(port)}).encode()).hexdigest()
 
 
+def router_exceptions(raw) -> list[dict]:
+    """The pushed exceptions as a list, from either file shape: `{"exceptions": [...]}` or a legacy
+    single `{"host", "addrs", "port"}` object. Entries without a host or addresses are dropped."""
+    if not isinstance(raw, dict):
+        return []
+    items = raw.get("exceptions") if isinstance(raw.get("exceptions"), list) else None
+    if items is None:
+        items = [raw] if raw.get("host") and raw.get("addrs") else []
+    out: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict) or not str(item.get("host") or "").strip():
+            continue
+        addrs = [str(a).strip() for a in (item.get("addrs") or []) if str(a).strip()]
+        if not addrs:
+            continue
+        try:
+            port = int(item.get("port") or 443)
+        except TypeError, ValueError:
+            continue
+        # Keep the rest of the entry (note, pushed_utc, ...) so a reload that
+        # rewrites the file does not strip the metadata of surviving entries.
+        entry = {"host": str(item["host"]).strip(), "addrs": addrs, "port": port}
+        entry.update({k: v for k, v in item.items() if k not in entry})
+        out.append(entry)
+    return out
+
+
+def router_sha256_set(exceptions) -> str:
+    """The digest of a whole set of router exceptions: order-independent, per-exception addrs sorted.
+
+    A set of one is the single exception's digest, so the one-router world is unchanged."""
+    entries = [
+        {"host": str(e["host"]).strip().lower(), "addrs": sorted({str(a).strip() for a in e["addrs"]}), "port": int(e["port"])}
+        for e in sorted(router_exceptions({"exceptions": list(exceptions)}), key=lambda e: (str(e["host"]).lower(), int(e["port"])))
+    ]
+    if len(entries) == 1:
+        return router_sha256(entries[0]["host"], entries[0]["addrs"], entries[0]["port"])
+    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+
+
 def installed_router_sha(healthz: object) -> str:
-    """The digest of the router exception this guest's **ruleset** holds, from a `/guest/healthz` body."""
+    """The digest of the router exception this guest's **ruleset** holds, from a `/guest/healthz` body.
+
+    With a set of exceptions this is the set digest (`router_sha256_set`); with one, the single
+    exception's digest — the two agree when the set holds exactly that one exception."""
     if not isinstance(healthz, dict):
         return ""
     egress = (healthz.get("firewall") or {}).get("egress") or {}
     return str(egress.get("router_sha256") or "").strip().lower()
+
+
+def installed_router_exceptions(healthz: object) -> list[dict]:
+    """The exceptions the guest's **ruleset** holds, each with its own `sha256`, from `/guest/healthz`."""
+    if not isinstance(healthz, dict):
+        return []
+    egress = (healthz.get("firewall") or {}).get("egress") or {}
+    items = egress.get("router_exceptions")
+    return [dict(e) for e in items if isinstance(e, dict)] if isinstance(items, list) else []
 
 
 def chapter_json(ch: Any, *, raw: bool = False) -> dict:

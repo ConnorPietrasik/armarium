@@ -280,11 +280,10 @@ def apply_review(
 
 
 def _model_for(db: DB, role: str) -> str:
-    """The model configured for a role, or the default. Read from settings, not through `Provider`."""
-    settings = dict(db.setting("provider") or {})
-    roles = dict(settings.get("roles") or {})
-    role_cfg = dict(roles.get(role) or {})
-    return str(role_cfg.get("model") or settings.get("model") or "")
+    """The model configured for a role, resolved through the provider registry."""
+    from app.llm import Providers
+
+    return Providers.from_settings(db.setting("provider") or {}).resolve(role).model
 
 
 def _draft_of(db: DB, store: Store, payload: dict) -> dict:

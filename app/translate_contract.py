@@ -163,6 +163,8 @@ def dispatch_payload(job: Job, *, provider: dict, submit_to: str, tools: list[st
         "tools": list(tools),
         "expects": ROLE_OUTPUTS.get(job.role, []),
         "system_prompt": f"{agent_config.GUEST_ROOT}/roles/{job.role}.md",
+        # The key itself never travels: the guest reads its one key from its own
+        # environment, so anything key-shaped is stripped from the payload.
         "provider": {k: v for k, v in provider.items() if "key" not in str(k).lower()},
         "submit_to": submit_to,
         "timeout_s": _timeout_s(provider),

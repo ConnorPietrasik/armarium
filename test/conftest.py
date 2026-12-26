@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -92,10 +93,9 @@ def db(tmp_path, router) -> DB:
     own, and its key.
     """
     handle = DB.open(tmp_path / "armarium.sqlite3")
-    handle.set_setting(
-        "provider",
-        {**(DEFAULT_SETTINGS["provider"]), "base_url": router.base_url, "model": "radiance"},
-    )
+    provider = json.loads(json.dumps(DEFAULT_SETTINGS["provider"]))
+    provider["providers"]["default"].update({"base_url": router.base_url, "model": "radiance"})
+    handle.set_setting("provider", provider)
     yield handle
     handle.close()
 
@@ -123,7 +123,6 @@ def llm(router, monkeypatch) -> LLM:
         {
             "base_url": router.base_url,
             "model": "radiance",
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "retries": 1,
         }
     )

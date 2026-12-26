@@ -138,8 +138,7 @@ def _payload(**edits) -> dict:
         "system_prompt": "/opt/armarium/agent-config/roles/translator.md",
         "provider": {
             "base_url": "https://router.example.test/v1",
-            "model": "workhorse",
-            "roles": {"translator": {"model": "thorough"}},
+            "model": "thorough",
         },
         "submit_to": "",
         "timeout_s": 60,
@@ -507,7 +506,7 @@ def test_healthz_answers_whether_agents_could_run_now(guest):
     assert agents["pi"].endswith("/pi") and agents["key"] is True
     assert agents["briefs"] == ["translator"] and "concurrency" not in agents
     assert agents["runs"] == 0 and agents["last"] is None and agents["live"] == []
-    assert agents["router"]["pushed"] is True and agents["router"]["addrs"] == ["203.0.113.9"]
+    assert agents["router"]["pushed"] is True and agents["router"]["exceptions"][0]["addrs"] == ["203.0.113.9"]
 
 
 def test_healthz_names_the_router_the_agents_can_reach(guest, tmp_path):
@@ -517,7 +516,9 @@ def test_healthz_names_the_router_the_agents_can_reach(guest, tmp_path):
     from app import scrape_contract
 
     agents = second.healthz()["agents"]
-    assert agents["router"]["addrs"] == ["203.0.113.10", "203.0.113.11"] and agents["router"]["port"] == 8443
+    assert (
+        agents["router"]["exceptions"][0]["addrs"] == ["203.0.113.10", "203.0.113.11"] and agents["router"]["exceptions"][0]["port"] == 8443
+    )
     assert agents["router_sha256"] == scrape_contract.router_sha256("other.example.test", ["203.0.113.11", "203.0.113.10"], 8443), (
         "the digest is the contract's, so app, mock, guest and doctor agree on which exception is in use"
     )
@@ -758,11 +759,7 @@ def test_a_role_that_asked_for_a_bigger_answer_gets_it(guest, submit_to, recorde
     """Per role, like every other provider number: a role's setting outranks the global one."""
     _behaviour()
     payload = _payload(submit_to=submit_to)
-    payload["provider"] = {
-        **payload["provider"],
-        "max_output_tokens": 61000,
-        "roles": {"translator": {"model": "thorough", "max_output_tokens": 44000}},
-    }
+    payload["provider"] = {**payload["provider"], "max_output_tokens": 44000}
     guest.run_agent(payload)
     declared = json.loads(recorded["read"]()["models"])["providers"]["armarium"]["models"][0]
     assert declared["maxTokens"] == 44000, declared

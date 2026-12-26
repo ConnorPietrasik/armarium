@@ -1,6 +1,5 @@
 Maybe Novelupdates or similar checks for tags?
 Make the "what runs next" understandable + fix stale "why"
 Add manual global pause buttons for scraping / translating
-Add configurable providers per role
 Add a "retranslate all failed chapters" button
 Add checkboxes for bulk selecting retranslate / rescrape

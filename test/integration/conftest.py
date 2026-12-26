@@ -166,7 +166,7 @@ def seeded(db, store, novel, chapter, router, monkeypatch):
     from app.library.layout import for_novel
 
     monkeypatch.setenv("ARMARIUM_LLM_API_KEY", "mock-llm-key")
-    db.set_setting("provider", {"base_url": router.base_url, "model": "radiance", "api_key_env": "ARMARIUM_LLM_API_KEY"})
+    db.set_setting("provider", {"base_url": router.base_url, "model": "radiance"})
     novel_id, chapter_id = chapter
     revision_id = int(repo.get_chapter(db, chapter_id)["current_revision"])
     _digest, target = store.put_text("translations", novel_id, "Xizhi looked up.\n")

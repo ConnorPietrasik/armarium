@@ -179,13 +179,66 @@ def dispatch(
     }
 
 
+def _desired_router_keys(db: DB) -> set[tuple[str, int]] | None:
+    """The `(host, port)` set the configured providers need, or None when it cannot be read."""
+    try:
+        from urllib.parse import urlsplit
+
+        from app.llm import Providers
+
+        keys: set[tuple[str, int]] = set()
+        for definition in Providers.from_settings(db.setting("provider") or {}).definitions().values():
+            where = urlsplit(definition.base_url or "")
+            if where.hostname:
+                keys.add((where.hostname.lower(), int(where.port or 443)))
+    except Exception:
+        return None
+    return keys or None
+
+
+def _prune_stale_routers(db: DB, vm: VMClient, desired: set[tuple[str, int]] | None) -> None:
+    """Remove pushed exceptions for routers no configured provider uses any more.
+
+    Merging alone would leave a hole open forever after a provider moves or is
+    deleted; pruning on the push that follows keeps the guest confined to the
+    routers in settings. A removal the guest refuses is logged, not fatal —
+    the dispatch in hand still needs its own exception.
+    """
+    if not desired or not hasattr(vm, "remove_router"):
+        return
+    try:
+        info = vm.healthz()
+    except VMError:
+        return
+    current = (info.get("router") or {}).get("exceptions") if isinstance(info.get("router"), dict) else None
+    if not isinstance(current, list):
+        return
+    for entry in current:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            key = (str(entry.get("host") or "").strip().lower(), int(entry.get("port") or 0))
+        except TypeError, ValueError:
+            continue
+        if key in desired or not key[0] or not key[1]:
+            continue
+        try:
+            out = vm.remove_router(key[0], key[1])
+        except VMError as e:
+            db.event("agent", f"router exception {key[0]}:{key[1]} not pruned: {e.reason}", novel_id=None)
+            continue
+        if out.get("changed"):
+            db.event("agent", f"router exception pruned: {key[0]}:{key[1]}", novel_id=None)
+
+
 def push_router(db: DB, vm: VMClient, provider: dict, *, resolver=socket.getaddrinfo) -> dict | None:
-    """Open (or re-open) the one hole the agents need, and wait for the box to have it open."""
+    """Open (or re-open) the hole the agents need, prune stale ones, and wait for the box to have it."""
     host, addrs, port = router_exception(provider, resolver=resolver)
     out = vm.push_router(host, addrs, port, note=f"{provider.get('model') or ''} router".strip())
     if out.get("changed"):
         db.event("agent", f"router exception: {host} -> {', '.join(addrs)}", novel_id=None)
-    seen = wait_for_router(vm, scrape_contract.router_sha256(host, addrs, port))
+    _prune_stale_routers(db, vm, _desired_router_keys(db))
+    seen = wait_for_router(vm, scrape_contract.router_sha256(host, addrs, port), host=host, addrs=addrs, port=port)
     if not seen:
         db.event(
             "agent",
@@ -196,10 +249,34 @@ def push_router(db: DB, vm: VMClient, provider: dict, *, resolver=socket.getaddr
     return out
 
 
+def _exception_installed(info: object, host: str, addrs: list[str], port: int) -> bool:
+    """Whether the guest's ruleset holds this one exception, from a `healthz` body."""
+    for entry in scrape_contract.installed_router_exceptions(info):
+        try:
+            entry_port = int(entry.get("port") or 0)
+        except TypeError, ValueError:
+            continue
+        if (
+            str(entry.get("host") or "").lower() == host.lower()
+            and entry_port == port
+            and sorted(str(a) for a in entry.get("addrs") or []) == sorted(str(a) for a in addrs)
+        ):
+            return True
+    # With a single exception the set digest is the single digest, so the
+    # fallback only ever confirms the one-router case; with several, the
+    # per-exception list above is the only proof for this one.
+    egress = ((info or {}).get("firewall") or {}).get("egress") if isinstance(info, dict) else None
+    egress = egress if isinstance(egress, dict) else {}
+    return str(egress.get("router_sha256") or "").strip().lower() == scrape_contract.router_sha256(host, addrs, port)
+
+
 def wait_for_router(
     vm: VMClient,
     want: str,
     *,
+    host: str | None = None,
+    addrs: list[str] | None = None,
+    port: int | None = None,
     limit_s: float | None = None,
     poll_s: float | None = None,
     sleep=time.sleep,
@@ -215,11 +292,18 @@ def wait_for_router(
             info = vm.healthz()
         except VMError as e:
             raise RouterNotInstalled(f"the guest stopped answering while its firewall was being updated: {e.reason}") from e
-        verdict, detail = router_verdict(info, want)
-        if verdict == "match":
-            return detail
-        if verdict == "unknown":
-            return ""
+        if host is not None and addrs is not None and port is not None:
+            if _exception_installed(info, host, addrs, port):
+                return want
+            verdict, detail = router_verdict(info, want)
+            if verdict == "unknown":
+                return ""
+        else:
+            verdict, detail = router_verdict(info, want)
+            if verdict == "match":
+                return detail
+            if verdict == "unknown":
+                return ""
         if clock() >= deadline:
             break
         sleep(step)

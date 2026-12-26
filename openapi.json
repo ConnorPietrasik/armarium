@@ -5701,6 +5701,15 @@
             "type": "object",
             "title": "Roles"
           },
+          "providers": {
+            "additionalProperties": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "object",
+            "title": "Providers",
+            "default": {}
+          },
           "latency_ms": {
             "anyOf": [
               {
@@ -5728,7 +5737,7 @@
           "checked_at"
         ],
         "title": "Preflight",
-        "description": "Whether the configured model is actually loaded, and how fast it answered.\n`roles` is every model this provider will call, by role."
+        "description": "Whether the configured model is actually loaded, and how fast it answered.\n`roles` is every model this provider will call, by role; `providers` is the\nper-provider probe result, keyed by provider id."
       },
       "ProbeFailed": {
         "properties": {

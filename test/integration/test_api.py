@@ -348,7 +348,7 @@ def test_an_archived_novel_gets_no_new_work(ui_client, seeded, db, store):
 def test_settings_never_echo_the_key_and_preflight_reports_the_router(ui_client, seeded, router):
     s = ui_client.get("/api/settings").json()
     assert s["provider"]["model"] == "radiance"
-    assert s["provider"]["api_key_env"] == "ARMARIUM_LLM_API_KEY"
+    assert "api_key_env" not in s["provider"], "the key is one fixed env var, not a setting"
     assert "mock-llm-key" not in json.dumps(s), "the secret never enters the DB or this response"
 
     r = ui_client.post("/api/settings/preflight")
@@ -524,10 +524,16 @@ def test_role_models_round_trip_through_settings(ui_client, seeded):
         "/api/settings",
         json={
             "provider": {
-                "base_url": "https://tp2.example/v1",
-                "model": "Qwen3.8-27B",
-                "api_key_env": "ARMARIUM_LLM_API_KEY",
-                "roles": {"translator": {"model": "Qwen4-35B"}, "reviewer": {"model": "Qwen3.8-27B"}},
+                "providers": {
+                    "default": {
+                        "base_url": "https://tp2.example/v1",
+                        "model": "Qwen3.8-27B",
+                    }
+                },
+                "roles": {
+                    "translator": {"provider": "default", "model": "Qwen4-35B"},
+                    "reviewer": {"provider": "default", "model": "Qwen3.8-27B"},
+                },
             }
         },
     )
@@ -617,3 +623,24 @@ def test_an_object_that_is_gone_says_so(seeded, ui_client):
     assert names["events.jsonl"]["present"] is False and names["job.json"]["present"] is True
     r = ui_client.get(f"/api/agent-runs/{job_id}/artifact?name=events.jsonl", headers=HEADERS)
     assert r.status_code == 410 and "not in the store" in r.text
+
+
+def test_provider_put_refuses_unknown_providers_and_roles(ui_client, seeded):
+    bad = [
+        {"providers": {"default": {"base_url": "https://x/v1"}}, "roles": {"fixer": {"provider": "gone"}}},
+        {"providers": {"default": {"base_url": "https://x/v1"}}, "roles": {"typo": {"provider": "default"}}},
+        {"providers": {"default": {"base_url": "ftp://x/v1"}}},
+        {"providers": {}},
+        {"providers": {"default": {"base_url": "https://x/v1", "retries": -1}}},
+        {"providers": {"default": {"base_url": "https://x/v1"}}, "roles": {"fixer": {"provider": ["default"]}}},
+    ]
+    for body in bad:
+        r = ui_client.put("/api/settings", json={"provider": body})
+        assert r.status_code == 400, (body, r.text)
+    good = ui_client.put(
+        "/api/settings",
+        json={
+            "provider": {"providers": {"default": {"base_url": "https://x/v1", "model": "m"}}, "roles": {"fixer": {"provider": "default"}}}
+        },
+    )
+    assert good.status_code == 200, good.text

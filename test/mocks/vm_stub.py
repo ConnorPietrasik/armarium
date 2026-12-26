@@ -67,8 +67,8 @@ class MockVM:
         self.rendering = rendering
         self.state_dir = state_dir or Path("/tmp/armarium-vm")
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.router_exception: dict | None = None
-        self.router_installed: dict | None = None
+        self._router_exceptions: dict[tuple[str, int], dict] = {}
+        self._router_installed_exceptions: dict[tuple[str, int], dict] = {}
         self.router_lag_s = 0.0
         self.evidence_calls = 0
         self.evidence_limits: list[int] = []
@@ -150,15 +150,39 @@ class MockVM:
     def host(self) -> str:
         return "127.0.0.1"
 
+    @property
+    def router_exception(self) -> dict | None:
+        """The pushed exception, for tests that push one; None when none is pushed."""
+        return next(iter(self._router_exceptions.values()), None)
+
+    @router_exception.setter
+    def router_exception(self, value: dict | None) -> None:
+        self._router_exceptions = {}
+        if isinstance(value, dict) and value.get("host"):
+            self._router_exceptions[(str(value["host"]).lower(), int(value.get("port") or 443))] = dict(value)
+
+    @property
+    def router_installed(self) -> dict | None:
+        return next(iter(self._router_installed_exceptions.values()), None)
+
+    @router_installed.setter
+    def router_installed(self, value: dict | None) -> None:
+        self._router_installed_exceptions = {}
+        if isinstance(value, dict) and value.get("host"):
+            self._router_installed_exceptions[(str(value["host"]).lower(), int(value.get("port") or 443))] = dict(value)
+
     def _settle_router(self) -> None:
-        """Install a pushed exception once the reload lag has passed — the path unit, in miniature."""
-        pushed = self.router_exception
-        if not pushed or pushed is self.router_installed:
-            return
-        if time.monotonic() - float(pushed.get("pushed_mono") or 0.0) >= self.router_lag_s:
-            self.router_installed = {**pushed, "addrs": list(pushed["addrs"])}
+        """Install pushed exceptions once the reload lag has passed — the path unit, in miniature."""
+        for key, pushed in list(self._router_exceptions.items()):
+            installed = self._router_installed_exceptions.get(key)
+            if installed and installed.get("addrs") == pushed.get("addrs"):
+                continue
+            if time.monotonic() - float(pushed.get("pushed_mono") or 0.0) >= self.router_lag_s:
+                self._router_installed_exceptions[key] = {**pushed, "addrs": list(pushed["addrs"])}
 
     def firewall(self) -> dict:
+        self._settle_router()
+        installed = list(self._router_installed_exceptions.values())
         return {
             "active": True,
             "summary": "nftables inet armarium: proxy-only egress, 2 exceptions",
@@ -166,11 +190,18 @@ class MockVM:
                 "proxy_only": True,
                 "deny_private": True,
                 "deny_direct_80_443": True,
-                "router_exception": self.installed_router(),
+                "router_exception": ", ".join(f"{e['port']} to {','.join(e['addrs'])} ({e['host']})" for e in installed) or "none",
                 "router_sha256": self.installed_router_sha(),
-                "hosts_pin": (
-                    f"{self.router_installed['host']} -> {', '.join(self.router_installed['addrs'])}" if self.router_installed else "none"
-                ),
+                "router_exceptions": [
+                    {
+                        "host": e["host"],
+                        "addrs": list(e["addrs"]),
+                        "port": e["port"],
+                        "sha256": scrape_contract.router_sha256(e["host"], e["addrs"], e["port"]),
+                    }
+                    for e in installed
+                ],
+                "hosts_pin": ", ".join(f"{e['host']} -> {', '.join(e['addrs'])}" for e in installed) or "none",
                 "app_exception": "172.17.0.4:8791",
                 "dns_via_proxy": True,
             },
@@ -178,61 +209,88 @@ class MockVM:
 
     def router_state(self) -> dict:
         """Intent: what this box was *told*, not what `nft` installed. See `installed_router`."""
-        if not self.router_exception:
-            return {"pushed": False}
-        e = self.router_exception
+        if not self._router_exceptions:
+            return {"pushed": False, "exceptions": []}
         return {
             "pushed": True,
-            "host": e["host"],
-            "addrs": list(e["addrs"]),
-            "port": e["port"],
-            "pushed_utc": e.get("pushed_utc", ""),
+            "exceptions": [
+                {
+                    "host": e["host"],
+                    "addrs": list(e["addrs"]),
+                    "port": e["port"],
+                    "pushed_utc": e.get("pushed_utc", ""),
+                    "sha256": scrape_contract.router_sha256(e["host"], e["addrs"], e["port"]),
+                }
+                for e in self._router_exceptions.values()
+            ],
         }
 
     def installed_router(self) -> str:
         self._settle_router()
-        if not self.router_installed:
+        if not self._router_installed_exceptions:
             return "none"
-        e = self.router_installed
-        return f"{e['port']} to {','.join(e['addrs'])} ({e['host']})"
+        return ", ".join(f"{e['port']} to {','.join(e['addrs'])} ({e['host']})" for e in self._router_installed_exceptions.values())
 
     def installed_router_sha(self) -> str:
         """`router_sha256` of what the ruleset holds — see `scrape_contract.installed_router_sha`."""
         self._settle_router()
-        e = self.router_installed
-        if not e:
-            return ""
-        return scrape_contract.router_sha256(e["host"], e["addrs"], e["port"])
+        return (
+            scrape_contract.router_sha256_set(list(self._router_installed_exceptions.values())) if self._router_installed_exceptions else ""
+        )
 
     def pushed_router_sha(self) -> str:
         """`router_sha256` of what the app *told* this box, which is the other half of the comparison."""
-        e = self.router_exception
-        if not e:
-            return ""
-        return scrape_contract.router_sha256(e["host"], e["addrs"], e["port"])
+        return scrape_contract.router_sha256_set(list(self._router_exceptions.values())) if self._router_exceptions else ""
 
     def model_probe(self, models_url: str = "") -> dict:
-        """`GET /models` with this box's own key — the same request the real guest answers with."""
+        """`GET /models` with this box's own key — as the real guest answers."""
         url = str(models_url or "").strip()
-        if (self.router_exception or {}).get("addrs"):
+        if self._router_exceptions:
             out = scrape_contract.model_probe(url, self.model_key)
             out["router_pushed"] = True
-            return out
-        out = scrape_contract.model_probe(
-            url,
-            self.model_key,
-            blocked=(
-                "this box has no router exception yet: the app pushes it on the worker's own pass and "
-                f"nothing has done so since this boot, so nothing inside the guest can reach {url}. "
-                "Normal on a box that has not been given work yet; if the worker is up, `make sync` and "
-                "re-ask"
-            ),
-        )
-        out["router_pushed"] = False
+        else:
+            out = scrape_contract.model_probe(
+                url,
+                self.model_key,
+                blocked=(
+                    "this box has no router exception yet: the app pushes it on the worker's own pass and "
+                    f"nothing has done so since this boot, so nothing inside the guest can reach {url}. "
+                    "Normal on a box that has not been given work yet; if the worker is up, `make sync` and "
+                    "re-ask"
+                ),
+            )
+            out["router_pushed"] = False
         return out
 
+    def remove_router(self, host: str, port: int = 443) -> dict:
+        """Take one exception out of the set, by (host, port). Idempotent."""
+        host = str(host or "").strip()
+        port = int(port)
+        key = (host.lower(), port)
+        if key not in self._router_exceptions:
+            return {
+                "removed": False,
+                "host": host,
+                "port": port,
+                "sha256": self.pushed_router_sha(),
+                "changed": False,
+                "restart": False,
+            }
+        before = self.pushed_router_sha()
+        del self._router_exceptions[key]
+        self._router_installed_exceptions.pop(key, None)
+        digest = self.pushed_router_sha()
+        return {
+            "removed": True,
+            "host": host,
+            "port": port,
+            "sha256": digest,
+            "changed": digest != before,
+            "restart": False,
+        }
+
     def apply_router(self, host: str, addrs: list, port: int = 443, note: str = "") -> dict:
-        """Same validation as the real agent: literal addresses only, one port, one named host."""
+        """Same validation as the real agent: literal addresses only, one port, one named host. Merges by (host, port)."""
         import ipaddress
         import time
 
@@ -245,9 +303,8 @@ class MockVM:
         if not addrs:
             raise ValueError("no addresses: the app resolves the router and pushes numbers")
         literals = [str(ipaddress.ip_address(str(a).strip())) for a in addrs]
-        digest = scrape_contract.router_sha256(host, literals, port)
         before = self.pushed_router_sha()
-        self.router_exception = {
+        self._router_exceptions[(host.lower(), port)] = {
             "host": host,
             "addrs": literals,
             "port": port,
@@ -255,6 +312,7 @@ class MockVM:
             "pushed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "pushed_mono": time.monotonic(),
         }
+        digest = self.pushed_router_sha()
         self.journal.append(
             {
                 "ts": time.time(),
@@ -468,7 +526,7 @@ class MockVM:
         """One agent run, as the guest would have done it."""
         if self.faults["no_pi"]:
             return 503, {"error": "pi is not installed in this box"}
-        if not self.faults["agent_without_router"] and self.router_exception is None:
+        if not self.faults["agent_without_router"] and not self._router_exceptions:
             return 409, {"error": "no router exception installed: the agents cannot reach the model"}
         if self.faults["agent_without_router"]:
             return 409, {"error": "router exception installed but the address does not answer"}
@@ -697,6 +755,8 @@ class _Handler(BaseHTTPRequestHandler):
                         body.get("note", ""),
                     ),
                 )
+            if self.path == "/guest/router/remove":
+                return self._send(200, vm.remove_router(body.get("host", ""), body.get("port") or 443))
             if self.path == "/dispatch/evidence":
                 return self._send(200, vm.evidence(body))
             if self.path == "/guest/adapter/check":

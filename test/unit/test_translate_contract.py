@@ -673,3 +673,16 @@ def test_the_reviewer_briefs_example_finding_parses():
     rows = parse_findings(example)
     assert len(rows) == 1, f"the brief's example did not parse: {example!r}"
     assert rows[0]["severity"] == "blocking" and rows[0]["paragraph"] == 12 and rows[0]["kind"] == "wrong_name", rows
+
+
+def test_dispatch_payload_carries_no_key_at_all():
+    job = Job(role="fixer", novel_id=1, chapter_id=2, revision_id=1)
+    payload = dispatch_payload(
+        job,
+        provider={"base_url": "https://fast/v1", "model": "fast", "api_key": "secret-value"},
+        submit_to="http://x/y",
+        tools=["read"],
+    )
+    assert not any("key" in k for k in payload["provider"]), payload["provider"]
+    assert "secret-value" not in str(payload["provider"])
+    assert payload["provider"]["base_url"] == "https://fast/v1" and payload["provider"]["model"] == "fast"

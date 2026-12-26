@@ -252,12 +252,18 @@ create trigger if not exists metadata_translations_chapter_delete
 
 DEFAULT_SETTINGS: dict[str, object] = {
     "provider": {
-        "base_url": "https://llm.pietrasik.top/v1",
-        "model": "default",
-        "api_key_env": "ARMARIUM_LLM_API_KEY",
-        "extra_headers": {},
-        "run_window": None,
-        "timeout_s": 1800,
+        "providers": {
+            "default": {
+                "base_url": "https://llm.pietrasik.top/v1",
+                "model": "default",
+                "extra_headers": {},
+                "run_window": None,
+                "timeout_s": 1800,
+                "max_output_tokens": None,
+                "context_window": None,
+            }
+        },
+        "roles": {},
         "agent_timeout_s": 3600,
         "agent_redispatch": 2,
         "agent_concurrency": 2,
@@ -273,9 +279,6 @@ DEFAULT_SETTINGS: dict[str, object] = {
         # A walk renders every page, and one render can take the browser's whole timeout: the budget
         # has to cover the pages it bounds, or a slow site reads as a cut-off one.
         "adapter_evidence_budget_s": 7200,
-        "max_output_tokens": None,
-        "context_window": None,
-        "roles": {},
     },
     "fix_rounds": 4,
     "site_request_gap_s": 240,
@@ -290,6 +293,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
 # it running again after the operator picks a value of their own (even an old one).
 SCRAPE_DEFAULTS_MIGRATION = "scrape_defaults_v2"
 OLD_SCRAPE_DEFAULTS = {"scrape_batch": 25, "scrape_visit_budget_s": 420}
+PROVIDER_MIGRATION = "provider_v2"
 
 
 # Retention for the rows the app is done with: a floor on age and a cap on rows, and whichever is
@@ -386,6 +390,25 @@ class DB:
                 self.conn.execute(
                     "insert into settings(key, value_json, updated_at) values(?,?,?)",
                     (SCRAPE_DEFAULTS_MIGRATION, json.dumps(True), now()),
+                )
+            if self.conn.execute("select 1 from settings where key = ?", (PROVIDER_MIGRATION,)).fetchone() is None:
+                row = self.conn.execute("select value_json from settings where key = 'provider'").fetchone()
+                try:
+                    current = json.loads(row["value_json"]) if row else None
+                except ValueError:
+                    current = None
+                if isinstance(current, dict) and "providers" not in current:
+                    from app.llm import normalize_provider_settings
+
+                    migrated = normalize_provider_settings(current)
+                    if migrated != current:
+                        self.conn.execute(
+                            "update settings set value_json = ?, updated_at = ? where key = 'provider'",
+                            (json.dumps(migrated), now()),
+                        )
+                self.conn.execute(
+                    "insert into settings(key, value_json, updated_at) values(?,?,?)",
+                    (PROVIDER_MIGRATION, json.dumps(True), now()),
                 )
 
     @contextmanager

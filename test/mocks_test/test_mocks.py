@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from app import scrape_contract
 from app.fetch import DEFAULT_USER_AGENT, Blocked, HttpFetcher
 from app.llm import Provider
 from app.scrape_contract import collect_evidence
@@ -257,7 +258,6 @@ def test_faults_are_scoped_per_model(router):
         {
             "base_url": router.base_url,
             "model": "other-model",
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "retries": 0,
         }
     )
@@ -324,18 +324,21 @@ def test_vm_healthz_reports_firewall_state_for_the_doctor(site, tmp_path):
         assert info["ok"] and info["firewall"]["active"] is True
         egress = info["firewall"]["egress"]
         assert egress["deny_private"] and egress["deny_direct_80_443"] and egress["proxy_only"]
-        assert egress["router_exception"] == "none" and info["router"] == {"pushed": False}
+        assert egress["router_exception"] == "none" and info["router"] == {"pushed": False, "exceptions": []}
         assert egress["app_exception"]
 
         vm.apply_router("router.example", ["203.0.113.7"], 443)
         info = vm.healthz()
-        assert info["router"] == {
-            "pushed": True,
-            "host": "router.example",
-            "addrs": ["203.0.113.7"],
-            "port": 443,
-            "pushed_utc": info["router"]["pushed_utc"],
-        }
+        assert info["router"]["pushed"] is True
+        assert info["router"]["exceptions"] == [
+            {
+                "host": "router.example",
+                "addrs": ["203.0.113.7"],
+                "port": 443,
+                "pushed_utc": info["router"]["exceptions"][0]["pushed_utc"],
+                "sha256": info["router"]["exceptions"][0]["sha256"],
+            }
+        ]
         assert info["firewall"]["egress"]["router_exception"] == "443 to 203.0.113.7 (router.example)"
 
 
@@ -397,3 +400,15 @@ def test_the_mock_box_reports_its_live_runs_and_can_be_asked_to_kill_them(site, 
         status, out = answers[0]
         assert status == 202 and out["state"] == "cancelled" and out["submitted"] is False, out
         assert vm.agent_results == [], "a run the app killed posted its draft home anyway"
+
+
+def test_the_vm_probes_with_its_one_key(tmp_path, site, router):
+    models = f"{router.base_url}/models"
+    with MockVM(site=site, state_dir=tmp_path, model_key=MOCK_KEY) as vm:
+        vm.apply_router("router.example", ["203.0.113.7"], 443)
+        good = vm.model_probe(models)
+        assert good["ok"] is True, good
+        assert good["key_sha256"] == scrape_contract.key_sha256(MOCK_KEY), good
+        vm.model_key = "a-key-the-router-has-not-been-told-about-yet"
+        bad = vm.model_probe(models)
+        assert bad["ok"] is False and bad["status"] == 401, bad

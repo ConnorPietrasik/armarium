@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from app import adapters_runtime, repo, scrape_contract
 from app.db import DB
 from app.env import Config
-from app.llm import LLM, Provider
+from app.llm import Provider
 from app.store import Store
 from app.vm_client import VMClient, VMError
 
@@ -220,17 +220,49 @@ def _role_split(res, provider: Provider) -> str:
     return " (" + ", ".join(f"{r}={m}" for r, m in sorted(roles.items())) + ")"
 
 
-def check_provider(llm: LLM | None, provider: Provider) -> Check:
-    if llm is None:
-        return Check("model_router", SKIP, "no provider configured in settings")
-    res = llm.preflight()
-    if not res.ok:
-        return Check("model_router", FAIL, f"{provider.base_url} model {provider.model}: {res.reason}")
-    return Check(
-        "model_router",
-        OK,
-        f"{provider.base_url} serves {provider.model}{_role_split(res, provider)}, probe {res.latency_ms} ms, {len(res.models)} model(s)",
-    )
+def check_providers(providers) -> list[Check]:
+    """One check per configured provider, or the single check the old shape produced."""
+    defs = providers.definitions()
+    if not defs:
+        return [Check("model_router", SKIP, "no provider configured in settings")]
+    if len(defs) == 1:
+        definition = next(iter(defs.values()))
+        if not definition.base_url or not definition.model:
+            return [Check("model_router", SKIP, "no provider configured in settings")]
+        # Probe through the registry, not the bare definition: role assignments
+        # (different models, dangling providers) are part of what is configured.
+        res = providers.preflight()
+        if not res.ok:
+            return [Check("model_router", FAIL, f"{definition.base_url} model {definition.model}: {res.reason}")]
+        return [
+            Check(
+                "model_router",
+                OK,
+                f"{definition.base_url} serves {definition.model}{_role_split(res, definition)}, "
+                f"probe {res.latency_ms} ms, {len(res.models)} model(s)",
+            )
+        ]
+    checks: list[Check] = []
+    res = providers.preflight()
+    for pid, definition in defs.items():
+        name = f"model_router:{pid}"
+        if not definition.base_url or not definition.model:
+            checks.append(Check(name, SKIP, "provider not configured"))
+            continue
+        per = (res.providers or {}).get(pid)
+        if per is None:
+            checks.append(Check(name, SKIP, f"{definition.base_url} not probed"))
+        elif not per.get("ok"):
+            checks.append(Check(name, FAIL, f"{definition.base_url} model {definition.model}: {per.get('reason')}"))
+        else:
+            checks.append(
+                Check(
+                    name,
+                    OK,
+                    f"{definition.base_url} serves {definition.model}, probe {per.get('latency_ms')} ms, {len(per.get('models') or [])} model(s)",
+                )
+            )
+    return checks
 
 
 def check_edge_key(cfg: Config) -> Check:
@@ -473,16 +505,16 @@ def check_agent_version(vm: VMClient | None) -> Check:
     return Check("vm_agent_version", OK, f"agent {got}, the version this tree dispatches")
 
 
-def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
+def check_agent_router(provider: Provider, vm: VMClient | None, *, name: str = "vm_agent_router") -> Check:
     """Can a translation agent, running in the guest, actually reach the model router?"""
     if vm is None:
-        return Check("vm_agent_router", SKIP, "no VM")
+        return Check(name, SKIP, "no VM")
     if not provider.base_url:
-        return Check("vm_agent_router", SKIP, "no provider configured in settings")
+        return Check(name, SKIP, "no provider configured in settings")
     try:
         info = vm.healthz()
     except VMError as e:
-        return Check("vm_agent_router", SKIP, f"guest unreachable ({e.reason})")
+        return Check(name, SKIP, f"guest unreachable ({e.reason})")
     where = urlsplit(provider.base_url)
     host = where.hostname or ""
     port = str(where.port or (443 if where.scheme == "https" else 80))
@@ -490,21 +522,41 @@ def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
     installed = str(((info.get("firewall") or {}).get("egress") or {}).get("router_exception") or "none")
     if not pushed.get("pushed"):
         return Check(
-            "vm_agent_router",
+            name,
             SKIP,
             f"nothing pushed yet: the app pushes the {host}:{port} exception with the first agent "
             "dispatch, so there is nothing to judge until then",
         )
-    if str(pushed.get("host")) != host or str(pushed.get("port")) != port:
-        return Check(
-            "vm_agent_router",
-            WARN,
-            f"guest was told {pushed.get('host')}:{pushed.get('port')}, settings say {host}:{port}"
-            " — the provider moved and the guest is still confined to the old one",
-        )
+    exceptions = pushed.get("exceptions") if isinstance(pushed.get("exceptions"), list) else []
+    if exceptions:
+
+        def _is_mine(e: object) -> bool:
+            if not isinstance(e, dict) or str(e.get("host") or "").lower() != host.lower():
+                return False
+            try:
+                return int(e.get("port") or 0) == int(port)
+            except TypeError, ValueError:
+                return False
+
+        if not any(_is_mine(e) for e in exceptions):
+            return Check(
+                name,
+                WARN,
+                f"guest holds {len(exceptions)} exception(s), none for {host}:{port}: the provider moved "
+                "and the guest is still confined to the old one(s)",
+            )
+    else:
+        pushed_host, pushed_port = str(pushed.get("host") or ""), str(pushed.get("port") or "")
+        if pushed_host != host or pushed_port != port:
+            return Check(
+                name,
+                WARN,
+                f"guest was told {pushed_host}:{pushed_port}, settings say {host}:{port}"
+                " — the provider moved and the guest is still confined to the old one",
+            )
     if installed in {"none", "invalid", ""}:
         return Check(
-            "vm_agent_router",
+            name,
             WARN,
             f"pushed {host}:{port} but the firewall reports {installed!r}: armarium-nft.path is not reinstalling the rules",
         )
@@ -512,7 +564,7 @@ def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
     got = scrape_contract.installed_router_sha(info)
     if want and not got:
         return Check(
-            "vm_agent_router",
+            name,
             WARN,
             f"{host}:{port} was pushed but the guest cannot say its ruleset holds it "
             f"(firewall reports {installed!r}): armarium-nft-reload has not installed it, or the image "
@@ -520,32 +572,32 @@ def check_agent_router(provider: Provider, vm: VMClient | None) -> Check:
         )
     if want and got and want != got:
         return Check(
-            "vm_agent_router",
+            name,
             WARN,
             f"guest ruleset holds router exception {got[:12]}, the pushed file says {want[:12]} "
             f"({host}:{port}) — the exception the agents need is not the one in the kernel: check "
             "`systemctl status armarium-nft.path armarium-nft-reload.service` in the guest",
         )
     both = f"{host}:{port}" + (f", digest {got[:12]}" if want and got else "")
-    return Check("vm_agent_router", OK, f"{both} reachable from the agent uid ({installed})")
+    return Check(name, OK, f"{both} reachable from the agent uid ({installed})")
 
 
-def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
+def check_agent_model_key(vm: VMClient | None, provider: Provider, *, name: str = "vm_agent_model_key") -> Check:
     if vm is None:
-        return Check("vm_agent_model_key", SKIP, "no VM")
+        return Check(name, SKIP, "no VM")
     if not provider.base_url:
-        return Check("vm_agent_model_key", SKIP, "no provider configured in settings")
+        return Check(name, SKIP, "no provider configured in settings")
     try:
         res = vm.model_probe(provider.models_url)
     except VMError as e:
         if e.status == 404:
             return Check(
-                "vm_agent_model_key",
+                name,
                 WARN,
                 f"the guest has no /guest/model_probe ({e.reason}): its image predates this check, so "
                 "nothing can say whether the key baked into it is the one the fleet uses. Rebuild",
             )
-        return Check("vm_agent_model_key", SKIP, f"the guest did not answer the probe: {e.detail}")
+        return Check(name, SKIP, f"the guest did not answer the probe: {e.detail}")
     reason = str(res.get("reason") or "")
     theirs = str(res.get("key_sha256") or "")
     ours = scrape_contract.key_sha256(provider.api_key())
@@ -556,26 +608,49 @@ def check_agent_model_key(vm: VMClient | None, provider: Provider) -> Check:
     )
     if res.get("router_pushed") is False:
         if ours and theirs and ours != theirs:
-            return Check("vm_agent_model_key", WARN, drifted)
+            return Check(name, WARN, drifted)
         return Check(
-            "vm_agent_model_key",
+            name,
             SKIP,
             reason or "nothing pushed yet, so there is no probe to judge the key against",
         )
     if not res.get("ok"):
         fatal = res.get("status") in (401, 403) or res.get("key") is False
         return Check(
-            "vm_agent_model_key",
+            name,
             FAIL if fatal else WARN,
             reason or f"the probe said nothing ({res.get('status')})",
         )
     if ours and theirs and ours != theirs:
-        return Check("vm_agent_model_key", WARN, drifted)
+        return Check(name, WARN, drifted)
     return Check(
-        "vm_agent_model_key",
+        name,
         OK,
         f"{provider.models_url} accepted the key baked into the guest (digest {theirs[:12]}), {res.get('models')} model(s) answered",
     )
+
+
+def check_agent_routers(providers, vm: VMClient | None) -> list[Check]:
+    """One check per distinct endpoint, or the single check the old shape produced."""
+    defs = providers.definitions()
+    if not defs:
+        return [check_agent_router(Provider(base_url="", model=""), vm)]
+    if len(defs) == 1:
+        return [check_agent_router(next(iter(defs.values())), vm)]
+    return [check_agent_router(definition, vm, name=f"vm_agent_router:{pid}") for pid, definition in defs.items()]
+
+
+def check_agent_model_key_endpoints(providers, vm: VMClient | None) -> list[Check]:
+    """One key check per distinct endpoint, or the single check the old shape produced."""
+    seen: dict[str, tuple[str, Provider]] = {}
+    for pid, definition in providers.definitions().items():
+        if definition.base_url:
+            seen.setdefault(definition.base_url, (pid, definition))
+    if not seen:
+        return [check_agent_model_key(vm, Provider(base_url="", model=""))]
+    if len(seen) == 1:
+        return [check_agent_model_key(vm, next(iter(seen.values()))[1])]
+    return [check_agent_model_key(vm, definition, name=f"vm_agent_model_key:{pid}") for pid, definition in seen.values()]
 
 
 def check_adapter_registry(cfg: Config, db: DB, store: Store | None) -> Check:
@@ -665,9 +740,11 @@ def run(
     rep.add_check(check_queue_drain(db, expect_drain=expect_drain))
     rep.add_check(check_store(store, server=not local, prefix=cfg.store_prefix))
     rep.add_check(check_disk(cfg, store, server=not local))
-    provider = Provider.from_settings(db.setting("provider") or {})
-    llm = LLM(provider) if provider.base_url and provider.model else None
-    rep.add_check(check_provider(llm, provider))
+    from app.llm import Providers
+
+    providers = Providers.from_settings(db.setting("provider") or {})
+    for check in check_providers(providers):
+        rep.add_check(check)
     if local:
         rep.add_check(Check("edge_key", SKIP, "local run: host .env files not consulted"))
     else:
@@ -680,8 +757,10 @@ def run(
     rep.add_check(check_vm(vm))
     for c in check_vm_firewall(vm):
         rep.add_check(c)
-    rep.add_check(check_agent_router(provider, vm))
-    rep.add_check(check_agent_model_key(vm, provider))
+    for check in check_agent_routers(providers, vm):
+        rep.add_check(check)
+    for check in check_agent_model_key_endpoints(providers, vm):
+        rep.add_check(check)
     rep.add_check(check_agent_version(vm))
     rep.add_check(check_adapter_registry(cfg, db, store))
     rep.add_check(check_guest_adapters(vm, db, store))

@@ -37,7 +37,7 @@ def test_schema_matches_the_design_and_defaults_are_seeded(tmp_path):
     ):
         assert t in tables, t
     provider = db.setting("provider")
-    assert provider["base_url"].endswith("/v1") and provider["model"]
+    assert provider["providers"]["default"]["base_url"].endswith("/v1") and provider["providers"]["default"]["model"]
     assert db.setting("fix_rounds") == 4
     assert provider["roles"] == {}, "no role has a different model out of the box"
     assert db.setting("site_request_gap_s") == 240
@@ -743,3 +743,36 @@ def test_the_cap_reaches_only_the_types_the_sweep_owns(db):
         ("poll", "done"),
         ("translate", "done"),
     ]
+
+
+def test_provider_v2_migration_moves_legacy_rows_once(tmp_path):
+    """A DB seeded with the old top-level provider shape is rewritten to named providers on
+    reopen, and the marker stops a later hand edit from being rewritten back."""
+    from app.db import DB, PROVIDER_MIGRATION
+
+    path = tmp_path / "legacy.sqlite3"
+    a = DB.open(path)
+    a.conn.execute("delete from settings where key = ?", (PROVIDER_MIGRATION,))
+    a.set_setting(
+        "provider",
+        {
+            "base_url": "https://llm.example/v1",
+            "model": "slow",
+            "run_window": {"start": "08:00", "end": "22:00"},
+            "roles": {"translator": "fast-model", "reviewer": {"model": "judge", "base_url": "https://other.example/v1"}},
+        },
+    )
+    a.close()
+    b = DB.open(path)
+    provider = b.setting("provider")
+    assert provider["providers"]["default"]["base_url"] == "https://llm.example/v1"
+    assert provider["providers"]["default"]["run_window"] == {"start": "08:00", "end": "22:00"}
+    assert provider["roles"]["translator"] == {"provider": "default", "model": "fast-model"}
+    assert provider["providers"]["reviewer"]["base_url"] == "https://other.example/v1"
+    assert provider["roles"]["reviewer"] == {"provider": "reviewer", "model": "judge"}
+    assert b.conn.execute("select 1 from settings where key = ?", (PROVIDER_MIGRATION,)).fetchone() is not None
+    b.close()
+    # A second open does not touch the row again.
+    c = DB.open(path)
+    assert c.setting("provider") == provider
+    c.close()

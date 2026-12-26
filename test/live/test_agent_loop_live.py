@@ -95,7 +95,6 @@ def live(tmp_path_factory):
             "base_url": base,
             "model": _env("ARMARIUM_PI_MODEL") or roles.get("translator", {}).get("model") or "default",
             "roles": roles,
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "extra_headers": {},
             "agent_concurrency": 1,
             "timeout_s": 0,

@@ -871,10 +871,51 @@ async function ops() {
         : h("span", { class: "muted small" }, `queue loop last passed ${Math.round(q.worker_age_s)}s ago`);
 
   const prov = settings.provider || {};
+  const ROLES = ["translator", "reviewer", "fixer", "librarian", "adapter_drafter", "adapter_reviewer"];
+  // Legacy rows (no `providers`) are synthesised as one `default` definition; saving writes the new shape.
+  let defs = [];
+  let roleAssign = {};
+  if (prov.providers && typeof prov.providers === "object") {
+    defs = Object.entries(prov.providers).map(([id, d]) => ({ id, ...(d || {}) }));
+    roleAssign = prov.roles || {};
+  } else {
+    const baseDef = { id: "default", base_url: prov.base_url || "", model: prov.model || "",
+      timeout_s: prov.timeout_s ?? 1800,
+      retries: prov.retries ?? 3, context_window: prov.context_window || "", max_output_tokens: prov.max_output_tokens || "",
+      extra_headers: prov.extra_headers || {}, extra_body: prov.extra_body || {},
+      run_window: prov.run_window || null };
+    defs = [baseDef];
+    const derivedByUrl = {};
+    for (const [role, entry] of Object.entries(prov.roles || {})) {
+      if (typeof entry === "string") {
+        roleAssign[role] = { provider: "default", model: entry };
+        continue;
+      }
+      let pid = "default";
+      const url = String(entry?.base_url || "").replace(/\/$/, "");
+      if (url && url !== String(baseDef.base_url || "").replace(/\/$/, "")) {
+        // A legacy role on its own base URL becomes a derived definition,
+        // as the server-side migration does.
+        pid = derivedByUrl[url] || role;
+        if (!defs.some((d) => d.id === pid)) {
+          derivedByUrl[url] = pid;
+          defs.push({ ...baseDef, id: pid, base_url: url });
+        }
+      }
+      roleAssign[role] = { provider: pid, model: entry?.model || "", max_output_tokens: entry?.max_output_tokens || "",
+        context_window: entry?.context_window || "" };
+    }
+  }
+  const numOrNull = (v) => (v === "" || v === null || v === undefined ? null : Number(v) || null);
+  const jsonObj = (text, what) => {
+    if (!String(text || "").trim()) return {};
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { throw new Error(`${what} is not valid JSON`); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${what} must be a JSON object`);
+    return parsed;
+  };
+
   const f = {
-    base_url: h("input", { value: prov.base_url || "", size: 30 }),
-    model: h("input", { value: prov.model || "", size: 18 }),
-    api_key_env: h("input", { value: prov.api_key_env || "ARMARIUM_LLM_API_KEY", size: 22 }),
     fix_rounds: h("input", { value: settings.fix_rounds ?? 4, size: 4, type: "number" }),
     site_gap: h("input", { value: settings.site_request_gap_s ?? 240, size: 6, type: "number" }),
     scrape_batch: h("input", { value: settings.scrape_batch ?? 50, size: 6, type: "number" }),
@@ -884,25 +925,110 @@ async function ops() {
     quiet_mean: h("input", { value: ((settings.quiet_window || {}).mean_s ?? 32400) / 3600, size: 4, type: "number" }),
     quiet_spread: h("input", { value: ((settings.quiet_window || {}).spread_s ?? 3600) / 3600, size: 4, type: "number" }),
     quiet_jitter: h("input", { value: ((settings.quiet_window || {}).open_jitter_s ?? 3600) / 3600, size: 4, type: "number" }),
-    max_output: h("input", { value: prov.max_output_tokens || "", size: 10,
-                             placeholder: "whole window", type: "number" }),
-    timeout_s: h("input", { value: prov.timeout_s ?? 1800, size: 6, type: "number" }),
     agent_concurrency: h("input", { value: prov.agent_concurrency ?? 2, size: 4, type: "number" }),
     agent_timeout_s: h("input", { value: prov.agent_timeout_s ?? 3600, size: 6, type: "number" }),
     agent_redispatch: h("input", { value: prov.agent_redispatch ?? 2, size: 4, type: "number" }),
-    // Placeholder is the role; the inherited model is the global one set just above.
-    role_models: ["translator", "reviewer", "fixer", "librarian", "adapter_drafter", "adapter_reviewer"].map((r) =>
-      h("input", { value: (prov.roles || {})[r]?.model || "", size: 16,
-                   placeholder: r, "data-role": r, title: r })),
   };
 
-  const roleModels = (f) => {
+  const providerHost = h("div", {});
+  const roleHost = h("div", {});
+  const readDefs = () => [...providerHost.querySelectorAll("[data-def]")].map((row) => ({
+    id: row.querySelector("[data-f=id]").value.trim(),
+    base_url: row.querySelector("[data-f=base_url]").value.trim(),
+    model: row.querySelector("[data-f=model]").value.trim(),
+    timeout_s: Number(row.querySelector("[data-f=timeout_s]").value) || 0,
+    retries: Number(row.querySelector("[data-f=retries]").value) || 0,
+    context_window: numOrNull(row.querySelector("[data-f=context_window]").value),
+    max_output_tokens: numOrNull(row.querySelector("[data-f=max_output_tokens]").value),
+    run_window: (row.querySelector("[data-f=run_start]").value || row.querySelector("[data-f=run_end]").value)
+      ? { start: row.querySelector("[data-f=run_start]").value, end: row.querySelector("[data-f=run_end]").value } : null,
+    extra_headers_text: row.querySelector("[data-f=extra_headers]").value,
+    extra_body_text: row.querySelector("[data-f=extra_body]").value,
+  }));
+  const readRoles = () => {
     const out = {};
-    f.role_models.forEach((el) => {
-      if (el.value.trim()) out[el.dataset.role] = { model: el.value.trim() };
-    });
+    for (const role of ROLES) {
+      const sel = roleHost.querySelector(`[data-role-select="${role}"]`);
+      if (!sel) continue;
+      out[role] = {
+        provider: sel.value,
+        model: roleHost.querySelector(`[data-role-model="${role}"]`).value,
+        max_output_tokens: roleHost.querySelector(`[data-role-max="${role}"]`).value,
+        context_window: roleHost.querySelector(`[data-role-ctx="${role}"]`).value,
+      };
+    }
     return out;
   };
+  const buildRoles = (current) => {
+    roleHost.replaceChildren();
+    // The provider an unassigned role inherits: the one named `default`, else the first.
+    const inheritedId = (defs.find((d) => d.id === "default") || defs[0])?.id;
+    const rows = [];
+    for (const role of ROLES) {
+      let assign = current?.[role] || roleAssign[role] || {};
+      if (typeof assign === "string") assign = { provider: inheritedId, model: assign };
+      const select = h("select", { "data-role-select": role });
+      for (const d of defs) select.append(h("option", { value: d.id, selected: assign.provider === d.id ? "" : null }, d.id));
+      if (assign.provider && !defs.some((d) => d.id === assign.provider)) {
+        // A dangling assignment is shown as dangling, never silently re-pointed
+        // at another provider; saving it as-is is refused by the server.
+        select.append(h("option", { value: assign.provider, selected: "" }, `${assign.provider} (missing)`));
+      }
+      if (assign.provider) select.value = assign.provider;
+      else if (inheritedId) select.value = inheritedId;
+      const model = h("input", { value: assign.model || "", size: 18, placeholder: (defs.find((d) => d.id === select.value) || {}).model || "provider default", "data-role-model": role });
+      select.addEventListener("change", () => { model.placeholder = (defs.find((d) => d.id === select.value) || {}).model || "provider default"; });
+      const maxOut = h("input", { value: assign.max_output_tokens || "", size: 10, type: "number", placeholder: "inherit", "data-role-max": role });
+      const ctx = h("input", { value: assign.context_window || "", size: 10, type: "number", placeholder: "inherit", "data-role-ctx": role });
+      rows.push({ role, select, model, maxOut, ctx });
+      roleHost.append(h("div", { class: "row" }, h("b", { style: "width:130px" }, role), select, model, maxOut, ctx));
+    }
+    return rows;
+  };
+  const buildProviders = (current, currentRoles) => {
+    providerHost.replaceChildren();
+    const assignedSource = currentRoles
+      || (roleHost.querySelector("[data-role-select]") ? readRoles() : roleAssign);
+    const assigned = new Set(Object.values(assignedSource)
+      .map((a) => (a && typeof a === "object" ? a.provider : undefined)).filter(Boolean));
+    for (const d of current) {
+      const row = h("div", { class: "panel", "data-def": d.id });
+      const inp = (field, value, extra = {}) => h("input", { value: value ?? "", size: 16, "data-f": field, ...extra });
+      const remove = h("button", {
+        disabled: (current.length <= 1 || assigned.has(d.id)) ? "" : null,
+        onclick: () => {
+          const rolesNow = readRoles();
+          const kept = readDefs().filter((x) => x.id !== d.id);
+          defs = kept; buildProviders(kept, rolesNow); buildRoles(rolesNow);
+        },
+      }, "remove");
+      row.append(
+        h("div", { class: "row" }, "id", inp("id", d.id, { size: 12 }), remove),
+        h("div", { class: "kv" },
+          h("div", {}, "base_url"), inp("base_url", d.base_url, { size: 34 }),
+          h("div", {}, "model"), inp("model", d.model, { size: 18 }),
+          h("div", {}, "timeout s (0 = none)"), inp("timeout_s", d.timeout_s ?? 1800, { type: "number" }),
+          h("div", {}, "retries"), inp("retries", d.retries ?? 3, { type: "number" }),
+          h("div", {}, "context window"), inp("context_window", d.context_window || "", { type: "number", placeholder: "whole window" }),
+          h("div", {}, "max output"), inp("max_output_tokens", d.max_output_tokens || "", { type: "number", placeholder: "whole window" }),
+          h("div", {}, "run window"), h("div", { class: "row" }, inp("run_start", d.run_window?.start || "", { size: 6, placeholder: "HH:MM" }), "to", inp("run_end", d.run_window?.end || "", { size: 6, placeholder: "HH:MM" })),
+          h("div", {}, "extra headers (JSON)"), h("textarea", { "data-f": "extra_headers", rows: 2, style: "width:90%" }, d.extra_headers_text !== undefined ? d.extra_headers_text : JSON.stringify(d.extra_headers || {})),
+          h("div", {}, "extra body (JSON)"), h("textarea", { "data-f": "extra_body", rows: 2, style: "width:90%" }, d.extra_body_text !== undefined ? d.extra_body_text : JSON.stringify(d.extra_body || {}))));
+      providerHost.append(row);
+    }
+    providerHost.append(h("button", {
+      onclick: () => {
+        const rolesNow = readRoles();
+        const kept = readDefs();
+        const id = `provider-${kept.length + 1}`;
+        kept.push({ id, base_url: "", model: "", timeout_s: 1800, retries: 3,
+          context_window: "", max_output_tokens: "", run_window: null, extra_headers: {}, extra_body: {} });
+        defs = kept; buildProviders(kept, rolesNow); buildRoles(rolesNow);
+      },
+    }, "add provider"));
+  };
+  buildProviders(defs);
+  buildRoles();
 
   return h("section", {},
     h("h1", {}, "Operations"),
@@ -932,18 +1058,16 @@ async function ops() {
         h("td", { class: "num" }, `${s.fetches}`))))
       : h("p", { class: "muted" }, "nothing asked of any site yet"),
 
-    h("h2", {}, "model router"),
+    h("h2", {}, "model providers"),
     h("div", { class: "panel", style: "max-width:760px" },
+      providerHost,
+      h("h3", {}, "roles"),
+      h("div", { class: "muted small" }, "provider · model (empty = the provider's default) · max output · context window (empty = inherit)"),
+      roleHost,
       h("div", { class: "kv" },
-        h("div", {}, "base_url"), f.base_url,
-        h("div", {}, "model"), f.model,
-        h("div", {}, "key env"), f.api_key_env,
-        h("div", {}, "max output"), f.max_output,
-        h("div", {}, "timeout s (0 = none)"), f.timeout_s,
         h("div", {}, "agents in flight"), f.agent_concurrency,
         h("div", {}, "agent timeout s (0 = 3600)"), f.agent_timeout_s,
         h("div", {}, "agent re-dispatches"), f.agent_redispatch,
-        h("div", {}, "role models"), h("div", { class: "row" }, f.role_models),
         h("div", {}, "fix rounds"), f.fix_rounds,
         h("div", {}, "site gap s"), f.site_gap,
         h("div", {}, "pages per visit"), f.scrape_batch,
@@ -954,15 +1078,35 @@ async function ops() {
         h("button", {
           onclick: async () => {
             try {
+              const providers = {};
+              for (const d of readDefs()) {
+                providers[d.id] = {
+                  base_url: d.base_url, model: d.model,
+                  timeout_s: d.timeout_s, retries: d.retries,
+                  context_window: d.context_window, max_output_tokens: d.max_output_tokens,
+                  run_window: d.run_window,
+                  extra_headers: jsonObj(d.extra_headers_text, "extra headers"),
+                  extra_body: jsonObj(d.extra_body_text, "extra body"),
+                };
+              }
+              const roles = {};
+              for (const role of ROLES) {
+                const entry = { provider: roleHost.querySelector(`[data-role-select="${role}"]`).value };
+                const model = roleHost.querySelector(`[data-role-model="${role}"]`).value.trim();
+                const maxOut = numOrNull(roleHost.querySelector(`[data-role-max="${role}"]`).value);
+                const ctx = numOrNull(roleHost.querySelector(`[data-role-ctx="${role}"]`).value);
+                if (model) entry.model = model;
+                if (maxOut !== null) entry.max_output_tokens = maxOut;
+                if (ctx !== null) entry.context_window = ctx;
+                roles[role] = entry;
+              }
+              const nextProv = { ...prov, providers, roles,
+                agent_concurrency: f.agent_concurrency.value.trim() ? Math.max(1, Number(f.agent_concurrency.value) || 1) : 2,
+                agent_timeout_s: Math.max(0, Number(f.agent_timeout_s.value) || 3600),
+                agent_redispatch: f.agent_redispatch.value.trim() ? Math.max(0, Number(f.agent_redispatch.value) || 0) : 2 };
+              for (const k of ["base_url", "model", "api_key_env", "extra_headers", "extra_body", "timeout_s", "retries", "run_window", "max_output_tokens", "context_window"]) delete nextProv[k];
               await api("/api/settings", { method: "PUT", body: {
-                provider: { ...prov, base_url: f.base_url.value, model: f.model.value,
-                            api_key_env: f.api_key_env.value,
-                            max_output_tokens: Number(f.max_output.value) || null,
-                            roles: roleModels(f),
-                            timeout_s: Number(f.timeout_s.value) || 0,
-                            agent_concurrency: f.agent_concurrency.value.trim() ? Math.max(1, Number(f.agent_concurrency.value) || 1) : 2,
-                            agent_timeout_s: Math.max(0, Number(f.agent_timeout_s.value) || 3600),
-                            agent_redispatch: f.agent_redispatch.value.trim() ? Math.max(0, Number(f.agent_redispatch.value) || 0) : 2 },
+                provider: nextProv,
                 fix_rounds: Number(f.fix_rounds.value),
                 site_request_gap_s: Number(f.site_gap.value) || 0,
                 scrape_batch: Number(f.scrape_batch.value) || 0,
@@ -982,7 +1126,8 @@ async function ops() {
             out.textContent = "probing…";
             try {
               const r = await api("/api/settings/preflight", { method: "POST" });
-              out.textContent = `ok: ${r.models.length} model(s), ${r.latency_ms} ms`;
+              const per = Object.entries(r.providers || {}).map(([id, p]) => `${id}: ${p.ok ? "ok" : "no"} — ${p.reason}`).join(" · ");
+              out.textContent = `ok: ${r.models.length} model(s), ${r.latency_ms} ms${per ? ` · ${per}` : ""}`;
               out.className = "state-ok";
             } catch (e) { out.textContent = e.message; out.className = "state-fail"; }
             ev.target.disabled = false;
@@ -993,7 +1138,9 @@ async function ops() {
         h("div", { class: "muted small" },
           "no caps: output = the model's whole context window minus the prompt, previous chapters go in whole, and no thinking parameter is ever sent — each model answers at its own template's default."),
         h("div", { class: "muted small" },
-          "model work is refused until preflight is green — nothing is ever silently translated somewhere else"))),
+          "model work is refused until preflight is green — nothing is ever silently translated somewhere else"),
+        h("div", { class: "muted small" },
+          "all providers share the one key baked into the guest image (ARMARIUM_LLM_API_KEY); only the endpoint and model differ"))),
 
     h("h2", {}, "doctor (read-only)"),
     h("div", { class: "panel" },

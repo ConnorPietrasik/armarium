@@ -95,7 +95,6 @@ def live(tmp_path_factory):
             "base_url": lp.base_url,
             "model": lp.model or "default",
             "roles": roles,
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "extra_headers": {},
             "agent_concurrency": 2,
             "agent_timeout_s": AGENT_TIMEOUT_S,

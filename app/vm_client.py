@@ -104,8 +104,11 @@ class VMClient:
     def push_router(self, host: str, addrs: list[str], port: int = 443, *, note: str = "") -> dict:
         return self._post("/guest/router", {"host": host, "addrs": addrs, "port": port, "note": note})
 
+    def remove_router(self, host: str, port: int = 443) -> dict:
+        return self._post("/guest/router/remove", {"host": host, "port": port})
+
     def model_probe(self, models_url: str) -> dict:
-        """Ask the guest to call the model router with the key **it** holds, and report the answer."""
+        """Ask the guest to call the model router with the key **it** holds."""
         return self._post(
             "/guest/model_probe",
             {"models_url": models_url},

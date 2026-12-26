@@ -84,35 +84,53 @@ AGENT_UID="$(id -u armarium)"
 STATE_DIR="${ARMARIUM_GUEST_FIREWALL_STATE:-/run/armarium}"
 ROUTER_FILE="${ARMARIUM_ROUTER_EXCEPTION:-/var/lib/armarium/router-exception.json}"
 ROUTER_STATE="none"
-ROUTER_RULE=""
+ROUTER_RULES=""
 ROUTER_DESC=""
 ROUTER_SHA=""
+ROUTER_ADDRS=""
+ROUTER_HOST=""
+ROUTER_EXCEPTIONS_JSON=""
 if [[ -s $ROUTER_FILE ]]; then
-  if ! ROUTER_PARSED="$(PYTHONPATH="${PYTHONPATH:-/opt/armarium}" "$PY" - "$ROUTER_FILE" <<'PY'
+  if ! ROUTER_PARSED="$(PYTHONPATH="${PYTHONPATH:-/opt/armarium}" "$PY" - "$ROUTER_FILE" <<'PYEOF'
 import ipaddress, json, sys
-from app.scrape_contract import router_sha256
+from app.scrape_contract import router_exceptions, router_sha256, router_sha256_set
 
 raw = json.load(open(sys.argv[1], encoding="utf-8"))
-addrs = [str(ipaddress.ip_address(a)) for a in raw.get("addrs") or []]
-port = int(raw.get("port") or 443)
-if not addrs:
-    raise SystemExit("no addresses")
-if not 0 < port < 65536:
-    raise SystemExit("port out of range")
-if not str(raw.get("host") or "").strip():
-    raise SystemExit("no host named")
-print(",".join(addrs), port, str(raw["host"]).strip(), router_sha256(raw.get("host"), addrs, port), sep="\t")
-PY
+exceptions = router_exceptions(raw)
+if not exceptions:
+    raise SystemExit("no usable exception")
+listed = []
+for e in exceptions:
+    addrs = [str(ipaddress.ip_address(a)) for a in e["addrs"]]
+    if not 0 < int(e["port"]) < 65536:
+        raise SystemExit("port out of range")
+    listed.append({"host": e["host"], "addrs": addrs, "port": e["port"], "sha256": router_sha256(e["host"], addrs, e["port"])})
+    print("EXC", ",".join(addrs), e["port"], e["host"], router_sha256(e["host"], addrs, e["port"]), sep="\t")
+print("SET", router_sha256_set(exceptions), sep="\t")
+print("JSON", json.dumps(listed), sep="\t")
+PYEOF
   )"; then
     echo "armarium-nft: $ROUTER_FILE exists but is unusable — installing WITHOUT a router exception" >&2
     ROUTER_STATE="invalid"
   else
-    ROUTER_ADDRS="$(printf '%s' "$ROUTER_PARSED" | cut -f1)"
-    ROUTER_PORT="$(printf '%s' "$ROUTER_PARSED" | cut -f2)"
-    ROUTER_HOST="$(printf '%s' "$ROUTER_PARSED" | cut -f3)"
-    ROUTER_SHA="$(printf '%s' "$ROUTER_PARSED" | cut -f4)"
-    ROUTER_RULE="add rule inet armarium output meta skuid $AGENT_UID ip daddr { $ROUTER_ADDRS } tcp dport $ROUTER_PORT accept"
-    ROUTER_DESC="$ROUTER_PORT to $ROUTER_ADDRS ($ROUTER_HOST)"
+    ROUTER_DESC=""
+    ROUTER_HOST=""
+    ROUTER_ADDRS=""
+    ROUTER_EXCEPTIONS_JSON=""
+    while IFS=$'\t' read -r kind a1 a2 a3 a4; do
+      case "$kind" in
+        EXC)
+          ROUTER_RULES+="add rule inet armarium output meta skuid $AGENT_UID ip daddr { $a1 } tcp dport $a2 accept
+"
+          ROUTER_DESC+="${a2} to $a1 ($a3), "
+          ROUTER_HOST="$a3"
+          ROUTER_ADDRS="$a1"
+          ;;
+        SET) ROUTER_SHA="$a1" ;;
+        JSON) ROUTER_EXCEPTIONS_JSON="$a1" ;;
+      esac
+    done <<< "$ROUTER_PARSED"
+    ROUTER_DESC="${ROUTER_DESC%, }"
     ROUTER_STATE="$ROUTER_DESC"
   fi
 fi
@@ -120,11 +138,18 @@ fi
 # Render mode installs nothing, the hosts pin included.
 HOSTS_PIN="none"
 if [[ -z ${ARMARIUM_NFT_RENDER:-} ]]; then
-HOSTS_PIN="$("$PY" - /etc/hosts "${ROUTER_HOST:-}" "${ROUTER_ADDRS:-}" <<'PY'
-import sys
+HOSTS_PIN="$("$PY" - /etc/hosts "$ROUTER_FILE" <<'PYEOF'
+import json, sys
 
-path, host = sys.argv[1], sys.argv[2].strip()
-addrs = [a for a in sys.argv[3].split(",") if a.strip()]
+path, router_file = sys.argv[1], sys.argv[2]
+pairs = []
+try:
+    raw = json.load(open(router_file, encoding="utf-8"))
+    from app.scrape_contract import router_exceptions
+
+    pairs = [(str(e["host"]).strip(), [str(a) for a in e["addrs"]]) for e in router_exceptions(raw)]
+except Exception:
+    pairs = []
 BEGIN = "# >>> armarium router exception (pushed by the app; rewritten, do not edit)"
 END = "# <<< armarium router exception"
 try:
@@ -140,34 +165,36 @@ for line in lines:
     if line.strip() == END:
         inside = False
         continue
-    # A stale unmarked line for the same name would win the lookup, so it goes too.
-    if not inside and not (host and not line.startswith("#") and host in line.split()[1:]):
+    if not inside and not line.startswith("#") and any(host and host in line.split()[1:] for host, _ in pairs):
+        continue
+    if not inside:
         kept.append(line)
 while kept and not kept[-1].strip():
     kept.pop()
-if host and addrs:
-    kept += ["", BEGIN] + [f"{a} {host}" for a in addrs] + [END]
+for host, addrs in pairs:
+    if host and addrs:
+        kept += ["", BEGIN] + [f"{a} {host}" for a in addrs] + [END]
 try:
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(kept) + "\n")
 except OSError as e:
     print(f"unwritable: {e}")
     raise SystemExit(0)
-print("none" if not (host and addrs) else f"{host} -> {', '.join(addrs)}")
-PY
+print("none" if not pairs else ", ".join(f"{h} -> {', '.join(a)}" for h, a in pairs if h and a))
+PYEOF
 )"
 fi
 
 router_file_sha() {
   [[ -s $ROUTER_FILE ]] || return 0
-  PYTHONPATH="${PYTHONPATH:-/opt/armarium}" "$PY" - "$ROUTER_FILE" <<'PY' 2>/dev/null || true
-import ipaddress, json, sys
-from app.scrape_contract import router_sha256
+  PYTHONPATH="${PYTHONPATH:-/opt/armarium}" "$PY" - "$ROUTER_FILE" <<'PYEOF' 2>/dev/null || true
+import json, sys
+from app.scrape_contract import router_exceptions, router_sha256_set
 
 raw = json.load(open(sys.argv[1], encoding="utf-8"))
-addrs = [str(ipaddress.ip_address(a)) for a in raw.get("addrs") or []]
-print(router_sha256(raw.get("host"), addrs, int(raw.get("port") or 443)) if addrs else "")
-PY
+exceptions = router_exceptions(raw)
+print(router_sha256_set(exceptions) if exceptions else "")
+PYEOF
 }
 
 nft_finish() {
@@ -250,8 +277,7 @@ add rule inet armarium output ip daddr $GATEWAY tcp dport 53 accept
 add rule inet armarium output ip daddr $SUBMIT_HOST tcp dport $SUBMIT_PORT accept
 # the model router, at the literal addresses the app pushed. This is above the drop because a home
 # router is often a private address itself: drop first and the agents lose the model.
-${ROUTER_RULE}
-${PRIVATE_RULES}
+${ROUTER_RULES}${PRIVATE_RULES}
 # your own addresses are dropped before the proxy's egress accept: that pair is the whole boundary
 add rule inet armarium output ip daddr { $PRIVATE_SET } counter name private_drop drop
 add rule inet armarium output meta skuid $PROXY_UID tcp dport { $EGRESS_SET } accept
@@ -284,10 +310,18 @@ FIREWALL_GATEWAY="$GATEWAY" \
 FIREWALL_APP="$SUBMIT_HOST:$SUBMIT_PORT" \
 FIREWALL_ROUTER="$ROUTER_STATE" \
 FIREWALL_ROUTER_SHA="$ROUTER_SHA" \
+FIREWALL_ROUTER_EXCEPTIONS="$ROUTER_EXCEPTIONS_JSON" \
 FIREWALL_AGENT_UID="$AGENT_UID" \
 FIREWALL_HOSTS_PIN="$HOSTS_PIN" \
   "$PY" - <<'PY'
 import datetime, json, os
+
+try:
+    router_exceptions = json.loads(os.environ.get("FIREWALL_ROUTER_EXCEPTIONS") or "[]")
+except ValueError:
+    router_exceptions = []
+if not isinstance(router_exceptions, list):
+    router_exceptions = []
 
 drop = os.environ["FIREWALL_POLICY"] == "drop"
 router_env = os.environ["FIREWALL_ROUTER"]
@@ -312,6 +346,7 @@ state = {
         "deny_direct_80_443": os.environ["FIREWALL_DIRECT"] == "0",
         "router_exception": os.environ["FIREWALL_ROUTER"],
         "router_sha256": os.environ.get("FIREWALL_ROUTER_SHA") or None,
+        "router_exceptions": router_exceptions,
         "hosts_pin": os.environ.get("FIREWALL_HOSTS_PIN") or "unknown",
         "agent_uid": int(os.environ["FIREWALL_AGENT_UID"]),
         "app_exception": os.environ["FIREWALL_APP"],

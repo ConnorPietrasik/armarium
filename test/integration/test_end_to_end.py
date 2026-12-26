@@ -22,7 +22,6 @@ def worker(db, store, vm, submit_server, router, monkeypatch):
         {
             "base_url": router.base_url,
             "model": "radiance",
-            "api_key_env": "ARMARIUM_LLM_API_KEY",
             "retries": 0,
         },
     )
