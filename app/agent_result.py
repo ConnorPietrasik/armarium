@@ -345,6 +345,7 @@ def _store_library(
     lib.ensure()
     applied: list[str] = []
     refused: list[str] = []
+    unreadable = False
 
     for rel, text in sorted(readback.files.items()):
         inside = rel[len(translate_contract.LIBRARY_OUT) :] if rel.startswith(translate_contract.LIBRARY_OUT) else rel
@@ -359,8 +360,14 @@ def _store_library(
         # not by the doubled name a run that mirrored its input wrote.
         inside = lib.relative(target)
         if inside in (LAYOUT_STYLE, LAYOUT_QUESTIONS):
-            added = _append_new_lines(target, text, note=f"from the librarian, chapter {chapter['number']}")
-            applied.append(f"{inside} (+{added} line(s))")
+            added, lost = _append_new_lines(target, text, note=f"from the librarian, chapter {chapter['number']}")
+            if lost:
+                unreadable = True
+                refused.append(
+                    f"{rel}: an unpaired comment marker made {len(lost)} line(s) of this filing unreadable, and they are not on the card"
+                )
+            else:
+                applied.append(f"{inside} (+{added} line(s))")
             continue
         try:
             proposed = entries.from_text(text)
@@ -386,11 +393,22 @@ def _store_library(
             refused.append(f"{rel}: {e}")
 
     rebuilt = library_index.rebuild(db, novel_id, lib)
-    if not applied and refused:
-        # Every file was refused, so nothing landed: refuse it and let the retry bound decide,
-        # rather than marking the run `done` and letting the gate call it settled. A filing with
-        # no files at all is a no-op, not a refusal — the chapter had nothing to file.
-        return _refuse(db, result, stored, [{"kind": "refused", "detail": r} for r in refused], [], events_path=events_path, usage=usage)
+    # Two refusals go back to the queue. Every file refused, so nothing landed: let the retry bound
+    # decide rather than mark the run `done` and let the gate call it settled — a filing with no
+    # files at all is a no-op, not a refusal. And a comment marker that made lines unreadable, be it
+    # the only file or not: the card is missing lines this chapter proved, and only a re-ask fills
+    # them. The rest is recorded and left, because a lock a role cannot lift is not lifted twice.
+    if refused and (not applied or unreadable):
+        return _refuse(
+            db,
+            result,
+            stored,
+            [{"kind": "refused", "detail": r} for r in refused],
+            [],
+            events_path=events_path,
+            usage=usage,
+            note=_moves(moved) + (f"; {len(applied)} file(s) landed before this" if applied else ""),
+        )
     said = f"{len(applied)} file(s) applied, {len(refused)} refused"
     if rebuilt.get("broken"):
         said += f", {len(rebuilt['broken'])} broken entry file(s)"
@@ -476,19 +494,94 @@ def _apply_entry_patch(target, proposed, *, shown: str | None) -> str:
     return f"{said}; sections: {', '.join(sorted(slots))}" if slots else said
 
 
-def _append_new_lines(path, text: str, *, note: str) -> int:
-    """Add the lines a proposed ledger or style card has that the real one does not. Never remove one."""
+def _closes_at(text: str, opener: int) -> int:
+    """Where the `-->` that closes the comment opened at `opener` is, or -1.
+
+    A closer counts on the opener's own line, or wherever it ends one: `<!-- stamp -->` and a stamp
+    whose `-->` closes a later line are comments, and 金丹期 --> Golden Core stage is an arrow — a
+    closer that runs on into a rule is closing nothing, and taking it for one would eat the rule
+    above it and append the half that followed as a line nobody wrote.
+    """
+    line_end = text.find("\n", opener)
+    at = opener
+    while (at := text.find("-->", at)) >= 0:
+        if line_end < 0 or at < line_end or not text[at + len("-->") :].split("\n", 1)[0].strip():
+            return at
+        at += len("-->")
+    return -1
+
+
+def _strip_html_comments(text: str) -> tuple[str, list[str]]:
+    """The text with every HTML comment taken out, and the lines a comment marker made unreadable.
+
+    A comment goes wherever it sits — a stamp glued to the end of a rule is still a stamp. What
+    comes back second is what the app cannot vouch for: the lines under an opener nothing closes,
+    and the text a `-->` with no `<!--` to open took with it. Nothing a rule says starts with a
+    closing tag, and mid-line one is an arrow, so a leftover is only ever at the head of a line.
+
+    The remainder of the line an unclosed opener sat on is not among them: that is the comment's own
+    text, an inline stamp that ran past its `-->`, not a line the agent started.
+    """
+    out: list[str] = []
+    untaken: list[str] = []
+    pos = 0
+    while True:
+        opener = text.find("<!--", pos)
+        if opener < 0:
+            out.append(text[pos:])
+            break
+        closer = _closes_at(text, opener)
+        if closer < 0:
+            out.append(text[pos:opener])
+            _, sep, rest = text[opener + len("<!--") :].partition("\n")
+            if sep:
+                for line in rest.splitlines():
+                    if line.strip():
+                        untaken.append(line.strip())
+            break
+        out.append(text[pos:opener])
+        pos = closer + len("-->")
+    clean: list[str] = []
+    for line in "".join(out).splitlines(keepends=True):
+        head = line.lstrip()
+        if not head.startswith("-->"):
+            clean.append(line)
+            continue
+        after = head[len("-->") :].split("\n", 1)[0].strip()
+        if after:
+            untaken.append(after)
+    return "".join(clean), untaken
+
+
+def _append_new_lines(path, text: str, *, note: str) -> tuple[int, list[str]]:
+    """Add the lines a proposed ledger or style card has that the real one does not. Never remove one.
+
+    An HTML comment is not a line of a card, and a line keeps the shape the filing gave it: the
+    indent under a rule is what makes its second line part of it.
+
+    Returns the lines added, and the lines an unpaired comment marker made unreadable. Those are not
+    taken either: one the card does not have is a line that went missing, and the caller refuses the
+    file for it rather than file a card with a hole in it and call the filing applied.
+    """
+    content, untaken = _strip_html_comments(text)
     try:
         have = path.read_text(encoding="utf-8") if path.exists() else ""
     except OSError:
         have = ""
     known = {line.strip() for line in have.splitlines() if line.strip()}
-    added = [line for line in text.splitlines() if line.strip() and line.strip() not in known]
+    added = []
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped and stripped not in known:
+            added.append(line.rstrip())
+    lost = [line for line in untaken if line not in known]
+    if lost:
+        return 0, lost
     if added:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(f"\n## {library_ledger.stamp()} — {note}\n")
-            handle.write("\n".join(added).rstrip() + "\n")
-    return len(added)
+            handle.write("\n".join(added) + "\n")
+    return len(added), []
 
 
 def _queue_librarian(db: DB, novel_id: int, chapter_id: int, *, from_agent: str, translation_id: int | None = None) -> bool:

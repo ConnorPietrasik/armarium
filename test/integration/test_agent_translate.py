@@ -1433,6 +1433,153 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
     assert any("librarian: 2 file(s) applied, 2 refused" in m for m in events), events
 
 
+def test_a_comment_a_filing_carries_does_not_reach_an_append_only_card(agents):
+    """A filing's own bookkeeping is not a line of the book: both files it appends to are
+    append-only, so a comment filed in chapter 1 is there in chapter 400."""
+    _good(agents, "translator")
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register ¶2: plain enough\n"}, role="reviewer"))
+    lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
+    agents["vm"].pi_script.update(
+        _script(
+            {
+                "out/library/style.md": (
+                    (lib.root / "style.md").read_text(encoding="utf-8")
+                    + "\n<!-- chapter 1 · library digest d29a2f39500c1738 -->\n"
+                    + "<!-- a comment\n spanning lines -->\n"
+                    + "- Cultivation stages are ranks: 金丹期 → Golden Core stage.\n"
+                    + "- 双修 → dual-cultivate <!-- chapter 2 · library digest 297626ed2313c472 -->\n"
+                    + "-->\n"
+                ),
+                "out/library/open-questions.md": (
+                    "# Open questions\n\n<!-- chapter 1 · library digest d29a2f39500c1738 -->\n"
+                    "- Is the mirrored sword a technique or an item?\n"
+                ),
+            },
+            role="librarian",
+        )
+    )
+
+    _run(agents, passes=3)
+
+    style = (lib.root / "style.md").read_text(encoding="utf-8")
+    assert "Cultivation stages are ranks" in style, "the rule a filing carried did not land"
+    assert "dual-cultivate" in style, "a rule carrying an inline stamp did not land"
+    assert "<!--" not in style and "-->" not in style, style
+    assert "d29a2f39500c1738" not in style and "297626ed2313c472" not in style, style
+    assert "Keep the narrator's register" in style, "the filing replaced the operator's card"
+    questions = (lib.root / "open-questions.md").read_text(encoding="utf-8")
+    assert "Is the mirrored sword a technique or an item?" in questions, questions
+    assert "<!--" not in questions, questions
+    assert "Things the system cannot decide" in questions, questions
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
+    assert any("librarian: 2 file(s) applied, 0 refused" in m for m in events), events
+
+
+def test_a_dangling_stamp_is_not_a_refusal(agents):
+    """A stamp that ran past its `-->` took no line of the card: the rule beside it lands and the
+    filing is done, rather than sent back for a retry that had nothing to fix."""
+    _good(agents, "translator")
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register ¶2: plain enough\n"}, role="reviewer"))
+    lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
+    agents["vm"].pi_script.update(
+        _script(
+            {
+                "out/library/style.md": (
+                    (lib.root / "style.md").read_text(encoding="utf-8")
+                    + "\n- Cat breeds are rendered in English (布偶猫 → Ragdoll). <!-- chapter 2 · library digest 297626ed2313c472\n"
+                ),
+            },
+            role="librarian",
+        )
+    )
+
+    _run(agents, passes=3)
+
+    style = (lib.root / "style.md").read_text(encoding="utf-8")
+    assert "- Cat breeds are rendered in English (布偶猫 → Ragdoll).\n" in style, style
+    assert "297626ed2313c472" not in style and "<!--" not in style, style
+    run = repo.latest_agent_run(agents["db"], agents["chapter_id"], "librarian")
+    assert run["state"] == "done", run
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
+    assert any("librarian: 1 file(s) applied, 0 refused" in m for m in events), events
+    row = tuple(agents["db"].conn.execute("select state from jobs where type = 'library'").fetchone())
+    assert row == ("done",), row
+
+
+def test_an_unclosed_comment_is_a_refusal_not_a_silent_loss(agents):
+    """A comment that never closes takes everything after it. The filing is refused, not applied
+    with the lines missing: the row comes back and the event says why."""
+    _good(agents, "translator")
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register ¶2: plain enough\n"}, role="reviewer"))
+    lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
+    before = (lib.root / "style.md").read_text(encoding="utf-8")
+    agents["vm"].pi_script.update(
+        _script(
+            {
+                "out/library/style.md": (
+                    before
+                    + "\n- Cat breeds are rendered in English (布偶猫 → Ragdoll).\n"
+                    + "<!-- an opener that never closes\n"
+                    + "- a line the comment swallows\n"
+                ),
+            },
+            role="librarian",
+        )
+    )
+
+    _run(agents, passes=3)
+
+    style = (lib.root / "style.md").read_text(encoding="utf-8")
+    assert style == before, "the refused filing wrote a line it should not have"
+    run = repo.latest_agent_run(agents["db"], agents["chapter_id"], "librarian")
+    assert run["state"] == "refused", run
+    assert "unpaired comment marker" in str(run["reason"]), run
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
+    assert any("unpaired" in m and "filing again" in m for m in events), events
+    row = tuple(agents["db"].conn.execute("select state, attempts from jobs where type = 'library'").fetchone())
+    assert row == ("ready", 1), row
+
+
+def test_a_filing_a_comment_broke_is_asked_again_beside_the_card_that_landed(agents):
+    """A comment marker made lines unreadable, so the filing is not whole and goes back to the queue
+    even though a cast entry landed with it: the card keeps what landed, the broken file keeps its
+    hole until the re-ask fills it, and the patch that already landed says so instead of landing twice."""
+    _good(agents, "translator")
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register ¶2: plain enough\n"}, role="reviewer"))
+    lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
+    filed = {
+        "out/library/cast/明野.md": MINGYE.replace("Standing outside the gate, not going up.", "A disciple of Qingyun Sect."),
+        "out/library/style.md": (lib.root / "style.md").read_text(encoding="utf-8")
+        + "\n- Cat breeds are rendered in English (布偶猫 → Ragdoll).\n"
+        + "<!-- an opener that never closes\n"
+        + "- a line the comment swallows\n",
+    }
+    agents["vm"].pi_script.update(_script(filed, role="librarian"))
+
+    _run(agents, passes=3)
+
+    hero = (lib.cast_dir / "明野.md").read_text(encoding="utf-8")
+    assert "A disciple of Qingyun Sect." in hero, "the card that landed was rolled back with the refusal"
+    style = (lib.root / "style.md").read_text(encoding="utf-8")
+    assert "Cat breeds" not in style, "the filing a comment broke was applied anyway"
+    run = repo.latest_agent_run(agents["db"], agents["chapter_id"], "librarian")
+    assert run["state"] == "refused", run
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'agent' order by id")]
+    assert any("1 file(s) landed before this" in m for m in events), events
+    row = tuple(agents["db"].conn.execute("select state, attempts from jobs where type = 'library'").fetchone())
+    assert row == ("ready", 1), f"a filing with lines missing was not asked again: {row}"
+
+    fixed = dict(filed)
+    fixed["out/library/style.md"] = filed["out/library/style.md"].split("<!-- an opener")[0]
+    agents["vm"].pi_script.update(_script(fixed, role="librarian"))
+    _run(agents, passes=1)
+
+    style = (lib.root / "style.md").read_text(encoding="utf-8")
+    assert "- Cat breeds are rendered in English (布偶猫 → Ragdoll).\n" in style, style
+    assert "A disciple of Qingyun Sect." in (lib.cast_dir / "明野.md").read_text(encoding="utf-8"), "the re-ask lost the card"
+    assert style.count("Keep the narrator's register") == 1, "the re-ask filed the card twice"
+
+
 def test_a_new_entry_from_the_librarian_carries_no_lock_and_no_human_section(agents):
     """A new card is a proposal: `## who` only, and nothing decided until a human decides it —
     not its counters, and not a frontmatter key the format does not know."""

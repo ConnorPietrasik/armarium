@@ -311,3 +311,138 @@ def test_the_librarian_note_only_names_a_refusal_of_this_text(db, novel, chapter
     assert "last filing" not in agent_loop._task_note("librarian", novel_row, chapter_row, db), (
         "a dispatch failure is not advice about the filing"
     )
+
+
+def test_strip_html_comments_takes_comments_wherever_they_sit():
+    """A stamp glued to the end of a rule and a whole-line stamp are junk. A closer at the head of a
+    line is a leftover: the line goes, and so does whatever text it was carrying. Mid-line a `-->`
+    is an arrow, not junk."""
+    strip = agent_result._strip_html_comments
+    assert strip("- rule") == ("- rule", [])
+    assert strip("- 双修 → dual-cultivate <!-- chapter 2 · digest -->") == ("- 双修 → dual-cultivate ", [])
+    assert strip("<!-- whole\n line -->\n- rule") == ("\n- rule", [])
+    assert strip("a <!-- c --> b") == ("a  b", [])
+    assert strip("-->") == ("", [])
+    assert strip("--> stray") == ("", ["stray"])
+    assert strip("a <!-- c --> d --> e\n") == ("a  d --> e\n", [])
+    assert strip("金丹期 --> Golden Core stage\n") == ("金丹期 --> Golden Core stage\n", [])
+
+
+def test_an_arrow_does_not_close_a_comment_it_sits_inside_of():
+    """`金丹期 --> Golden Core stage` is an arrow, so an opener above it is still open and the rules
+    under it come back unreadable rather than vanishing — and the half of the arrow that followed
+    does not land on the card as a line nobody wrote."""
+    assert agent_result._strip_html_comments("- rule A\n<!-- digest\n- rule B\n- 金丹期 --> Golden Core\n") == (
+        "- rule A\n",
+        ["- rule B", "- 金丹期 --> Golden Core"],
+    )
+
+
+def test_a_closer_that_runs_on_into_a_rule_closes_nothing():
+    """A closer ends its line or shares the opener's; one with a rule after it on its own line is
+    text the app cannot read, so it comes back rather than being eaten."""
+    assert agent_result._strip_html_comments("<!-- note\nmore --> and then some\n") == ("", ["more --> and then some"])
+    assert agent_result._strip_html_comments("<!-- note\nmore -->\n- rule\n") == ("\n- rule\n", [])
+
+
+def test_strip_html_comments_hands_back_the_lines_an_unclosed_one_took():
+    """An unclosed comment runs to the end of the text, and the lines under it come back: whether
+    those lines were rules or comment is not something the app gets to decide. The line the opener
+    sat on is the comment's own text and does not come back."""
+    assert agent_result._strip_html_comments("<!-- broken\n- a rule\n") == ("", ["- a rule"])
+    assert agent_result._strip_html_comments("- rule <!-- no end") == ("- rule ", [])
+    assert agent_result._strip_html_comments("- rule <!--") == ("- rule ", [])
+
+
+def test_an_arrow_after_an_unclosed_stamp_is_not_a_silent_loss(tmp_path):
+    """The filing the refusal exists for: a digest that ran past its `-->`, rules under it, and an
+    arrow further down that an earlier reading took for the stamp's closer. The card is left alone
+    and both rules are named, rather than one landing, one vanishing and a fragment arriving."""
+    card = tmp_path / "style.md"
+    card.write_text("# style\n- Keep the narrator's register\n", encoding="utf-8")
+    added, lost = agent_result._append_new_lines(
+        card,
+        "# style\n- Keep the narrator's register\n- Cat breeds are rendered in English (布偶猫 → Ragdoll).\n"
+        "<!-- chapter 2 · library digest 297626ed\n- A second rule the agent wrote\n- 金丹期 --> Golden Core stage\n",
+        note="t",
+    )
+    assert (added, lost) == (0, ["- A second rule the agent wrote", "- 金丹期 --> Golden Core stage"]), lost
+    assert card.read_text(encoding="utf-8") == "# style\n- Keep the narrator's register\n", "the refused filing wrote a line"
+
+
+def test_a_stray_closer_that_carried_a_rule_is_named_not_dropped(tmp_path):
+    """A rule continued onto a line that opens with `-->` loses that line unless the app says so."""
+    card = tmp_path / "style.md"
+    card.write_text("# style\n", encoding="utf-8")
+    added, lost = agent_result._append_new_lines(card, "# style\n- Cultivation stages read:\n  金丹期\n  --> Golden Core stage\n", note="t")
+    assert (added, lost) == (0, ["Golden Core stage"]), lost
+    assert card.read_text(encoding="utf-8") == "# style\n", "the refused filing wrote a line"
+
+
+def test_an_append_only_card_takes_rules_and_not_comments(tmp_path):
+    card = tmp_path / "style.md"
+    card.write_text("# style\n- Keep the narrator's register\n", encoding="utf-8")
+    added, lost = agent_result._append_new_lines(
+        card,
+        "# style\n- Keep the narrator's register\n<!-- stamp -->\n- 双修 → dual-cultivate <!-- ch -->\n",
+        note="t",
+    )
+    assert (added, lost) == (1, [])
+    text = card.read_text(encoding="utf-8")
+    assert "dual-cultivate" in text and "<!--" not in text, text
+    assert "- 双修 → dual-cultivate\n" in text, text
+    assert "dual-cultivate \n" not in text, text
+    assert text.count("Keep the narrator's register") == 1, "the operator's line was duplicated"
+
+
+def test_an_appended_rule_keeps_the_shape_the_filing_gave_it(tmp_path):
+    """A rule that runs over two lines is one rule: the indent is what keeps the second line part of
+    the first, and reflowing it here is how a card starts reading as two unrelated lines."""
+    card = tmp_path / "style.md"
+    card.write_text("# style\n", encoding="utf-8")
+    added, lost = agent_result._append_new_lines(
+        card,
+        "# style\n- Foods, dishes and garments keep their Chinese names\n  (饺子 → jiaozi, 包子 → baozi)\n",
+        note="t",
+    )
+    assert (added, lost) == (2, []), "a rule over two lines is two lines to the count and one to the card"
+    text = card.read_text(encoding="utf-8")
+    assert "- Foods, dishes and garments keep their Chinese names\n  (饺子 → jiaozi, 包子 → baozi)\n" in text, text
+
+
+def test_a_dangling_stamp_that_took_no_line_is_not_a_refusal(tmp_path):
+    """The refusal exists for a line that went missing. An inline stamp that ran past its `-->` took
+    no line: the rule beside it lands, and the filing is not sent back for a retry that would buy
+    nothing."""
+    card = tmp_path / "style.md"
+    card.write_text("# style\n- Keep the narrator's register\n", encoding="utf-8")
+    added, lost = agent_result._append_new_lines(
+        card,
+        "# style\n- Keep the narrator's register\n- 双修 → dual-cultivate <!-- chapter 2 · library digest 297626ed\n",
+        note="t",
+    )
+    assert (added, lost) == (1, [])
+    text = card.read_text(encoding="utf-8")
+    assert "- 双修 → dual-cultivate\n" in text, text
+    assert "297626ed" not in text and "<!--" not in text, text
+
+
+def test_a_tail_of_lines_the_card_already_has_is_not_a_refusal(tmp_path):
+    """Same reason: a line the card has is not a line that went missing."""
+    card = tmp_path / "q.md"
+    card.write_text("# q\n- Is the mirrored sword a technique?\n", encoding="utf-8")
+    added, lost = agent_result._append_new_lines(
+        card,
+        "# q\n- Is the mirrored sword a technique?\n<!-- an opener that never closes\n- Is the mirrored sword a technique?\n",
+        note="t",
+    )
+    assert (added, lost) == (0, [])
+    assert card.read_text(encoding="utf-8") == "# q\n- Is the mirrored sword a technique?\n"
+
+
+def test_an_unclosed_comment_leaves_the_card_alone_and_says_so(tmp_path):
+    card = tmp_path / "q.md"
+    card.write_text("# q\n", encoding="utf-8")
+    added, lost = agent_result._append_new_lines(card, "<!-- broken\n- a rule\n", note="t")
+    assert (added, lost) == (0, ["- a rule"])
+    assert card.read_text(encoding="utf-8") == "# q\n"

@@ -415,9 +415,7 @@ def brief(job: Job, *, task_note: str = "") -> str:
         "",
         f"- `index.md` lists {len(job.names)} name(s) the library already knows about this chapter.",
     ]
-    if job.role == "librarian":
-        lines.append(f"- Your library digest is `{job.library_digest}`. Quote it back in what you record.")
-    else:
+    if job.role != "librarian":
         lines.append(
             "- Your draft is prose. The only `>` lines it may carry are `> note:`, `> new:` and"
             " `> unclear:`; a title, a digest or a signature is not a paragraph and will be read as"

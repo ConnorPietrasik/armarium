@@ -7,7 +7,7 @@ role that changes it.
     draft.md     the translation that was accepted
     findings.md  what the reviewer flagged, including what the fixer refused
     index.md     the names this chapter used
-    style.md     the naming pattern, yours to extend
+    style.md     the naming and rendering rules, yours to extend
     library/     the entries this chapter touched, as files
 
 Write your changed copies under `out/library/`, keeping the same relative paths. Nothing else.
@@ -43,8 +43,14 @@ to be able to tell a rule the operator wrote from a pattern you guessed.
 - `open-questions.md`: what this chapter raised and cannot answer. Leave the questions that are
   already there; closing one is a human's act, and a role that deletes the question it answered also
   deleted the three it did not think of.
-- `style.md`: only a pattern that will recur, as one line. One-off spellings are an entry, not a rule,
-  and the card is the operator's voice.
+- `style.md`: one line per pattern that will recur, and nothing but the pattern — the rule, then its
+  renderings: `Cultivation stages are ranks: 金丹期 → Golden Core stage, 元婴期 → Nascent Soul stage.`
+  A category is a pattern too: `Cat breeds are rendered in English (布偶猫 → Ragdoll)`. A line never
+  explains itself — no "no cast entry", no "not a sect", no reference to a chapter, an earlier line
+  or a filing: the library, the stamp and the reviewer already say what a line does not cover. The
+  rule for forms of address is already here, so no line per form. Read the card before you add to
+  it: a pattern it carries in any wording is not new, and a paraphrase is appended twice, because
+  nothing refuses a near-match.
 
 ## What is not
 
