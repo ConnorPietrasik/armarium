@@ -1306,6 +1306,54 @@ def test_a_final_chapter_sends_its_names_to_the_librarian_and_the_edit_lands(age
     assert any("librarian: 1 file(s) applied, 0 refused" in m for m in events), events
 
 
+def test_a_librarian_that_files_nothing_is_asked_again_told_what_it_missed(agents):
+    """A refused filing is the filing's to retry, not the chapter's: the chapter stays `final`,
+    the row comes back, and the re-ask is told what the first filing did not say."""
+    _good(agents, "translator")
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register ¶2: plain enough\n"}, role="reviewer"))
+    agents["vm"].pi_script.update(_script({"out/library/cast/明野.md": "  \n"}, role="librarian"))
+
+    _run(agents, passes=3)  # translator, reviewer -> final + filing queued; the filing refused
+
+    assert _chapter(agents["db"], agents["chapter_id"])["state"] == "final", "the filing was charged to the chapter"
+    row = tuple(agents["db"].conn.execute("select state, attempts from jobs where type = 'library'").fetchone())
+    assert row == ("ready", 1), f"the filing was not asked again: {row}"
+    events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
+    assert any("filing again" in m for m in events), events
+
+    proposal = MINGYE.replace("locked: [gender]", "locked: [gender]\naliases: 老明")
+    agents["vm"].pi_script.update(_script({"out/library/cast/明野.md": proposal}, role="librarian"))
+    _run(agents, passes=1)
+
+    job = agents["vm"].translate_jobs[-1]
+    assert job["role"] == "librarian", [j["role"] for j in agents["vm"].translate_jobs]
+    assert "is empty" in job["files"]["brief.md"], "the re-ask was not told what the first filing got wrong"
+    lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
+    assert "老明" in (lib.cast_dir / "明野.md").read_text(encoding="utf-8"), "the second filing did not land"
+
+
+def test_a_filing_that_applies_nothing_is_asked_again(agents):
+    """A filing whose every file is refused per-file took nothing, so it is not a filing:
+    the run is refused and the row comes back, chapter still `final`."""
+    _good(agents, "translator")
+    agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register ¶2: plain enough\n"}, role="reviewer"))
+    agents["vm"].pi_script.update(
+        _script({"out/library/cast/青云门.md": "---\nterm: 明野\nkind: person\ntarget: Ming Ye\n---\n"}, role="librarian")
+    )
+
+    _run(agents, passes=3)
+
+    assert _chapter(agents["db"], agents["chapter_id"])["state"] == "final"
+    row = tuple(agents["db"].conn.execute("select state, attempts from jobs where type = 'library'").fetchone())
+    assert row == ("ready", 1), f"a filing that applied nothing was not asked again: {row}"
+
+    proposal = MINGYE.replace("locked: [gender]", "locked: [gender]\naliases: 老明")
+    agents["vm"].pi_script.update(_script({"out/library/cast/明野.md": proposal}, role="librarian"))
+    _run(agents, passes=1)
+    lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
+    assert "老明" in (lib.cast_dir / "明野.md").read_text(encoding="utf-8"), "the second filing did not land"
+
+
 def test_a_librarian_that_mirrors_the_directory_its_job_came_in_still_lands(agents):
     """The job ships the touched cards under `library/cast/` and the brief says to keep the same
     relative paths, so a run can answer `out/library/library/cast/x.md`. That is the card it meant.

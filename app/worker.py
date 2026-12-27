@@ -21,6 +21,7 @@ from app import (
     agent_config,
     agent_dispatch,
     agent_loop,
+    drain,
     jobs,
     metadata,
     repo,
@@ -70,6 +71,9 @@ PRUNE_EVERY_BEATS = 8
 # A sweep is two deletes, so it waits hours between passes. The first pass of a process still
 # sweeps, so a restart tidies too.
 PRUNE_EVERY_S = 6 * 3600.0
+# Silent dispatched runs are reaped on the same cadence: a run past its bound with a `done`
+# queue row is never claimed again, so without this only an update would ever hand it back.
+REAP_EVERY_S = 3600.0
 # What each worker *process* declared it would run, keyed by process identity. The doctor and the
 # panel read the union of these instead of the environment's loop counts, so a box split into
 # `--purpose scrape` and `--purpose agent` processes is not reported as missing the other half.
@@ -673,6 +677,7 @@ class Worker:
         try:
             beat = time.monotonic()
             swept: float | None = None
+            reaped: float | None = None
             while not self._stop:
                 jobs.release_stale(self.db, stale_s)
                 if self.purpose == "scrape":
@@ -682,6 +687,9 @@ class Worker:
                 if swept is None or time.monotonic() - swept >= PRUNE_EVERY_S:
                     self.db.prune_history()
                     swept = time.monotonic()
+                if reaped is None or time.monotonic() - reaped >= REAP_EVERY_S:
+                    drain.reap(self.db)
+                    reaped = time.monotonic()
                 if time.monotonic() - beat >= self.HEARTBEAT_S:
                     self.heartbeat()
                     beat = time.monotonic()

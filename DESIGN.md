@@ -298,6 +298,13 @@ Scrape queue ordering is in reading order: lowest unfinished chapter
 number first per novel. Jobs for chapters at or ahead of
 `last_read_number` get reading priority.
 
+Chapter work is claimed in the same order, one chain at a time: a
+chapter's jobs wait until every chapter before it is `final` and filed
+by its librarian, because a chapter's brief is assembled at dispatch
+from the library as it then stands. A chapter that stalls, fails or is
+rejected — or whose text never arrived — holds the novel for a person.
+The queue keeps the whole plan; only the frontier is claimable.
+
 ## Site adapter contract
 
 "An extension for that particular site." Small Python modules

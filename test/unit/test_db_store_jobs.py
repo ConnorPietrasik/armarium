@@ -15,6 +15,15 @@ from app.db import DB
 from app.quiet import OFF, QuietWindow
 
 
+def _settle(db: DB, novel_id: int, chapter_id: int, *, when: float = 1.0) -> None:
+    """Mark a chapter the way the claim gate accepts: `final`, with its librarian filed."""
+    db.write("update chapters set state = 'final' where id = ?", (chapter_id,))
+    db.insert(
+        "insert into agent_runs(job_id, role, novel_id, chapter_id, state, dispatched_at) values(?, 'librarian', ?, ?, 'done', ?)",
+        (f"librarian-{chapter_id}-{when}", novel_id, chapter_id, when),
+    )
+
+
 def test_schema_matches_the_design_and_defaults_are_seeded(tmp_path):
     # The `db` fixture points the provider at the mock router; this test is about what the
     # schema seeds, so it opens a database nobody touched.
@@ -243,12 +252,16 @@ def test_unknown_job_type_is_rejected(db):
         jobs.enqueue(db, "translate_to_mars")
 
 
-def test_claim_is_atomic_under_contention(db, novel, chapter):
-    _, chapter_id = chapter
+def test_claim_is_atomic_under_contention(db):
+    """One frontier chapter per novel: every job claimable at once, so the contention is over
+    the claim itself. Within one novel the chapter gate hands out one chain at a time — that is
+    the gate doing its job, not a race."""
     for n in range(2, 12):
-        cid, _ = repo.upsert_chapter(db, novel, number=n, title=f"c{n}")
-        jobs.enqueue(db, "translate", novel_id=novel, chapter_id=cid)
+        other = repo.create_novel(db, f"https://shape-a.example/read/{90000 + n}/", title=f"n{n}")
+        cid, _ = repo.upsert_chapter(db, other, number=n, title=f"c{n}")
+        jobs.enqueue(db, "translate", novel_id=other, chapter_id=cid)
     total = jobs.counts(db)["ready"]
+    assert total == 10
 
     claimed: list[int] = []
     lock = threading.Lock()
@@ -283,10 +296,13 @@ def test_the_novel_being_read_is_claimed_first(db, novel):
         jobs.enqueue(db, "translate", novel_id=other, chapter_id=cid)
 
     order = []
-    for _ in range(5):
+    for novel_id, number in ((novel, 2), (novel, 3), (novel, 4), (other, 1), (other, 2)):
         job = jobs.claim(db, "w")
         assert job is not None
-        order.append((job.novel_id, repo.get_chapter(db, job.chapter_id)["number"]))
+        said = (job.novel_id, repo.get_chapter(db, job.chapter_id)["number"])
+        assert said == (novel_id, number), f"expected {novel_id}/{number}, claimed {said}"
+        order.append(said)
+        _settle(db, novel_id, job.chapter_id)  # one chain at a time: the next chapter is the frontier
     assert order[0][0] == novel, "the boosted novel goes first even with higher numbers"
     assert [num for nid, num in order if nid == novel] == [2, 3, 4], "and its chapters in reading order"
     assert [num for nid, num in order if nid == other] == [1, 2]
@@ -300,7 +316,146 @@ def test_priority_only_boosts_what_is_next_to_read(db, novel):
     jobs.enqueue(db, "translate", novel_id=novel, chapter_id=far)
     jobs.enqueue(db, "translate", novel_id=novel, chapter_id=near)
     assert jobs.claim(db, "w").chapter_id == near
+    _settle(db, novel, near)
     assert jobs.claim(db, "w").chapter_id == far
+
+
+def test_a_chapter_waits_for_the_previous_one_to_be_filed(db, novel):
+    """The chain is one chapter at a time: N+1's work waits until N is `final` and its
+    librarian has filed, because N+1's brief is built from the library as it stands then."""
+    ch1, _ = repo.upsert_chapter(db, novel, number=1, title="一")
+    ch2, _ = repo.upsert_chapter(db, novel, number=2, title="二")
+    ch3, _ = repo.upsert_chapter(db, novel, number=3, title="三")
+    for cid in (ch1, ch2, ch3):
+        jobs.enqueue(db, "translate", novel_id=novel, chapter_id=cid)
+    assert jobs.claim(db, "w").chapter_id == ch1
+    assert jobs.claim(db, "w") is None, "chapter 2 waits for chapter 1, mid-chain"
+    _settle(db, novel, ch1)
+    assert jobs.claim(db, "w").chapter_id == ch2
+    _settle(db, novel, ch2)
+    assert jobs.claim(db, "w").chapter_id == ch3
+
+
+def test_final_without_a_filed_librarian_holds_the_novel(db, novel):
+    """`final` is not settled until the librarian has filed: the names the chapter learned are
+    what the next chapter's brief is built from."""
+    ch1, _ = repo.upsert_chapter(db, novel, number=1, title="一")
+    ch2, _ = repo.upsert_chapter(db, novel, number=2, title="二")
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=ch1)
+    jobs.claim(db, "w", ("translate",))
+    db.write("update chapters set state = 'final' where id = ?", (ch1,))
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=ch2)
+    assert jobs.claim(db, "w") is None, "final, but nothing has filed the chapter's names"
+    filing = jobs.enqueue(db, "library", novel_id=novel, chapter_id=ch1)
+    assert jobs.claim(db, "w", ("translate",)) is None, "a filing queued is a filing not done"
+    jobs.claim(db, "w", ("library",))
+    assert jobs.claim(db, "w", ("translate",)) is None, "a filing claimed is a filing not done"
+    jobs.finish(db, filing, ok=True)
+    _settle(db, novel, ch1)
+    assert jobs.claim(db, "w", ("translate",)).chapter_id == ch2
+
+
+def test_a_parked_filing_holds_the_novel_for_a_person(db, novel):
+    """A filing that gave up its retries parks, and the novel waits on it: the chapter's
+    translation is final and readable; only the next chapter waits."""
+    ch1, _ = repo.upsert_chapter(db, novel, number=1, title="一")
+    ch2, _ = repo.upsert_chapter(db, novel, number=2, title="二")
+    db.write("update chapters set state = 'final' where id = ?", (ch1,))
+    filing = jobs.enqueue(db, "library", novel_id=novel, chapter_id=ch1)
+    jobs.finish(db, filing, ok=False, park=True)
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=ch2)
+    assert jobs.claim(db, "w") is None, "a parked filing holds the novel for a person"
+    assert jobs.requeue_failed(db, novel_id=novel) == 1
+    assert jobs.claim(db, "w", ("library",)).id == filing
+    jobs.finish(db, filing, ok=True)
+    _settle(db, novel, ch1)
+    assert jobs.claim(db, "w").chapter_id == ch2
+
+
+@pytest.mark.parametrize("state", ["discovered", "fetched", "stalled", "failed", "rejected", "candidate", "reviewing", "fixer"])
+def test_every_unsettled_chapter_state_holds_the_novel(db, novel, state):
+    """A chapter that cannot finish on its own — fix rounds exhausted, an agent refused, an
+    anomaly parked, text that never arrived — holds the chapters behind it until a person."""
+    ch1, _ = repo.upsert_chapter(db, novel, number=1, title="一")
+    ch2, _ = repo.upsert_chapter(db, novel, number=2, title="二")
+    repo.set_chapter_state(db, ch1, state)
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=ch2)
+    assert jobs.claim(db, "w") is None, f"{state} holds the novel"
+    _settle(db, novel, ch1)
+    assert jobs.claim(db, "w").chapter_id == ch2
+
+
+def test_extras_wait_for_the_numbered_chapters(db, novel):
+    """Reading order is the gate's order: a NULL-numbered chapter sorts last, so the numbered
+    chapters do not wait for it, and it waits for all of them."""
+    numbered, _ = repo.upsert_chapter(db, novel, number=1, title="一")
+    extra, _ = repo.upsert_chapter(db, novel, number=None, title="番外", kind="extra")
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=extra)
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=numbered)
+    assert jobs.claim(db, "w").chapter_id == numbered, "the numbered chapter is the frontier"
+    assert jobs.claim(db, "w") is None, "the extra waits for it"
+    _settle(db, novel, numbered)
+    assert jobs.claim(db, "w").chapter_id == extra
+
+
+def test_novels_do_not_hold_each_other(db, novel):
+    held, _ = repo.upsert_chapter(db, novel, number=1, title="一")
+    later, _ = repo.upsert_chapter(db, novel, number=2, title="二")
+    other = repo.create_novel(db, "https://shape-a.example/read/99999/", title="other")
+    free, _ = repo.upsert_chapter(db, other, number=1, title="一")
+    repo.set_chapter_state(db, held, "stalled")
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=later)
+    jobs.enqueue(db, "translate", novel_id=other, chapter_id=free)
+    assert jobs.claim(db, "w").chapter_id == free, "a stalled novel holds its own chapters, not the next book's"
+    assert jobs.claim(db, "w") is None
+
+
+def test_a_chapters_own_chain_is_not_held_by_it(db, novel, chapter):
+    """The gate is about the chapters *before*: chapter 1's review runs while chapter 1 is
+    mid-chain — it is chapter 2 that waits."""
+    _, chapter_id = chapter
+    db.write("update chapters set state = 'candidate' where id = ?", (chapter_id,))
+    jobs.enqueue(db, "review", novel_id=novel, chapter_id=chapter_id)
+    ch2, _ = repo.upsert_chapter(db, novel, number=2, title="二")
+    jobs.enqueue(db, "translate", novel_id=novel, chapter_id=ch2)
+    assert jobs.claim(db, "w", ("review",)).chapter_id == chapter_id
+    assert jobs.claim(db, "w", ("translate",)) is None, "chapter 2 waits for chapter 1's filing"
+
+
+def _second_library_job(db, novel, chapter_id) -> int:
+    """A second `library` row for one chapter, as `jobs.enqueue` would refuse to make."""
+    return db.insert(
+        "insert into jobs(type, novel_id, chapter_id, payload_json, priority, state, created_at) "
+        "values('library', ?, ?, '{}', 5, 'ready', ?)",
+        (novel, chapter_id, repo.now()),
+    )
+
+
+def test_a_second_filing_waits_while_one_is_in_hand(db, novel, chapter):
+    """One librarian at a time per chapter: a second filing is not claimed while the
+    first is in hand, and only once the first has landed."""
+    _, chapter_id = chapter
+    first = jobs.enqueue(db, "library", novel_id=novel, chapter_id=chapter_id)
+    second = _second_library_job(db, novel, chapter_id)
+    assert jobs.claim(db, "w", ("library",)).id == first
+    assert jobs.claim(db, "w", ("library",)) is None, "the second filing waits for the first"
+    jobs.finish(db, first, ok=True)
+    assert jobs.claim(db, "w", ("library",)).id == second
+
+
+def test_a_second_filing_waits_while_a_run_is_out_on_the_guest(db, novel, chapter):
+    """Dispatch closes the queue row while the run is still out, so the run is what
+    holds the second filing — until it is past its bound, when the guard decides."""
+    _, chapter_id = chapter
+    jobs.enqueue(db, "library", novel_id=novel, chapter_id=chapter_id)
+    db.insert(
+        "insert into agent_runs(job_id, role, novel_id, chapter_id, state, dispatched_at) "
+        "values('lib-out', 'librarian', ?, ?, 'dispatched', ?)",
+        (novel, chapter_id, repo.now()),
+    )
+    assert jobs.claim(db, "w", ("library",)) is None, "a run inside its bound holds the second filing"
+    db.write("update agent_runs set dispatched_at = ? where job_id = 'lib-out'", (repo.now() - jobs.DEFAULT_AGENT_TIMEOUT_S - 1,))
+    assert jobs.claim(db, "w", ("library",)) is not None, "past the bound the claim goes through for the guard"
 
 
 def test_stale_claims_are_released(db, novel, chapter):

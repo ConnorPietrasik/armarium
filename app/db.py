@@ -122,6 +122,9 @@ create table if not exists jobs (
   finished_at real
 );
 create index if not exists jobs_claim on jobs (state, priority, type);
+-- The chapter gate in `jobs.claim` and the dedup in `jobs.enqueue` both probe by chapter,
+-- type and state: "what work does this chapter still owe?"
+create index if not exists jobs_chapter on jobs (chapter_id, type, state);
 
 create table if not exists site_contacts (
   host text primary key,                         -- netloc of the site, lower case
@@ -270,6 +273,9 @@ DEFAULT_SETTINGS: dict[str, object] = {
         # How many more drafts a chapter whose shape was refused gets. A bound on the operator's book
         # and not on the model, and `SHAPE_RETRIES` is the fallback when a row predates it.
         "shape_retries": 2,
+        # How many more filings a refused librarian gets. `LIBRARIAN_RETRIES` is the fallback
+        # when a row predates it.
+        "librarian_retries": 2,
         # --- the adapter pipeline ---------------------------------------------------------------
         "adapter_rounds": 3,
         "adapter_evidence_pages": 5,

@@ -11,10 +11,11 @@ The hold is one setting (`jobs.DRAIN_KEY`) that `app.jobs.claim` and `app.agent_
 refuse while it is in force. It carries its own expiry, because the exit that matters — a SIGKILL,
 which no trap covers — is the one that cannot clear it.
 
-`reap` is the update's, not a background one: it runs where an operator is watching, on runs whose
-own bound has already passed. A run the update abandons *young* is left to the loop that picks the
+`reap` runs on an hour's timer in every worker loop, and again at an update, on runs whose
+own bound has already passed. A run abandoned *young* is left to the loop that picks the
 chapter up again — `silent_run_guard` waits for it, re-dispatches it, and closes it only once the
-chapter has had `agent_redispatch` more tries. Nothing here starts or stops work on a timer.
+chapter has had `agent_redispatch` more tries. The background pass closes only orphans, never
+live runs.
 
 `kill` is the same settling for an operator who will not wait: the guest is asked to stop its runs,
 and only once the box has said they are gone is the queue settled. See `kill` for why it is that way
@@ -155,9 +156,9 @@ def reap(db: DB, *, ts: float | None = None, killed: bool = False) -> dict:
     The bound is the guest's own (`agent_timeout_s`, the `timeout_s` its run is killed at), so a run
     past it is not slow, it is gone. This is the same close the loop's `silent_run_guard` makes when
     it claims the same chapter again — except that guard only fires on a *new* claim, and the queue
-    row of a dispatched run is closed when the run is sent, so a chapter whose run went silent with
-    no update in flight would simply never be asked about again. Closing it here is what lets the
-    update say the queue is clear instead of carrying a dead run past every later update.
+    row of a dispatched run is closed when the run is sent, so a chapter whose run went silent
+    would simply never be asked about again. The hourly background pass (and the update's drain)
+    closes it instead, so the queue can hand the chapter back without waiting for an update.
 
     A chapter gets `agent_redispatch` more attempts and is then parked for a person, the same bound
     the guard applies. Work is handed back once per scope, from the newest run in it: an older

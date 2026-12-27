@@ -129,6 +129,25 @@ def _task_note(role: str, novel, chapter, db: DB) -> str:
             lines.append(
                 f"The last draft of this chapter was refused: {str(last['reason']).strip()}. " + agent_result.shape_note(last["problems"])
             )
+    if role == "librarian":
+        # The filing being re-asked after a refusal is told what the refusal said, so the retry is
+        # not a second attempt at the same misunderstanding. Only a refusal of this source text
+        # counts, and only one with problems to name: an outage or a dispatch failure is not
+        # advice about the filing.
+        last = repo.latest_agent_run(db, int(chapter["id"]), "librarian")
+        if (
+            last is not None
+            and int(last.get("revision_id") or 0) == int(chapter["current_revision"] or 0)
+            and str(last["state"]) == "refused"
+            and str(last["reason"] or "").strip()
+            and last.get("problems")
+            and not agent_result.endpoint_outage(last["problems"])
+            and not agent_result.dispatch_failure(last["problems"])
+        ):
+            lines.append(
+                f"The last filing of this chapter was refused: {str(last['reason']).strip()}. "
+                "File it again, and fix exactly what that names."
+            )
     if not rows:
         lines.append(
             "The library has no entries yet, so every name in this chapter is yours to decide. "

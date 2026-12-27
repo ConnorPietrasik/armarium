@@ -519,10 +519,10 @@ def test_the_wait_reads_the_provider_bound_and_the_environment(db, monkeypatch):
         assert "positive integer" in str(e)
 
 
-def test_a_loop_leaves_a_run_past_its_bound_to_the_update(db, store, novel, chapter):
-    """Nothing in the loop closes a run on a timer. The queue row is `done` — dispatch closed it
-    when the run was sent — so the loop has nothing to claim and the orphan is left for the
-    update's reap, which is where an operator is watching."""
+def test_a_loop_reaps_a_run_past_its_bound_on_the_hourly_pass(db, store, novel, chapter):
+    """The queue row is `done` — dispatch closed it when the run was sent — so the loop has
+    nothing to claim. The hourly reap closes the orphan and hands the chapter back, without
+    waiting for an update."""
     _n, chapter_id = chapter
     jid = jobs.enqueue(db, "translate", novel_id=novel, chapter_id=chapter_id)
     _sent(db, jid)
@@ -530,11 +530,9 @@ def test_a_loop_leaves_a_run_past_its_bound_to_the_update(db, store, novel, chap
 
     Worker(db=db, store=store, name="host:1:1:agent:1", purpose="agent").run(once=True)
 
-    assert db.conn.execute("select state from agent_runs").fetchone()["state"] == "dispatched"
-    assert jobs.counts(db)["done"] == 1, "the loop closed a run no update asked about"
-
-    assert drain.reap(db) == {"runs": 1, "redone": 1, "parked": 0}
-    assert jobs.counts(db)["ready"] == 1
+    assert db.conn.execute("select state from agent_runs").fetchone()["state"] == "timeout"
+    assert jobs.counts(db)["ready"] == 1, "the chapter is owed another run, not a done row"
+    assert drain.reap(db) == {"runs": 0, "redone": 0, "parked": 0}, "already reaped by the loop"
 
 
 def test_a_job_whose_run_already_answered_is_closed_and_not_translated_twice(db, store, novel, chapter):

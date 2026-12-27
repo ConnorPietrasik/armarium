@@ -1,4 +1,5 @@
-"""Job queue over SQLite. Crash-safe claiming, reading-order priority."""
+"""Job queue over SQLite. Crash-safe claiming, reading-order priority, one chapter chain per
+novel claimable at a time."""
 
 from __future__ import annotations
 
@@ -165,6 +166,22 @@ def agent_loop_count(db: DB) -> int:
     return DEFAULT_AGENT_CONCURRENCY
 
 
+def _agent_timeout_s(db: DB) -> float:
+    """The guest run bound from the provider setting, or the default when it is unusable."""
+    try:
+        provider = db.setting("provider")
+    except sqlite3.Error, ValueError, TypeError:
+        return DEFAULT_AGENT_TIMEOUT_S
+    if isinstance(provider, dict):
+        try:
+            bound = float(provider.get("agent_timeout_s") or 0)
+        except TypeError, ValueError:
+            bound = 0.0
+        if bound > 0:
+            return bound
+    return DEFAULT_AGENT_TIMEOUT_S
+
+
 def _box_full(db: DB, *, ts: float) -> bool:
     """True while the guest already holds `agent_concurrency` runs inside their bound.
 
@@ -253,7 +270,44 @@ def claim(
         "and sibling.novel_id = j.novel_id "
         "and sibling.state = 'claimed' and sibling.id <> j.id))"
     )
-    args: list = [now() if ts is None else ts, *POLL_HELD_STATES, *SCRAPE_HELD_STATES]
+    # One librarian at a time per chapter: a second filing is not claimed while another
+    # filing for the same chapter is in hand, or while a librarian run for it is still
+    # inside its bound on the guest — the run in flight files the chapter's current draft
+    # when it is dispatched, so a second filing only duplicates it. Past the bound the
+    # claim goes through and `silent_run_guard` decides: wait, re-dispatch or park.
+    where += (
+        " and not (j.type = 'library' and j.chapter_id is not null and ("
+        "exists (select 1 from jobs sibling where sibling.type = 'library' "
+        "and sibling.chapter_id = j.chapter_id and sibling.state = 'claimed' and sibling.id <> j.id) "
+        "or exists (select 1 from agent_runs lr where lr.chapter_id = j.chapter_id "
+        "and lr.role = 'librarian' and lr.state in ('dispatched', 'running') and lr.dispatched_at >= ?)))"
+    )
+    # A chapter's work waits for the chapters before it in reading order, one chain at a time:
+    # the brief a chapter's agent is given is assembled at dispatch — the library it sees, the
+    # names already decided, the previous chapters — so claiming chapter N+1 while chapter N is
+    # unsettled is how two chapters get decided against different libraries. A chapter is
+    # settled once it is `final` and its librarian has filed: the latest librarian run `done`,
+    # and no filing queued or claimed. Everything else holds the chapters behind it — textless,
+    # mid-chain, and stalled, failed or rejected alike, the last of these until a person takes
+    # it on. The queue keeps the whole plan; only the frontier is claimable.
+    where += (
+        " and not (j.chapter_id is not null and j.type in ('translate', 'review', 'fix', 'library') and exists ("
+        "select 1 from chapters earlier where earlier.novel_id = j.novel_id "
+        "and ((earlier.number is null), coalesce(earlier.number, 0), earlier.id) "
+        "    < ((c.number is null), coalesce(c.number, 0), c.id) "
+        "and ( earlier.state <> 'final' "
+        "  or exists (select 1 from jobs filing where filing.chapter_id = earlier.id "
+        "    and filing.type = 'library' and filing.state in ('ready', 'claimed')) "
+        "  or (select lr.state from agent_runs lr where lr.chapter_id = earlier.id "
+        "    and lr.role = 'librarian' order by lr.dispatched_at desc limit 1) is not 'done' "
+        ")))"
+    )
+    args: list = [
+        now() if ts is None else ts,
+        *POLL_HELD_STATES,
+        *SCRAPE_HELD_STATES,
+        (now() if ts is None else ts) - _agent_timeout_s(db),
+    ]
     if types:
         where += " and type in (" + ",".join("?" for _ in types) + ")"
         args += list(types)

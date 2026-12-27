@@ -86,6 +86,8 @@ def accept(db: DB, store: Store, data: dict, vm=None, *, sleep: object = time.sl
         # there is nothing to retry it against.
         run = repo.get_agent_run(db, str(result["job_id"])) or {}
         _translate_again(db, result, run.get("problems") or [], run_revision=run.get("revision_id"))
+        # A refused filing retries from inside `_refuse`, after the queue row is closed —
+        # the same place every other refusal path goes through.
         return out
 
     if result["role"] == "translator":
@@ -271,10 +273,13 @@ def _store_findings(db: DB, result: dict, stored, readback, usage: dict, events_
     if not blocking:
         for prev in range(iteration):
             repo.resolve_findings(db, translation_id, prev)
-        repo.set_translation_status(db, translation_id, "final", verdict)
-        repo.set_chapter_state(db, chapter_id, "final")
+        # The state and the filing are one step: a crash between them leaves a `final` chapter
+        # owed a librarian nobody queued, and the chapter gate holds the novel on exactly that.
+        with db.write_transaction():
+            repo.set_translation_status(db, translation_id, "final", verdict)
+            repo.set_chapter_state(db, chapter_id, "final")
+            queued = _queue_librarian(db, novel_id, chapter_id, from_agent=str(result["job_id"])[:12], translation_id=translation_id)
         status: str | None = "final"
-        queued = _queue_librarian(db, novel_id, chapter_id, from_agent=str(result["job_id"])[:12])
     elif iteration - 1 >= rounds_allowed:
         status = "stalled"
         reason = f"{len(blocking)} blocking finding(s) after {iteration - 1} fix round(s)"
@@ -381,6 +386,11 @@ def _store_library(
             refused.append(f"{rel}: {e}")
 
     rebuilt = library_index.rebuild(db, novel_id, lib)
+    if not applied and refused:
+        # Every file was refused, so nothing landed: refuse it and let the retry bound decide,
+        # rather than marking the run `done` and letting the gate call it settled. A filing with
+        # no files at all is a no-op, not a refusal — the chapter had nothing to file.
+        return _refuse(db, result, stored, [{"kind": "refused", "detail": r} for r in refused], [], events_path=events_path, usage=usage)
     said = f"{len(applied)} file(s) applied, {len(refused)} refused"
     if rebuilt.get("broken"):
         said += f", {len(rebuilt['broken'])} broken entry file(s)"
@@ -401,6 +411,17 @@ def _store_library(
         novel_id,
         chapter_id,
     )
+    fresh = repo.get_chapter(db, chapter_id)
+    if fresh is not None and str(fresh["state"]) == "final" and fresh["current_translation"]:
+        # The chapter may have been re-translated while this filing was out: the draft it
+        # filed is then not the current one, and the current draft is owed its own filing.
+        _queue_librarian(
+            db,
+            novel_id,
+            chapter_id,
+            from_agent=str(result["job_id"])[:12],
+            translation_id=int(fresh["current_translation"]),
+        )
     return {
         "ok": True,
         "job_id": result["job_id"],
@@ -470,12 +491,56 @@ def _append_new_lines(path, text: str, *, note: str) -> int:
     return len(added)
 
 
-def _queue_librarian(db: DB, novel_id: int, chapter_id: int, *, from_agent: str) -> bool:
-    """Ask the librarian to file what this chapter learned — once per chapter, and only once it is final."""
-    if db.conn.execute("select 1 from jobs where type = 'library' and chapter_id = ? limit 1", (chapter_id,)).fetchone():
+def _queue_librarian(db: DB, novel_id: int, chapter_id: int, *, from_agent: str, translation_id: int | None = None) -> bool:
+    """Ask the librarian to file what this chapter learned — once it is final, one filing
+    in flight per chapter. A filing already queued or claimed, or a librarian run already
+    out on the guest, holds the ask: the brief is built from the chapter's current draft
+    at dispatch, so the filing in flight files whatever draft the chapter then has, and
+    its completion re-asks for the draft the chapter has then. A done filing for this
+    draft holds, checked first; a failed or parked filing for this draft is then revived
+    in place, re-stamped to this draft, not duplicated. A filing with no draft named in
+    its payload is never revived for a draft: it is left as it was and a fresh filing is
+    queued, so the new row's payload names the draft it files."""
+
+    def _for_translation(row) -> int | None:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except ValueError:
+            return None
+        value = payload.get("translation_id") if isinstance(payload, dict) else None
+        return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+    rows = list(
+        db.conn.execute(
+            "select id, state, payload_json from jobs where type = 'library' and chapter_id = ? order by id desc",
+            (chapter_id,),
+        )
+    )
+    if any(row["state"] in ("ready", "claimed") for row in rows):
         return False
-    jobs.enqueue(db, "library", novel_id=novel_id, chapter_id=chapter_id, payload={"from_agent": from_agent})
-    return True
+    if db.conn.execute(
+        "select 1 from agent_runs where chapter_id = ? and role = 'librarian' and state in ('dispatched', 'running') limit 1",
+        (chapter_id,),
+    ).fetchone():
+        return False
+    if translation_id is not None and any(row["state"] == "done" and _for_translation(row) == translation_id for row in rows):
+        return False
+    if translation_id is not None:
+        for row in rows:
+            if row["state"] in ("failed", "parked") and _for_translation(row) == translation_id:
+                payload = {"from_agent": from_agent, "translation_id": int(translation_id)}
+                revived = db.changed(
+                    "update jobs set state = 'ready', claimed_by = null, claimed_at = null, finished_at = null, "
+                    "last_error = null, not_before = null, attempts = 0, payload_json = ? "
+                    "where id = ? and state in ('failed', 'parked')",
+                    (json.dumps(payload, ensure_ascii=False), int(row["id"])),
+                )
+                return revived == 1
+    payload: dict = {"from_agent": from_agent}
+    if translation_id is not None:
+        payload["translation_id"] = int(translation_id)
+    queued = jobs.enqueue(db, "library", novel_id=novel_id, chapter_id=chapter_id, payload=payload)
+    return queued is not None
 
 
 def _review_number(db: DB, chapter_id: int) -> int:
@@ -651,10 +716,34 @@ SHAPE_KINDS = frozenset({"paragraphs", "short"})
 SHAPE_RETRIES = 2
 
 
+def _retry_bound(db: DB, key: str, default: int) -> int:
+    """A retry bound from the provider setting, or `default` when it is absent or unusable."""
+    provider = db.setting("provider")
+    if not isinstance(provider, dict):
+        return default
+    value = provider.get(key)
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return max(0, int(value))
+    except TypeError, ValueError, OverflowError:
+        return default
+
+
 def shape_retries(db: DB) -> int:
     """How many more drafts a chapter refused for its shape gets. 0 never re-asks."""
-    value = (db.setting("provider") or {}).get("shape_retries")
-    return SHAPE_RETRIES if value is None else max(0, int(value))
+    return _retry_bound(db, "shape_retries", SHAPE_RETRIES)
+
+
+#: The default for the `librarian_retries` setting: how many more filings a refused librarian is
+#: asked for. A filing that comes back bad twice is the model not understanding the job — the
+#: same bet `shape_retries` makes about a draft — so the bound is the operator's to move.
+LIBRARIAN_RETRIES = 2
+
+
+def librarian_retries(db: DB) -> int:
+    """How many more filings a refused librarian gets. 0 never re-asks."""
+    return _retry_bound(db, "librarian_retries", LIBRARIAN_RETRIES)
 
 
 #: What a draft refused for its shape is told, one sentence per thing it got wrong. The advice has to
@@ -699,6 +788,16 @@ def endpoint_outage(problems: list) -> bool:
     return "endpoint" in kinds and kinds <= {"endpoint", *NO_OUTPUT_KINDS}
 
 
+def dispatch_failure(problems: list) -> bool:
+    """Was this refusal a dispatch or envelope failure rather than anything about the filing?
+
+    `_refuse` stamps every non-dict problem — a stored job for another chapter, a readback
+    that would not check — as kind `dispatch`. Such a refusal says nothing about the filing
+    the retry is being given, and naming it as advice would send the retry after the wrong
+    thing."""
+    return any(str(p.get("kind") or "") == "dispatch" for p in problems if isinstance(p, dict))
+
+
 #: How long a chapter waits before the queue asks again after the router stopped its run. Short:
 #: the loop's own gate is what decides whether to dispatch, and this is only what keeps a router
 #: that answers `ok` to the app and `404` to the guest from being asked twice a second.
@@ -728,6 +827,75 @@ def _hand_back(db: DB, stored, reason: str) -> None:
             jobs.park(db, queue_id, reason)
             return
         jobs.redo(db, queue_id, reason=reason, not_before=repo.now() + OUTAGE_RETRY_S)
+
+
+def _library_again(db: DB, stored, detail: str) -> None:
+    """Give a refused filing back to the queue, bounded like a silent run.
+
+    The chapter's translation is final and stays final — a bad filing is not a verdict on the
+    chapter — so unlike every other refusal this marks nothing failed. The filing is re-asked
+    with the refusal as the row's reason, and the brief reads it back (see `agent_loop._task_note`),
+    up to `librarian_retries` times; past the bound the row parks and the chapter gate holds the
+    novel on it until a person resumes — the same quiet window a stalled chapter holds.
+    """
+    said = f"the librarian's filing was refused: {detail}" if detail else "the librarian's filing was refused"
+    if stored["queue_job_id"] is None:
+        # No queue row to hand back: enqueue a fresh filing, bounded by refused runs so a
+        # dispatch with no row cannot retry for ever.
+        chapter_id, novel_id = int(stored["chapter_id"] or 0), int(stored["novel_id"] or 0)
+        if not chapter_id or not novel_id:
+            return
+        chapter = repo.get_chapter(db, chapter_id)
+        if chapter is None:
+            return
+        translation_id = int(chapter["current_translation"]) if chapter["current_translation"] else None
+        revision_id = int(chapter["current_revision"]) if chapter["current_revision"] else None
+        # Bound this source text, not the chapter's whole history: refusals of an older
+        # revision are a different text's filing, and counting them would spend a new
+        # draft's retries before it ever went out.
+        tried = int(
+            db.conn.execute(
+                "select count(*) from agent_runs where chapter_id = ? and role = 'librarian' and state = 'refused'"
+                + (" and revision_id = ?" if revision_id else ""),
+                (chapter_id, revision_id) if revision_id else (chapter_id,),
+            ).fetchone()[0]
+        )
+        if tried > librarian_retries(db):
+            # Leave a parked row as the lever out: with no queue row, the bound has
+            # nowhere to park, and the gate would hold the novel with nothing to resume.
+            if _queue_librarian(db, novel_id, chapter_id, from_agent=str(stored.get("job_id") or "")[:12], translation_id=translation_id):
+                row = db.conn.execute(
+                    "select id from jobs where type = 'library' and chapter_id = ? and state = 'ready' order by id desc limit 1",
+                    (chapter_id,),
+                ).fetchone()
+                if row is not None:
+                    db.changed(
+                        "update jobs set state = 'parked', last_error = ?, finished_at = ? where id = ? and state = 'ready'",
+                        (said, repo.now(), int(row["id"])),
+                    )
+                db.event("library", f"{said}; parked for a person after {tried} refusals", novel_id, chapter_id)
+            else:
+                db.event("library", f"{said}; no queue row to park after {tried} refusals", novel_id, chapter_id)
+            return
+        if _queue_librarian(db, novel_id, chapter_id, from_agent=str(stored.get("job_id") or "")[:12], translation_id=translation_id):
+            db.event("library", f"{said}; filing again", novel_id, chapter_id)
+        return
+    queue_id = int(stored["queue_job_id"])
+    # One transaction, as `_hand_back` runs the same sequence: the state check and the re-ask are
+    # one decision, and between the two an answer or another actor deciding the row must not be
+    # clobbered.
+    with db.write_transaction():
+        job = jobs.row(db, queue_id)
+        if job is None or job["state"] not in ("done", "claimed"):
+            return
+        bound = librarian_retries(db)
+        tried = int(job["attempts"] or 0)
+        if tried > bound:
+            jobs.park(db, queue_id, said)
+            db.event("library", f"{said}; parked for a person after {bound} re-asks", stored["novel_id"], stored["chapter_id"])
+            return
+        jobs.redo(db, queue_id, reason=said)
+        db.event("library", f"{said}; filing again, {tried + 1} of {bound + 1}", stored["novel_id"], stored["chapter_id"])
 
 
 def _translate_again(db: DB, result: dict, problems: list, *, run_revision: int | None = None) -> None:
@@ -849,8 +1017,11 @@ def _refuse(
         # back to the queue. Nothing here is a verdict on the chapter, and writing one is how a
         # router outage becomes two hundred chapters a person has to retry by hand.
         _hand_back(db, stored, f"the model router stopped this run: {detail}")
-    elif chapter_id:
+    elif chapter_id and str(result.get("role") or "") != "librarian":
         repo.set_chapter_state(db, chapter_id, "failed", f"agent {result.get('role')}: {detail}")
+    # A refused librarian skips both: the chapter's translation is final and stays final.
+    # `_library_again` gives the filing its retries, and a filing that gives up parks for a
+    # person — the chapter gate holds the novel on it exactly as it holds on a stalled chapter.
     elif novel_id and result.get("role") in translate_contract.ADAPTER_ROLES:
         from app import adapter_loop
 
@@ -867,6 +1038,10 @@ def _refuse(
         )
     if not outage:
         _close_queue(db, stored, ok=True)
+        # A refused filing retries the filing, not the chapter, and this is the one place
+        # every refusal path passes through — the early returns included.
+        if str(result.get("role") or "") == "librarian":
+            _library_again(db, stored, detail)
     db.event(
         "agent",
         (

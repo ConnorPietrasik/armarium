@@ -35,7 +35,7 @@ def worker(db, store, vm, submit_server, router, monkeypatch):
         store,
         vm=VMClient("127.0.0.1", vm.port, "vm-token"),
         submit_url=submit_server.base_url,
-        types=("scrape", "translate", "review", "fix", "poll"),
+        types=("scrape", "translate", "review", "fix", "library", "poll"),
         purpose="scrape",
     )
 
@@ -58,7 +58,7 @@ def test_scrape_then_translate_reaches_final(db, store, worker, site, router):
     assert done and "61" in done[0][1]
     assert jobs.counts(db)["ready"] == 62, "61 chapter translations plus one metadata job"
 
-    worker.tick(max_jobs=6)
+    worker.tick(max_jobs=9)  # three chains: translate, review, file — one chapter at a time
     chapters = repo.chapters_in_order(db, novel_id)
     assert [c["state"] for c in chapters[:3]] == ["final", "final", "final"]
     assert chapters[0]["number"] == 1, "translated in reading order, not URL order"
@@ -215,13 +215,13 @@ def test_an_ongoing_novel_is_polled_and_only_the_new_chapters_are_fetched(db, st
 
 def test_a_restart_resumes_where_it_stopped(db, store, worker, site):
     novel_id = add_novel(db, site)
-    worker.tick(max_jobs=5)
+    worker.tick(max_jobs=7)  # two whole chains, plus the third chapter's translation
     first_done = [c["id"] for c in repo.chapters_in_order(db, novel_id) if c["state"] == "final"]
     assert len(first_done) == 2
 
     again = Worker(db, store, vm=worker.vm, submit_url=worker.submit_url, purpose="agent")
-    # Five, not four: the agent half claims the metadata job first (it is quick),
-    # so four more ticks are needed for the same chapter progress as before.
+    # Five, not four: the agent half claims the metadata job first (it is quick), and chapter 3
+    # still owes its review and its filing before the chapter behind it moves.
     again.tick(max_jobs=5)
     second_done = [c["id"] for c in repo.chapters_in_order(db, novel_id) if c["state"] == "final"]
     assert set(first_done) < set(second_done)
