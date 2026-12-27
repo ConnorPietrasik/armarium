@@ -15,10 +15,10 @@ The app checks every path you wrote, refuses anything outside its whitelist, re-
 locked field, and applies what survives. A refusal costs nothing; a silent rewrite of something
 a human decided costs the book its consistency.
 
-Two of those files are read as what you *added*. `style.md` and `open-questions.md` are append-only:
-a line you leave out does not disappear from the file, and what you add arrives under a stamp naming
-this chapter. That is not a limitation to work around - the person reading the card in chapter 40 has
-to be able to tell a rule the operator wrote from a pattern you guessed.
+`style.md` is the one file read as what you *added*: it is append-only, so a line you leave out does
+not disappear from the file, and what you add arrives under a stamp naming this chapter. That is not
+a limitation to work around - the person reading the card in chapter 40 has to be able to tell a rule
+the operator wrote from a pattern you guessed.
 
 ## What is worth writing down
 
@@ -40,9 +40,10 @@ to be able to tell a rule the operator wrote from a pattern you guessed.
   `## who`.
 - A change of state: a rank, an injury, a death, a name someone is given mid-book. Update the
   section that says it; do not add a section that agrees with the old one.
-- `open-questions.md`: what this chapter raised and cannot answer. Leave the questions that are
-  already there; closing one is a human's act, and a role that deletes the question it answered also
-  deleted the three it did not think of.
+- A gender the chapter decides — 她, a 少爷 or 小姐 form of address, a kinship word: `gender` on a
+  `person` card, and the chapter after inherits it. Where the source does not decide, leave
+  `gender: unknown`: the index says so, nothing waits on it, and picking one to be decisive is
+  worse than leaving the name open.
 - `style.md`: one line per pattern that will recur, and nothing but the pattern — the rule, then its
   renderings: `Cultivation stages are ranks: 金丹期 → Golden Core stage, 元婴期 → Nascent Soul stage.`
   A category is a pattern too: `Cat breeds are rendered in English (布偶猫 → Ragdoll)`. A line never
@@ -57,6 +58,5 @@ to be able to tell a rule the operator wrote from a pattern you guessed.
 Do not write `## note`, the preamble before the first heading, or any heading but `## who` —
 those belong to whoever read the book and typed them. Replace a section rather than appending
 to it: an entry is a current view of a name, not a log of chapters that agreed with it. If a
-field is listed in `locked:`, it is decided; leave it as you found it even when you disagree,
-and put the disagreement in `open-questions.md` — as does a name the draft translated only
-part-way, which is not a reason to reach for a `literal`.
+field is listed in `locked:`, it is decided; leave it as you found it even when you disagree.
+And a name the draft translated only part-way is not a reason to reach for a `literal` either.

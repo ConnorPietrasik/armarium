@@ -28,7 +28,7 @@ def test_rebuild_is_idempotent_and_the_files_are_where_it_said(ui_client: TestCl
     out = ui_client.post(f"/api/novels/{novel}/library/rebuild").json()
     assert (out["entries"], out["broken"], out["stale_removed"]) == (2, [], []), "rebuild is idempotent"
     assert Path(library_dir, "cast", "西稚.md").exists() and Path(library_dir, "cast", "明野.md").exists()
-    assert Path(library_dir, "style.md").exists() and Path(library_dir, "open-questions.md").exists()
+    assert Path(library_dir, "style.md").exists()
 
 
 def test_the_library_lists_entries_with_their_digests(ui_client: TestClient, novel: int, library_dir: str):
@@ -163,7 +163,7 @@ def test_a_kind_in_any_case_is_coerced_not_rejected(ui_client: TestClient, novel
     assert ui_client.get(f"/api/novels/{novel}/library/{r.json()['slug']}").json()["kind"] == "org"
 
 
-def test_style_and_questions_are_editable_and_nothing_else_is(ui_client: TestClient, novel: int, library_dir: str):
+def test_style_is_editable_and_nothing_else_is(ui_client: TestClient, novel: int, library_dir: str):
     r = ui_client.put(
         f"/api/novels/{novel}/library/text",
         json={"name": "style.md", "text": "# Style\n\nNo contractions.\n"},
@@ -172,7 +172,7 @@ def test_style_and_questions_are_editable_and_nothing_else_is(ui_client: TestCli
     assert "No contractions" in Path(library_dir, "style.md").read_text(encoding="utf-8")
     assert ui_client.get(f"/api/novels/{novel}/library").json()["style"].startswith("# Style")
 
-    for name in ("cast/西稚.md", "open-questionz.md", "../../etc/passwd", "synopsis/0001.md", ""):
+    for name in ("cast/西稚.md", "open-questions.md", "open-questionz.md", "../../etc/passwd", "synopsis/0001.md", ""):
         bad = ui_client.put(f"/api/novels/{novel}/library/text", json={"name": name, "text": "x"})
         assert bad.status_code == 400, f"{name!r} was accepted: {bad.text}"
 

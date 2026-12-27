@@ -25,10 +25,11 @@ def note_new_names(
     chapter_number: int | None = None,
     unparsed: list[str] | None = None,
 ) -> dict:
-    """Turn a role's `> new:` lines into unlocked entries, and the rest into an open question.
+    """Turn a role's `> new:` lines into unlocked entries.
 
     Only a 专有名词 becomes an entry: a line without a kind in `KINDS` is not one, however
-    well-formed its spelling looks."""
+    well-formed its spelling looks. Those come back in `unparsed` for the caller to record — a
+    name that was not filed is a name a later chapter will decide again, differently."""
     out: dict = {"created": [], "owned": [], "unparsed": []}
     chapter = "?" if chapter_number is None else str(int(chapter_number))
     for item in names:
@@ -60,13 +61,4 @@ def note_new_names(
 
     if unparsed:
         out["unparsed"].extend(str(u) for u in unparsed)
-    if out["unparsed"]:
-        try:
-            lib.ensure()
-            with lib.questions_path.open("a", encoding="utf-8") as handle:
-                handle.write(f"\n## {stamp()} — chapter {chapter}, from a role's `> new:` line\n")
-                for line in out["unparsed"]:
-                    handle.write(f"- {line}\n")
-        except OSError as e:
-            out["questions_error"] = f"{type(e).__name__}: {e}"
     return out

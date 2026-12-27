@@ -28,6 +28,6 @@ a brief asking the model to behave.
 
 The library lives with the app, which is the only writer of it. The VM is disposable and
 its one writable path is tmpfs. So the librarian produces files, the app validates each path
-against the whitelist (`cast/*.md`, `style.md`, `open-questions.md`), refuses traversal and
+against the whitelist (`cast/*.md`, `style.md`), refuses traversal and
 symlinks, re-checks the locks, and applies the patch itself. An agent that decides to rewrite
 `## note` or a locked `target` is refused by code, and the refusal is recorded against that run.

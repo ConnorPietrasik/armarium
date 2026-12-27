@@ -140,7 +140,7 @@ SURFACES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
         "cast",
         _novel_subtree("library"),
-        "A novel's markdown library: the decided names, style.md, open-questions.md, and the rename that carries one through the book",
+        "A novel's markdown library: the decided names, style.md, and the rename that carries one through the book",
     ),
     (
         "reading",

@@ -400,7 +400,6 @@ async function tabBody(which, n, chapters) {
   if (which === "library") {
     const lib = await api(`/api/novels/${n.id}/library`);
     const style = h("textarea", { rows: 7, style: "width:100%;font-family:inherit" }, lib.style);
-    const questions = h("textarea", { rows: 5, style: "width:100%;font-family:inherit" }, lib.open_questions);
     const saveText = (name, ta) => async () => {
       try {
         await api(`/api/novels/${n.id}/library/text`, { method: "PUT", body: { name, text: ta.value } });
@@ -437,9 +436,7 @@ async function tabBody(which, n, chapters) {
         : h("p", { class: "muted" },
         "no entries yet — add one below; a drafting role may propose new names, and a proposal becomes an unlocked card"),
       h("h3", {}, "style.md"), style,
-      h("button", { class: "mini", onclick: saveText("style.md", style) }, "Save style"),
-      h("h3", {}, "open-questions.md"), questions,
-      h("button", { class: "mini", onclick: saveText("open-questions.md", questions) }, "Save questions"));
+      h("button", { class: "mini", onclick: saveText("style.md", style) }, "Save style"));
   }
 
   if (which === "notes") {

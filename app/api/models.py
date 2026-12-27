@@ -614,9 +614,9 @@ class CastRow(Payload):
 
 
 class CastLibrary(Payload):
-    """A novel's library: every entry, the two files that are not one entry each,
-    and the vocabularies the screens pick from. `broken` is a file that could not
-    be read — the index is rebuilt around it, never over it."""
+    """A novel's library: every entry, the file that is not an entry, and the vocabularies the
+    screens pick from. `broken` is a file that could not be read — the index is rebuilt
+    around it, never over it."""
 
     path: str
     #: what `kind` may be: person|place|org|technique|item (a 专有名词 only)
@@ -629,7 +629,6 @@ class CastLibrary(Payload):
     entries: list[CastRow]
     broken: list[str]
     style: str
-    open_questions: str
 
 
 class CastEntry(CastRow):
@@ -662,7 +661,7 @@ class CastEdited(Payload):
 
 
 class CastText(Payload):
-    """style.md and open-questions.md — the two library files that are not entries."""
+    """style.md — the one library file that is not an entry."""
 
     ok: bool
     path: str

@@ -1267,14 +1267,14 @@ def test_a_name_the_translator_invents_becomes_an_entry_and_never_a_second_file(
     assert sorted(p.stem for p in lib.cast_dir.glob("*.md")) == sorted(["青云宗", "明野", "玄天剑"]), (
         "two files for one name is two English names for it in the book"
     )
-    questions = (lib.root / "open-questions.md").read_text(encoding="utf-8")
-    assert "a wandering cultivator at the market" in questions, "a proposal nobody can parse is still a proposal somebody should see"
-    assert "小猫 → Kitty" in questions, "a 通名 with no kind is a question, not a cast entry"
     assert not (lib.cast_dir / "小猫.md").exists(), "an idiom/通名 must not become an entry"
     events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'agent' order by id")]
     assert any("玄天剑 → Xuantian Sword added to the cast" in m for m in events), events
     assert any("1 name(s) already owned by another entry, skipped" in m for m in events), events
-    assert any("2 note(s) written to open-questions.md" in m for m in events), events
+    unfiled = [m for m in events if "not filed as a name" in m]
+    assert unfiled, events
+    assert "a wandering cultivator at the market" in unfiled[0], "a proposal nobody can parse is still a proposal somebody should see"
+    assert "小猫 → Kitty" in unfiled[0], "a 通名 with no kind is not a cast entry"
 
     again = library_ledger.note_new_names(
         agents["db"], agents["novel_id"], lib, [{"term": "玄天剑", "kind": "Item", "target": "Xuantian Sword"}]
@@ -1357,7 +1357,7 @@ def test_a_filing_that_applies_nothing_is_asked_again(agents):
 def test_a_librarian_that_mirrors_the_directory_its_job_came_in_still_lands(agents):
     """The job ships the touched cards under `library/cast/` and the brief says to keep the same
     relative paths, so a run can answer `out/library/library/cast/x.md`. That is the card it meant.
-    The same doubling on the append-only files is the same intent, not a cast entry."""
+    The same doubling on the append-only file is the same intent, not a cast entry."""
     _good(agents, "translator")
     agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register ¶2: plain enough\n"}, role="reviewer"))
     lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
@@ -1369,7 +1369,6 @@ def test_a_librarian_that_mirrors_the_directory_its_job_came_in_still_lands(agen
                 ),
                 "out/library/library/style.md": (lib.root / "style.md").read_text(encoding="utf-8")
                 + "\n- Mirrored sect names are translated, not transliterated.\n",
-                "out/library/library/open-questions.md": "# Open questions\n\n- Is the mirrored sword a technique or an item?\n",
             },
             role="librarian",
         )
@@ -1382,23 +1381,16 @@ def test_a_librarian_that_mirrors_the_directory_its_job_came_in_still_lands(agen
     style = (lib.root / "style.md").read_text(encoding="utf-8")
     assert "Mirrored sect names are translated" in style, style
     assert "Keep the narrator's register" in style, "a mirrored style.md replaced the operator's card"
-    questions = (lib.root / "open-questions.md").read_text(encoding="utf-8")
-    assert "Is the mirrored sword a technique or an item?" in questions, questions
-    assert "Things the system cannot decide" in questions, "a mirrored open-questions.md replaced what was there"
     assert not (lib.root / "library").exists(), "the doubled path became a directory inside the library"
     events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
-    assert any("librarian: 3 file(s) applied, 0 refused" in m for m in events), events
+    assert any("librarian: 2 file(s) applied, 0 refused" in m for m in events), events
 
 
-def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a_question(
-    agents,
-):
+def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file(agents):
     """Every refusal is a file the role was told it could write, and the app is the one that says no."""
     _good(agents, "translator")
     agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register \u00b62: plain enough\n"}, role="reviewer"))
     lib = for_novel(_Root(agents["store"]), agents["novel_id"], title="例书")
-    with (lib.root / "open-questions.md").open("a", encoding="utf-8") as handle:
-        handle.write("\n- Is 老周 the same man as 老周伯?\n")
     agents["vm"].pi_script.update(
         _script(
             {
@@ -1407,7 +1399,6 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
                 "out/library/style.md": (
                     (lib.root / "style.md").read_text(encoding="utf-8") + "\n- Sect names are translated, not transliterated.\n"
                 ),
-                "out/library/open-questions.md": ("# Open questions\n\n- Is the sword a technique or an item?\n"),
             },
             role="librarian",
         )
@@ -1421,20 +1412,17 @@ def test_a_librarians_patch_cannot_lift_a_lock_or_open_a_second_file_or_delete_a
     style = (lib.root / "style.md").read_text(encoding="utf-8")
     assert "Sect names are translated" in style, "a pattern the chapter proved was thrown away"
     assert "Keep the narrator's register" in style, "the operator's own card was replaced"
-    questions = (lib.root / "open-questions.md").read_text(encoding="utf-8")
-    assert "Is the sword a technique or an item?" in questions, questions
-    assert "Is 老周 the same man as 老周伯?" in questions, "a question was closed by a role"
     run = repo.get_agent_run(agents["db"], out.jobs[-1]["job_id"])
     refused = run["problems"]
     said = " | ".join(str(p["detail"]) for p in refused)
     assert len(refused) == 2, refused
     assert "gender" in said and "belongs to" in said, said
     events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
-    assert any("librarian: 2 file(s) applied, 2 refused" in m for m in events), events
+    assert any("librarian: 1 file(s) applied, 2 refused" in m for m in events), events
 
 
 def test_a_comment_a_filing_carries_does_not_reach_an_append_only_card(agents):
-    """A filing's own bookkeeping is not a line of the book: both files it appends to are
+    """A filing's own bookkeeping is not a line of the book: the file it appends to is
     append-only, so a comment filed in chapter 1 is there in chapter 400."""
     _good(agents, "translator")
     agents["vm"].pi_script.update(_script({"findings.md": "- [cosmetic] register ¶2: plain enough\n"}, role="reviewer"))
@@ -1450,10 +1438,6 @@ def test_a_comment_a_filing_carries_does_not_reach_an_append_only_card(agents):
                     + "- 双修 → dual-cultivate <!-- chapter 2 · library digest 297626ed2313c472 -->\n"
                     + "-->\n"
                 ),
-                "out/library/open-questions.md": (
-                    "# Open questions\n\n<!-- chapter 1 · library digest d29a2f39500c1738 -->\n"
-                    "- Is the mirrored sword a technique or an item?\n"
-                ),
             },
             role="librarian",
         )
@@ -1467,12 +1451,8 @@ def test_a_comment_a_filing_carries_does_not_reach_an_append_only_card(agents):
     assert "<!--" not in style and "-->" not in style, style
     assert "d29a2f39500c1738" not in style and "297626ed2313c472" not in style, style
     assert "Keep the narrator's register" in style, "the filing replaced the operator's card"
-    questions = (lib.root / "open-questions.md").read_text(encoding="utf-8")
-    assert "Is the mirrored sword a technique or an item?" in questions, questions
-    assert "<!--" not in questions, questions
-    assert "Things the system cannot decide" in questions, questions
     events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'library' order by id")]
-    assert any("librarian: 2 file(s) applied, 0 refused" in m for m in events), events
+    assert any("librarian: 1 file(s) applied, 0 refused" in m for m in events), events
 
 
 def test_a_dangling_stamp_is_not_a_refusal(agents):

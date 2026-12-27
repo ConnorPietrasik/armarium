@@ -46,7 +46,6 @@ Library layout, one directory per novel:
 cast/          one file per 专有名词: person, place, org, technique or item
   <slug>.md
 style.md       per novel register rules and translation preferences
-open-questions.md   the ambiguity ledger a human should read
 ```
 
 ## The format of a cast entry
@@ -69,11 +68,13 @@ open-questions.md   the ambiguity ledger a human should read
   letter. There is no `term` catch-all: an idiom, a phrase or a 通名
   gets no entry, however often it recurs (recurring vocabulary is a
   one-line pattern in `style.md`), and a `> new:` line without a kind
-  in brackets is an open question, not an entry. A clan, a mountain,
-  a sword technique, a particular pill and a shop are all entries
-  exactly like a person is. `gender` is stored on any entry, but it is
-  only acted on while `kind` is `person`: the index line renders a
-  pronoun only for persons.
+  in brackets files nothing. A clan, a mountain, a sword technique, a
+  particular pill and a shop are all entries exactly like a person is.
+  `gender` is stored on any entry, but it is only acted on while
+  `kind` is `person`: the index line renders a pronoun only for
+  persons. An undecided one reads `gender unconfirmed` there, which is
+  a fact about the source and not a debt: no role waits on it, and a
+  human may settle it or leave it.
 - `literal` is what the name means when the `target` does not say it:
   明野 → Ming Ye, literal "bright field". A translated name needs none
   (及时雨 → Timely Rain). Say what the characters mean, not the story,
@@ -230,8 +231,8 @@ The job directory for one chapter:
   do not rewrite prose.
 * fixer: edit `draft.md` in place (the `edit` tool, not `write`).
 * librarian: write changed copies under `out/library/`, keeping the
-  same relative paths. `style.md` and `open-questions.md` are
-  append-only. The job ships its cards under `library/cast/`, so a run
+  same relative paths. `style.md` is append-only. The job ships its
+  cards under `library/cast/`, so a run
   that mirrors that back writes `out/library/library/cast/x.md`;
   `Library.resolve` takes the one extra `library/` off rather than
   refusing a card the agent meant to write.
@@ -274,11 +275,12 @@ These are the teeth. The reviewer is for what a check cannot see.
 4. fixer edits `draft.md`, sees `findings.md`
 5. re-review, up to the novel's `fix_rounds` (default 4)
 6. librarian once per chapter, only when the chapter is `final`
-   (updates the library: merges new names/aliases/terms, deduplicates,
-   marks conflicts for a human)
+   (updates the library: merges new names/aliases/terms, settles a
+   gender the chapter decides, deduplicates; a field in `locked:` is
+   left alone, and the refusal is kept on the run)
 
 Independently, the translator's `> new:` lines are turned into unlocked
-cast entries (or open questions, when they name no 专有名词) by
-`library/ledger.py` as soon as the draft is accepted — so a name decided
-in chapter 5 is already on the shelf for chapter 6, before the librarian
-has seen either.
+cast entries by `library/ledger.py` as soon as the draft is accepted —
+so a name decided in chapter 5 is already on the shelf for chapter 6,
+before the librarian has seen either. A line that names no 专有名词
+files nothing and is recorded on the run instead.

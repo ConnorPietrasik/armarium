@@ -430,8 +430,11 @@ source does not decide at all. English has to pick; Chinese did not.
    decision stops being re-litigated by the next chapter.
 2. The reviewer flags a name spelled two ways or a pronoun switch with
    a citation, as a finding, and the fixer edits it.
-3. An unresolved gender question is a line in `open-questions.md` for
-   the human — a thing the reader can answer and no agent can.
+3. A gender the chapter decides goes on the card — 她, a 少爷 or 小姐
+   form of address, a kinship word. One the source never decides stays
+   `gender: unknown`, with `gender` out of `locked:`: the index line
+   says so, no role waits on it, and a human may settle it later or
+   never.
 
 Gender and honorific register choices that *are* made become locked
 fields on the card, so every chapter after them inherits the decision.
@@ -466,10 +469,10 @@ The `annotations` table and the reader's annotation display exist, and
 renames re-span them. No agent step currently emits annotations: the
 translator instead marks kept Chinese characters with a gloss
 (`«口 → mouth»`, hovered in the reader) and leaves `> note:` / `> new:` /
-`> unclear:` directives the app turns into cast entries or open
-questions. Reviewer defect classes are the `FINDING_KINDS` in
-`app/translate_contract.py` — accuracy (omission, addition,
-hallucination, wrong referent/name/gender/count) and fidelity
+`> unclear:` directives: the app keeps every one on the run and turns
+the `> new:` ones into cast entries. Reviewer defect classes are the
+`FINDING_KINDS` in `app/translate_contract.py` — accuracy (omission,
+addition, hallucination, wrong referent/name/gender/count) and fidelity
 (domestication, register, dropped cultural term, unannotated
 wordplay) — severity is stated in the finding (`[blocking|cosmetic]`);
 a bullet without it is not parsed. The list also carries
@@ -479,7 +482,7 @@ adapter-pipeline kinds.
 
 * Library: novel grid, progress by stage, new-chapter badge.
 * Novel page: chapters with state and failure reason, resume/retry,
-  the library tab (cast cards, style, open questions).
+  the library tab (cast cards, style).
 * Chapter page: reviewer findings and fixer iteration history; stalled
   chapters show residual findings verbatim; the run record
   (`GET /api/chapters/{id}/runs`, artifacts via

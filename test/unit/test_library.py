@@ -216,7 +216,6 @@ def test_rebuild_is_the_files_talking(lib, db, novel):
 def test_the_library_refuses_to_be_anywhere_else(lib):
     assert lib.resolve("cast/西稚.md").name == "西稚.md"
     assert lib.resolve("style.md").name == "style.md"
-    assert lib.resolve("open-questions.md").name == "open-questions.md"
 
     for bad in (
         "../../.ssh/authorized_keys",
@@ -225,6 +224,7 @@ def test_the_library_refuses_to_be_anywhere_else(lib):
         "cast/deep/nested.md",
         "synopsis/0002.md",
         "synopsis/notes.md",
+        "open-questions.md",
         "secrets.env",
         "",
     ):
@@ -237,7 +237,6 @@ def test_a_card_a_job_shows_under_its_own_directory_is_the_same_card(lib):
     relative paths" names them `library/cast/x.md`. That one level is the job's, not the library's."""
     assert lib.resolve("library/cast/西稚.md") == lib.resolve("cast/西稚.md")
     assert lib.resolve("library/style.md") == lib.resolve("style.md")
-    assert lib.resolve("library/open-questions.md") == lib.resolve("open-questions.md")
 
     lib.write_text("library/cast/西稚.md", "---\nterm: 西稚\n---\n\n## who\nA roommate.\n")
     assert lib.text_of("cast/西稚.md").startswith("---")

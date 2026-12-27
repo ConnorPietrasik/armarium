@@ -11,7 +11,6 @@ from app.db import DB
 from app.library import entries, for_novel
 from app.library import index as library_index
 from app.library import ledger as library_ledger
-from app.library.layout import QUESTIONS as LAYOUT_QUESTIONS
 from app.library.layout import STYLE as LAYOUT_STYLE
 from app.library.layout import LibraryPath
 from app.store import Store
@@ -218,9 +217,8 @@ def _store_draft(
     if ledger["owned"]:
         said += f"; {len(ledger['owned'])} name(s) already owned by another entry, skipped"
     if ledger["unparsed"]:
-        said += f"; {len(ledger['unparsed'])} note(s) written to open-questions.md"
-    if ledger.get("questions_error"):
-        said += f" — and open-questions.md could not be written ({ledger['questions_error']})"
+        preview = "; ".join(ledger["unparsed"][:3])
+        said += f"; {len(ledger['unparsed'])} `> new:` line(s) not filed as a name ({preview})"
     db.event("agent", f"translator draft accepted: {said}" + _moves(moved), novel_id, chapter_id)
     return {
         "ok": True,
@@ -230,7 +228,7 @@ def _store_draft(
         "notes": readback.notes,
         "directives": len(readback.directives),
         "new_entries": [n["term"] for n in ledger["created"]],
-        "open_questions": len(ledger["unparsed"]),
+        "unfiled_names": ledger["unparsed"],
     }
 
 
@@ -359,7 +357,7 @@ def _store_library(
         # `resolve` takes the job's `library/` prefix off; judge the file by where it landed,
         # not by the doubled name a run that mirrored its input wrote.
         inside = lib.relative(target)
-        if inside in (LAYOUT_STYLE, LAYOUT_QUESTIONS):
+        if inside == LAYOUT_STYLE:
             added, lost = _append_new_lines(target, text, note=f"from the librarian, chapter {chapter['number']}")
             if lost:
                 unreadable = True

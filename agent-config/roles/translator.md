@@ -34,13 +34,13 @@ were started in; it contains everything you have.
   reads well in English and transliterate it when it does not, following the pattern in
   `style.md`, and mark it with a `> new:`
   line at the end so the librarian is told about it. Write it as the kind in brackets, then the
-  term and the spelling with `→` between them — `[org] 青云门 → Qingyun Gate` — because a line
-  in that shape becomes a cast entry and a line in any other shape becomes a question somebody
-  has to answer by hand. The kind is one of `person`, `place`, `org`, `technique`, `item`: the
-  library holds 专有名词 only — a 专名 picks out one thing (青云宗, 玄天剑), a 通名 is the word for
-  a kind of thing. An idiom, a phrase or a 通名 (`色厉内荏`, `马首是瞻`, `小猫`, `金元宝`, `灵石`)
-  never gets a `> new:` line — render it in context and keep one rendering for it: the same
-  expression comes out the same way, and varies only where the sentence asks, never for variety.
+  term and the spelling with `→` between them — `[org] 青云门 → Qingyun Gate` — because a line in
+  that shape becomes a cast entry and a line in any other shape files nothing. The kind is one
+  of `person`, `place`, `org`, `technique`, `item`: the library holds 专有名词 only — a 专名 picks
+  out one thing (青云宗, 玄天剑), a 通名 is the word for a kind of thing. An idiom, a phrase or a 通名
+  (`色厉内荏`, `马首是瞻`, `小猫`, `金元宝`, `灵石`) never gets a `> new:` line — render it in context and
+  keep one rendering for it: the same expression comes out the same way, and varies only where
+  the sentence asks, never for variety.
 - Translate `chapter.md` whole. The previous chapters are context — they are not yours to
   rewrite or summarise.
 - `draft.md` is prose. If `chapter.md` begins with a title line, translate that line and put it at

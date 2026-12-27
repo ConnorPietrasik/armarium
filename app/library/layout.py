@@ -10,7 +10,6 @@ from app.library.entries import read as read_entry
 
 CAST = "cast"
 STYLE = "style.md"
-QUESTIONS = "open-questions.md"
 #: The directory a job ships the cards it was shown under (`library/cast/`), which is why a run that
 #: mirrors its input back names them `library/cast/x.md`. One level of it is the job's, not the
 #: library's, so `resolve` takes it off rather than refusing a card the agent meant to write.
@@ -50,11 +49,6 @@ first time come out shaped like the ones already decided.
   弟子 → disciple.
 """
 
-QUESTIONS_SEED = """# Open questions
-
-Things the system cannot decide and a human can. One item per line.
-"""
-
 
 class LibraryPath(Exception):
     """A path the library refuses to be."""
@@ -90,10 +84,6 @@ class Library:
     def style_path(self) -> Path:
         return self.root / STYLE
 
-    @property
-    def questions_path(self) -> Path:
-        return self.root / QUESTIONS
-
     def entry_path(self, slug: str) -> Path:
         return self.cast_dir / f"{slug}.md"
 
@@ -104,8 +94,6 @@ class Library:
         self.cast_dir.mkdir(parents=True, exist_ok=True)
         if not self.style_path.exists():
             self.style_path.write_text(STYLE_SEED, encoding="utf-8")
-        if not self.questions_path.exists():
-            self.questions_path.write_text(QUESTIONS_SEED, encoding="utf-8")
         return self.root
 
     def read_all(self) -> tuple[list[tuple[Path, Entry, str]], list[str]]:
@@ -150,11 +138,11 @@ class Library:
             relpath = target.relative_to(root).as_posix()
         except ValueError as e:
             raise LibraryPath(f"'{raw}': outside the library") from e
-        if relpath in (STYLE, QUESTIONS):
+        if relpath == STYLE:
             return target
         if relpath.startswith(f"{CAST}/") and target.suffix == ".md" and "/" not in relpath[len(CAST) + 1 :]:
             return target
-        raise LibraryPath(f"'{raw}': not a file the agents write (allowed: {CAST}/*.md, {STYLE}, {QUESTIONS})")
+        raise LibraryPath(f"'{raw}': not a file the agents write (allowed: {CAST}/*.md, {STYLE})")
 
     def text_of(self, rel: str) -> str:
         return self.resolve(rel).read_text(encoding="utf-8")

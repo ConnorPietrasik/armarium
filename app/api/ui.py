@@ -81,7 +81,7 @@ from app.quiet import rejected as quiet_rejected
 from app.store import Store
 from app.vm_client import VMClient, VMError
 
-LIBRARY_TEXT_FILES = ("style.md", "open-questions.md")
+LIBRARY_TEXT_FILES = ("style.md",)
 ARTIFACT_MAX_CHARS = 400_000
 
 #: What the text/plain bodies carry. Every readable byte here leaves as text and no
@@ -795,7 +795,7 @@ def create_ui_app(
 
     @app.get("/api/novels/{novel_id}/library", **responds(CastLibrary, refuses=(404,)))
     def library_view(novel_id: int):
-        """The novel's markdown library: every entry, the two files that are not one entry each, and the vocabularies the screens pick from."""
+        """The novel's markdown library: every entry, the file that is not an entry, and the vocabularies the screens pick from."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)
@@ -830,7 +830,6 @@ def create_ui_app(
             "entries": entries,
             "broken": rebuilt["broken"],
             "style": lib.style_path.read_text(encoding="utf-8") if lib.style_path.exists() else "",
-            "open_questions": (lib.questions_path.read_text(encoding="utf-8") if lib.questions_path.exists() else ""),
         }
 
     @app.post("/api/novels/{novel_id}/library/rebuild", **responds(CastRebuilt, refuses=(404,)))
@@ -859,7 +858,7 @@ def create_ui_app(
 
     @app.put("/api/novels/{novel_id}/library/text", openapi_extra=json_body(CastTextBody), **responds(CastText, refuses=(400, 404)))
     def library_text_edit(novel_id: int, body: dict):
-        """style.md and open-questions.md, the two library files that are not one entry each."""
+        """style.md, the one library file that is not an entry."""
         lib = library_of(novel_id)
         if lib is None:
             return JSONResponse({"error": "no such novel"}, status_code=404)

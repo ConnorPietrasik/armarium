@@ -56,7 +56,6 @@ def scene(db, store, novel, chapter) -> dict:
     lib = for_novel(Config(db_path=str(db.path), store_root=str(store.root)), novel_id, title="例书")
     lib.ensure()
     lib.write_text("style.md", "# Style\n\nA house rule the operator wrote.\n")
-    lib.write_text("open-questions.md", "# Open questions\n\n- who is the master?\n")
     entry = Entry(term="西稚", kind="person", target="Xi Zhi", gender="female", locked=("target",))
     digest = write(lib.entry_path(entry.slug), entry)
     lib_index.sync(db, novel_id, entry, digest=digest, path=str(lib.entry_path(entry.slug)))
@@ -95,8 +94,6 @@ def test_retranslate_wipes_the_derived_and_keeps_the_source(db, store, scene):
     style = lib.style_path.read_text(encoding="utf-8")
     assert "A house rule the operator wrote" not in style
     assert "Persons are transliterated" in style, "style.md is re-seeded, which is the point of the act"
-    questions = lib.questions_path.read_text(encoding="utf-8")
-    assert "who is the master?" not in questions
 
     queued = [
         dict(r)

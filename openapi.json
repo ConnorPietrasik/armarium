@@ -1999,8 +1999,8 @@
         "tags": [
           "cast"
         ],
-        "summary": "The novel's markdown library: every entry, the two files that are not one entry each, and the vocabularies the screens pick from.",
-        "description": "The novel's markdown library: every entry, the two files that are not one entry each, and the vocabularies the screens pick from.",
+        "summary": "The novel's markdown library: every entry, the file that is not an entry, and the vocabularies the screens pick from.",
+        "description": "The novel's markdown library: every entry, the file that is not an entry, and the vocabularies the screens pick from.",
         "operationId": "library_view_api_novels__novel_id__library_get",
         "parameters": [
           {
@@ -2329,8 +2329,8 @@
         "tags": [
           "cast"
         ],
-        "summary": "style.md and open-questions.md, the two library files that are not one entry each.",
-        "description": "style.md and open-questions.md, the two library files that are not one entry each.",
+        "summary": "style.md, the one library file that is not an entry.",
+        "description": "style.md, the one library file that is not an entry.",
         "operationId": "library_text_edit_api_novels__novel_id__library_text_put",
         "parameters": [
           {
@@ -3617,10 +3617,6 @@
           "style": {
             "type": "string",
             "title": "Style"
-          },
-          "open_questions": {
-            "type": "string",
-            "title": "Open Questions"
           }
         },
         "additionalProperties": false,
@@ -3633,11 +3629,10 @@
           "slot_words",
           "entries",
           "broken",
-          "style",
-          "open_questions"
+          "style"
         ],
         "title": "CastLibrary",
-        "description": "A novel's library: every entry, the two files that are not one entry each,\nand the vocabularies the screens pick from. `broken` is a file that could not\nbe read \u2014 the index is rebuilt around it, never over it."
+        "description": "A novel's library: every entry, the file that is not an entry, and the vocabularies the\nscreens pick from. `broken` is a file that could not be read \u2014 the index is rebuilt\naround it, never over it."
       },
       "CastRebuilt": {
         "properties": {
@@ -3917,7 +3912,7 @@
           "path"
         ],
         "title": "CastText",
-        "description": "style.md and open-questions.md \u2014 the two library files that are not entries."
+        "description": "style.md \u2014 the one library file that is not an entry."
       },
       "Chapter": {
         "properties": {
@@ -6979,7 +6974,7 @@
       "CastTextBody": {
         "properties": {
           "name": {
-            "description": "style.md or open-questions.md; a cast entry has its own route",
+            "description": "style.md; a cast entry has its own route",
             "title": "Name",
             "type": "string"
           },
@@ -7004,7 +6999,7 @@
     },
     {
       "name": "cast",
-      "description": "A novel's markdown library: the decided names, style.md, open-questions.md, and the rename that carries one through the book"
+      "description": "A novel's markdown library: the decided names, style.md, and the rename that carries one through the book"
     },
     {
       "name": "reading",

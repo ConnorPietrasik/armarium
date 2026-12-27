@@ -87,7 +87,7 @@ class CastRenameBody(Body):
 
 
 class CastTextBody(Body):
-    name: str = Field(description="style.md or open-questions.md; a cast entry has its own route")
+    name: str = Field(description="style.md; a cast entry has its own route")
     text: str = ""
 
 
