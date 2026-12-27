@@ -869,7 +869,7 @@ def test_the_sweep_retires_the_asks_and_nothing_the_chapters_owed(db):
         ("translate", "done"),
     ]
     assert {r["job_id"] for r in db.conn.execute("select job_id from agent_runs")} == {"came-back", "still-working"}, (
-        "the run row is the only index into the evidence the guest left, and `_review_number` counts these"
+        "the run row is the only index into the evidence the guest left, and `review_number` counts these"
     )
 
 

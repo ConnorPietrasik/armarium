@@ -402,6 +402,17 @@ because a request that omits it gets the server's tiny default).
    status. It keeps its best translation and the reviewer's residual
    findings verbatim, surfaced in the UI.
 
+The reviewer's strictness falls as the rounds go: `_task_note` tells
+each run which review of this revision it is, the first strict and
+every review after it loose. The first pass is where a small true
+finding is worth the tokens, because a fixer follows it; a later pass
+that keeps re-finding the chapter is the chapter that never ships. Hence
+the brief's *Not findings* section — a gender the English cannot mark,
+a dropped tone mark, a literal rendering that costs a moment — and
+`wrong_gender` scoped to a pronoun contradicting the evidence in hand.
+A category whose correct resolution is reliably "leave the text alone"
+does not belong in it.
+
 Deterministic checks run before the reviewer: paragraph count against
 the source, residual CJK outside kept spans, draft length ratio,
 leaked prompt markers. A draft refused only for untranslated text goes

@@ -241,7 +241,11 @@ def _store_findings(db: DB, result: dict, stored, readback, usage: dict, events_
     novel_id = novel_id or int(chapter["novel_id"])
     translation_id = int(chapter["current_translation"])
     findings = translate_contract.findings_to_rows(readback.directives)
-    iteration = _review_number(db, chapter_id)
+    # Scoped to the revision for the same reason the reviewer's posture is: the round budget is this
+    # draft's to spend, and a chapter scraped into new text has spent none of it. No revision stored:
+    # there is no text to scope to, and the chapter's whole history is the count.
+    revision_id = int(chapter["current_revision"]) if chapter["current_revision"] else None
+    iteration = review_number(db, chapter_id, revision_id)
     added = repo.add_findings(db, translation_id, iteration, findings) if findings else 0
     blocking = [f for f in findings if f["severity"] == "blocking"]
     carried = [
@@ -634,14 +638,21 @@ def _queue_librarian(db: DB, novel_id: int, chapter_id: int, *, from_agent: str,
     return queued is not None
 
 
-def _review_number(db: DB, chapter_id: int) -> int:
-    """Which review of this chapter this answer is, 1-based."""
-    prior = int(
-        db.conn.execute(
-            "select count(*) n from agent_runs where chapter_id = ? and role = 'reviewer' and state = 'done'",
-            (chapter_id,),
-        ).fetchone()["n"]
-    )
+def review_number(db: DB, chapter_id: int, revision_id: int | None = None) -> int:
+    """Which review of this chapter this answer is, 1-based.
+
+    Also the number of the review about to be dispatched: the run being answered is not `done`
+    yet, so the count is the same before and after.
+
+    `revision_id` scopes the count to one text. A chapter re-scraped into a new revision is a new
+    draft owed a strict first review, and the chapter's whole history would tell it otherwise.
+    """
+    sql = "select count(*) n from agent_runs where chapter_id = ? and role = 'reviewer' and state = 'done'"
+    args: tuple = (chapter_id,)
+    if revision_id is not None:
+        sql += " and revision_id = ?"
+        args += (int(revision_id),)
+    prior = int(db.conn.execute(sql, args).fetchone()["n"])
     return prior + 1
 
 

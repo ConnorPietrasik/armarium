@@ -1247,6 +1247,42 @@ def test_the_fix_loop_stops_when_the_novels_round_budget_runs_out(agents):
     assert open_findings and not open_findings[0]["resolved"], open_findings
 
 
+def test_a_chapter_scraped_into_new_text_spends_a_fresh_round_budget(agents):
+    """The budget is this draft's, and the fixer already counts its rounds by revision: a chapter
+    re-scraped into new text has had no fix rounds, and stalling its first review would ship nothing."""
+    agents["db"].write("update novels set fix_rounds = 1 where id = ?", (agents["novel_id"],))
+    _good(agents, "translator", "reviewer")
+    agents["vm"].pi_script.update(_script(_draft(**{"was loud": "was loud and cold"}), role="fixer"))
+
+    _run(agents, passes=4)
+
+    db = agents["db"]
+    chapter_id = agents["chapter_id"]
+    assert _chapter(db, chapter_id)["state"] == "stalled", "the old text ran its budget out"
+    digest, extracted = agents["store"].put_text("txt", agents["novel_id"], SOURCE + "\n\n新的一段。")
+    scraped = repo.add_revision(
+        db,
+        chapter_id,
+        raw_html_path=None,
+        extracted_text_path=extracted,
+        content_hash=digest,
+        fetch_metadata={},
+        adapter_version="shape_a@1",
+    )
+    repo.set_current_revision(db, chapter_id, scraped, content_hash=digest, word_count=12)
+    _, path = agents["store"].put_text("translations", agents["novel_id"], GOOD_DRAFT)
+    fresh = repo.add_translation(db, chapter_id, scraped, model="pi:translator", prompt_version="agent:test", target_path=path)
+    repo.set_current_translation(db, chapter_id, fresh)
+    repo.set_chapter_state(db, chapter_id, "reviewing")
+    jobs.enqueue(db, "review", novel_id=agents["novel_id"], chapter_id=chapter_id)
+
+    out = _run(agents)
+
+    assert out and out[-1][1].startswith("reviewer"), (out.why(), "the new draft is owed its review")
+    again = _chapter(db, chapter_id)
+    assert again["state"] == "fixer", f"a first review of new text does not stall: {again}"
+
+
 def test_a_name_the_translator_invents_becomes_an_entry_and_never_a_second_file(agents):
     files = _draft()
     files["draft.md"] += (

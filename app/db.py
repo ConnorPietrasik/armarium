@@ -546,7 +546,7 @@ class DB:
         Nothing else is a candidate, and that is deliberate: a chapter is translated once, so
         `translate` and `library` rows and every `agent_runs` row are the size of the shelf, and
         decisions are read off them. `agent_result` counts `translate` rows to bound shape retries
-        and `library` rows to send the librarian once per chapter, and `_review_number` counts done
+        and `library` rows to send the librarian once per chapter, and `review_number` counts done
         reviewer runs — retiring one of those is how a chapter ends up translated a second time. Live
         work stays (`ready`/`claimed`); every terminal state of the three ask types goes when it is
         old or past the cap, `done` and `parked` and `failed` alike — a parked or failed ask a month

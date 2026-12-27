@@ -129,6 +129,18 @@ def _task_note(role: str, novel, chapter, db: DB) -> str:
             lines.append(
                 f"The last draft of this chapter was refused: {str(last['reason']).strip()}. " + agent_result.shape_note(last["problems"])
             )
+    if role == "reviewer":
+        # The first review is the strict one and every review after it is looser, so the run has to
+        # know which it is: a fixer round has already happened by the second, and a chapter that
+        # keeps being re-found is a chapter that never ships. Scoped to this revision: a chapter
+        # re-scraped into new text is a new draft, and its first review is owed the strict pass.
+        revision_id = int(chapter["current_revision"]) if chapter["current_revision"] else None
+        review = agent_result.review_number(db, int(chapter["id"]), revision_id)
+        lines.append(
+            "This is the first review of this chapter: be strict, and file what you can defend."
+            if review <= 1
+            else f"This is review {review} of this chapter: be loose, and report only what would still mislead a reader."
+        )
     if role == "librarian":
         # The filing being re-asked after a refusal is told what the refusal said, so the retry is
         # not a second attempt at the same misunderstanding. Only a refusal of this source text

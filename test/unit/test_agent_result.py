@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 
 from app import agent_loop, agent_result, jobs, repo
 from app.agent_result import endpoint_outage
@@ -202,6 +203,15 @@ def test_a_run_out_on_the_guest_holds_a_new_filing(db, novel, chapter):
     assert agent_result._queue_librarian(db, novel, chapter_id, from_agent="abc123", translation_id=101) is True
 
 
+def _done_review(db, novel, chapter_id, job_id, revision_id=1) -> None:
+    """A reviewer run that finished, as the one before this leaves the table."""
+    db.insert(
+        "insert into agent_runs(job_id, role, novel_id, chapter_id, revision_id, library_digest, job_path, "
+        "queue_job_id, state, dispatched_at) values(?, 'reviewer', ?, ?, ?, 'dig', 'x', null, 'done', 1.0)",
+        (job_id, novel, chapter_id, revision_id),
+    )
+
+
 def _refused_run(db, novel, chapter_id, *, revision_id, problems, reason="refused") -> str:
     job_id = f"lib-{chapter_id}-{revision_id}-{len(problems)}"
     db.insert(
@@ -311,6 +321,64 @@ def test_the_librarian_note_only_names_a_refusal_of_this_text(db, novel, chapter
     assert "last filing" not in agent_loop._task_note("librarian", novel_row, chapter_row, db), (
         "a dispatch failure is not advice about the filing"
     )
+
+
+def test_the_first_review_is_strict_and_every_review_after_it_is_loose(db, novel, chapter):
+    """The posture is the app's fact to supply, not the reviewer's to guess: a run cannot count its
+    own reviews, and a chapter re-found every round is a chapter that never ships."""
+    _, chapter_id = chapter
+    chapter_row = repo.get_chapter(db, chapter_id)
+    novel_row = repo.get_novel(db, novel)
+    first = agent_loop._task_note("reviewer", novel_row, chapter_row, db)
+    assert "first review" in first and "strict" in first, first
+    _done_review(db, novel, chapter_id, "review-1")
+    again = agent_loop._task_note("reviewer", novel_row, chapter_row, db)
+    assert "review 2" in again and "loose" in again, again
+    _done_review(db, novel, chapter_id, "review-2")
+    assert "review 3" in agent_loop._task_note("reviewer", novel_row, chapter_row, db)
+
+
+def test_a_chapter_scraped_into_new_text_is_owed_its_strict_first_review(db, novel, chapter):
+    """The count is scoped to the revision: two reviewed rounds of the old text say nothing about
+    a draft that has never been read, and telling it to be loose would ship it unreviewed."""
+    _, chapter_id = chapter
+    novel_row, chapter_row = repo.get_novel(db, novel), repo.get_chapter(db, chapter_id)
+    _done_review(db, novel, chapter_id, "review-1", revision_id=int(chapter_row["current_revision"]))
+    _done_review(db, novel, chapter_id, "review-2", revision_id=int(chapter_row["current_revision"]))
+    assert "review 3" in agent_loop._task_note("reviewer", novel_row, chapter_row, db)
+    scraped = repo.add_revision(
+        db,
+        chapter_id,
+        raw_html_path=None,
+        extracted_text_path=None,
+        content_hash="a-new-edition-of-the-same-chapter",
+        fetch_metadata={},
+        adapter_version="1.0.0",
+    )
+    repo.set_current_revision(db, chapter_id, scraped, content_hash="a-new-edition-of-the-same-chapter", word_count=10)
+    fresh = agent_loop._task_note("reviewer", repo.get_novel(db, novel), repo.get_chapter(db, chapter_id), db)
+    assert "first review" in fresh and "strict" in fresh, fresh
+
+
+def test_a_chapter_with_no_stored_revision_is_counted_over_its_whole_history(db, novel, chapter):
+    """The scope is the revision while one is stored; a chapter left with none is counted over its
+    history, and not as if every review it had ever had belonged to another text."""
+    _, chapter_id = chapter
+    _done_review(db, novel, chapter_id, "review-1")
+    db.write("update chapters set current_revision = null where id = ?", (chapter_id,))
+    fresh = agent_loop._task_note("reviewer", repo.get_novel(db, novel), repo.get_chapter(db, chapter_id), db)
+    assert "review 2" in fresh and "loose" in fresh, fresh
+
+
+def test_the_reviewer_is_told_what_is_not_a_finding():
+    """The two carve-outs this brief exists for: English has no marking for a gendered 她们, and an
+    English-only reader cannot see a dropped tone mark. Both were being filed as defects."""
+    brief = pathlib.Path(__file__).resolve().parents[2] / "agent-config/roles/reviewer.md"
+    text = brief.read_text(encoding="utf-8")
+    assert "## Not findings" in text, "the carve-outs have to be a section the reviewer can be pointed at"
+    for carried in ("她们", "tone marks", "rice-worm"):
+        assert carried in text, f"the brief no longer names {carried!r}"
+    assert "wrong_gender" in text, "the kind stays for a pronoun that contradicts the evidence in hand"
 
 
 def test_strip_html_comments_takes_comments_wherever_they_sit():
