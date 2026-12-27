@@ -218,16 +218,16 @@ def test_a_second_surface_form_of_a_name_is_an_alias_not_an_entry(ui_client: Tes
 def test_a_name_carries_its_kind_and_what_it_means(ui_client: TestClient, novel: int, library_dir: str):
     ui_client.post(
         f"/api/novels/{novel}/library",
-        json={"term": "天材阁", "kind": "org", "target": "Heavenly Material Pavilion", "literal": "Heavenly Material"},
+        json={"term": "青云宗", "kind": "org", "target": "Qingyun Sect", "literal": "Blue Cloud Sect"},
     )
-    got = ui_client.get(f"/api/novels/{novel}/library/天材阁").json()
-    assert got["kind"] == "org" and got["literal"] == "Heavenly Material"
+    got = ui_client.get(f"/api/novels/{novel}/library/青云宗").json()
+    assert got["kind"] == "org" and got["literal"] == "Blue Cloud Sect"
     assert got["gender"] == "unknown" and "person" in got["kinds"]
     assert got["locked"] == ["gender", "target"]
 
-    row = ui_client.put(f"/api/novels/{novel}/library/天材阁", json={"literal": "Heavenly Stuff"})
+    row = ui_client.put(f"/api/novels/{novel}/library/青云宗", json={"literal": "Green Cloud Sect"})
     assert row.status_code == 200, row.text
-    assert "Heavenly Stuff" in Path(library_dir, "cast", "天材阁.md").read_text(encoding="utf-8")
+    assert "Green Cloud Sect" in Path(library_dir, "cast", "青云宗.md").read_text(encoding="utf-8")
 
     person = ui_client.put(f"/api/novels/{novel}/library/明野", json={"kind": "person", "gender": "male"})
     assert person.json()["locked"] == ["gender", "target", "kind"], "the edit adds what it touched to what was already decided"
@@ -306,14 +306,14 @@ def test_the_reader_can_ask_what_a_pinned_name_means(ui_client: TestClient, db, 
     chapter_id, rev_id = chapter
     ui_client.post(
         f"/api/novels/{novel}/library",
-        json={"term": "天材阁", "kind": "org", "target": "Heavenly Material Pavilion", "literal": "Heavenly Material"},
+        json={"term": "青云宗", "kind": "org", "target": "Qingyun Sect", "literal": "Blue Cloud Sect"},
     )
-    ui_client.post(f"/api/novels/{novel}/library", json={"term": "青云宗", "kind": "org", "target": "Qingyun Sect"})
+    ui_client.post(f"/api/novels/{novel}/library", json={"term": "天材阁", "kind": "org", "target": "Heavenly Material Pavilion"})
     text = "He bought a pill at the Heavenly Material Pavilion, outside the gates of the Qingyun Sect."
     _digest, path = store.put_text("txt", novel, text)
     tid = repo.add_translation(db, chapter_id, rev_id, model="m", prompt_version="agent:000000000000", target_path=path)
     names = ui_client.get(f"/api/translations/{tid}/names").json()["names"]
     assert [n["target"] for n in names] == ["Heavenly Material Pavilion", "Qingyun Sect"]
-    assert names[0]["term"] == "天材阁" and names[0]["literal"] == "Heavenly Material"
-    assert names[1]["literal"] == ""
+    assert names[0]["term"] == "天材阁" and names[0]["literal"] == "", "the target says it, so there is no gloss"
+    assert names[1]["term"] == "青云宗" and names[1]["literal"] == "Blue Cloud Sect"
     assert ui_client.get("/api/translations/424242/names").status_code == 404

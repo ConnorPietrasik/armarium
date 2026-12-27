@@ -40,11 +40,12 @@ first time come out shaped like the ones already decided.
   Luoxia Valley, 玄天剑 → Xuantian Sword). When in doubt, transliterate: it never
   misleads, and a bad translation is worse than a transliteration.
 - A translated name carries its whole meaning or none of it: 合欢宗 → Joyful Union Sect, never
-  "Union Sect" — a dropped morpheme leaves a name that reads like a placeholder and tells the
-  reader nothing.
-- Record what the name literally means in the entry's `literal` field: 天材阁's literal is
-  "Heavenly Material". It is not used in the prose; it is how a reader, and the
-  next chapter, knows what was chosen and what was given up.
+  "Union Sect"; 炼骨诀 → Bone-Tempering Formula, never "Tempering Formula" — the generic half of a
+  name (诀, 功, 剑, 宗) is part of the name too. A dropped morpheme reads like a placeholder and
+  tells the reader nothing.
+- A `literal` is what the name means when the `target` does not say it: 明野 → Ming Ye, literal
+  "bright field". A translated name needs none (及时雨 → Timely Rain). Say what the characters mean,
+  not the story, in a few words of English — never a note about the target.
 - Ranks and offices are translated, not transliterated: 掌门 → sect leader, 长老 → elder,
   弟子 → disciple.
 """

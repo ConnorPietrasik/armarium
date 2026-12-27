@@ -23,10 +23,13 @@ to be able to tell a rule the operator wrote from a pattern you guessed.
 ## What is worth writing down
 
 - A name that appeared and has no entry: new file in `out/library/cast/`, with `term`, `kind`,
-  the `target` the accepted draft actually used, `literal` if the name means something, and a
-  `## who` section of what this chapter proves — not what you infer from the name. `kind` is
-  one of `person`, `place`, `org`, `technique`, `item`: the library holds 专有名词 only — a 专名
-  picks out one thing, a 通名 is the word for a kind of thing. An idiom, a phrase or a 通名
+  the `target` the accepted draft actually used, a `## who` section of what this chapter proves —
+  not what you infer from the name — and a `literal` only when the target does not say what the
+  characters mean (明野 → Ming Ye, literal "bright field"; 及时雨 → Timely Rain needs none). Say
+  what the characters mean, not the story, in a few words of English — never a note about the
+  target.
+  `kind` is one of `person`, `place`, `org`, `technique`, `item`: the library holds 专有名词 only —
+  a 专名 picks out one thing, a 通名 is the word for a kind of thing. An idiom, a phrase or a 通名
   (`金元宝`, `灵石`, `丹药`) gets no entry, however often it recurs — recurring vocabulary is a
   one-line pattern in `style.md`, not a cast file.
 - An alias: another *writing* of a name an entry already owns — a variant character, a 宗/门 pair —
@@ -49,4 +52,5 @@ Do not write `## note`, the preamble before the first heading, or any heading bu
 those belong to whoever read the book and typed them. Replace a section rather than appending
 to it: an entry is a current view of a name, not a log of chapters that agreed with it. If a
 field is listed in `locked:`, it is decided; leave it as you found it even when you disagree,
-and put the disagreement in `open-questions.md`.
+and put the disagreement in `open-questions.md` — as does a name the draft translated only
+part-way, which is not a reason to reach for a `literal`.

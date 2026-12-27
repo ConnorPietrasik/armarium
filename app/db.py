@@ -167,7 +167,7 @@ create table if not exists library_index (
   term text not null,                            -- the source-language name
   target text,                                   -- the spelling the translation must use
   kind text not null,                             -- person|place|org|technique|item; always named by the writer
-  literal text,                                  -- what the name means: 天材阁 → "Heavenly Material"
+  literal text,                                  -- what the name means, when the target does not say it: 明野 → "bright field"
   aliases_json text not null default '',         -- comma joined: what else the chapter calls them
   slug text not null,                            -- cast/<slug>.md, the file that owns this entry
   gender text not null default 'unknown',

@@ -475,7 +475,7 @@ def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
             first_seen=2,
             mentions=12,
         ),
-        Entry(term="天材阁", kind="org", target="Heavenly Material Pavilion", literal="Heavenly Material", mentions=3),
+        Entry(term="天材阁", kind="org", target="Heavenly Material Pavilion", mentions=3),
         Entry(term="控鹤功", kind="technique", target="Crane-Control Art", mentions=5),
         Entry(term="玄天剑", kind="item", target="Xuantian Sword", mentions=9),
         Entry(term="明野", kind="person", target="Ming Ye", gender="male", mentions=80),
@@ -483,7 +483,7 @@ def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
     block = lib_index.index_block(lib_index.occurring(db, novel, "青云宗 and 天材阁 and 控鹤功 and 玄天剑 and 明野"))
     assert "gender" not in block.split("明野")[0], block
     assert "- 青云宗 → Qingyun Sect · organisation · the protagonist's sect" in block
-    assert '- 天材阁 → Heavenly Material Pavilion (lit. "Heavenly Material") · organisation' in block
+    assert "- 天材阁 → Heavenly Material Pavilion · organisation" in block, "a translated name carries no gloss"
     assert "- 控鹤功 → Crane-Control Art · technique" in block
     assert "- 玄天剑 → Xuantian Sword · item — read" in block, "every non-person kind gets its label"
     assert "明野 → Ming Ye · he" in block
@@ -494,17 +494,17 @@ def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
 
 
 def test_the_other_form_of_a_name_is_recorded_and_indexed(db, novel, lib):
-    entry = cast(lib, term="天材阁", kind="org", target="Heavenly Material Pavilion", literal="Heavenly Material", role="shop")
+    entry = cast(lib, term="明野", kind="person", target="Ming Ye", literal="bright field", role="the protagonist")
     path = lib.entry_path(entry.slug)
-    assert 'literal: "Heavenly Material"' in path.read_text(encoding="utf-8")
-    assert read(path)[0].literal == "Heavenly Material"
+    assert 'literal: "bright field"' in path.read_text(encoding="utf-8")
+    assert read(path)[0].literal == "bright field"
     lib_index.sync(db, novel, entry, digest="0" * 64, path=path)
     row = lib_index.get(db, novel, entry.slug)
-    assert row["literal"] == "Heavenly Material" and row["kind"] == "org"
+    assert row["literal"] == "bright field" and row["kind"] == "person"
 
-    hits = lib_index.annotations(db, novel, "He bought a pill at the Heavenly Material Pavilion.")
-    assert len(hits) == 1 and hits[0]["term"] == "天材阁"
-    assert hits[0]["literal"] == "Heavenly Material" and hits[0]["kind"] == "org"
+    hits = lib_index.annotations(db, novel, "Ming Ye stood a while outside the gate.")
+    assert len(hits) == 1 and hits[0]["term"] == "明野"
+    assert hits[0]["literal"] == "bright field" and hits[0]["kind"] == "person"
     assert lib_index.annotations(db, novel, "nothing pinned here") == []
 
 

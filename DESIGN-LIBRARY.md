@@ -74,12 +74,13 @@ open-questions.md   the ambiguity ledger a human should read
   exactly like a person is. `gender` is stored on any entry, but it is
   only acted on while `kind` is `person`: the index line renders a
   pronoun only for persons.
-- `literal` records what the name actually means, word for word —
-  天材阁's literal is "Heavenly Material". The target is the rendering
-  the book uses (a freer one, when a strict gloss reads badly);
-  `literal` keeps the strict gloss visible instead of lost. It is
-  serialised quoted because a value that contains a colon would
-  otherwise break `key: value`.
+- `literal` is what the name means when the `target` does not say it:
+  明野 → Ming Ye, literal "bright field". A translated name needs none
+  (及时雨 → Timely Rain). Say what the characters mean, not the story,
+  in a few words of English — never a note about the target.
+- It is serialised quoted, because a value that contains a colon would
+  otherwise break `key: value`, and an entry that needs none writes
+  `literal: ""` — the case the example below carries.
 - Example entry:
 
 ```
@@ -87,8 +88,8 @@ open-questions.md   the ambiguity ledger a human should read
 term: 天材阁
 kind: org
 target: Heavenly Material Pavilion
+literal: ""
 aliases: []
-literal: "Heavenly Material"
 role: shop
 locked: [target]
 first_seen: 3
@@ -100,8 +101,8 @@ mentions: 4
 a shop the protagonist visits
 
 ## note
-The target translates the name outright; the strict gloss is kept
-in `literal` for the reader.
+The target carries the whole name, so `literal` is empty: there is
+nothing the translation did not say.
 ```
 
 - `locked:` names FIELDS, not the file. Lockable are `target`,
@@ -167,16 +168,16 @@ its polls, so no new run is dispatched and the in-flight ones (at most
 `agent_concurrency`) drain in minutes. The act itself resets the state
 and re-queues the work, so no resume is needed afterwards.
 
-## The reader's other form of a name
+## Pinned names in the reading view
 
 `GET /api/translations/{id}/names` returns the pinned names that occur
 in that candidate's text (longest first, so a nested name still wins).
 
 In the reading view those names are marked up. Hovering gives the
-source term, the literal meaning and the role. There's a checkbox to
-switch the whole chapter to the literal form (where it exists). The
-library tab has an add-name form, so that if the system keeps
-mistranslating a name it can be pinned by whoever notices it.
+source term, the literal meaning and the role, and a tap opens the
+same note under the word — a phone has no hover. The library tab has
+an add-name form, so that if the system keeps mistranslating a name
+it can be pinned by whoever notices it.
 
 ## Decision: pi runs (agents), driven headlessly, in the scraper VM
 

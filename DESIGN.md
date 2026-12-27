@@ -485,10 +485,9 @@ adapter-pipeline kinds.
   (`GET /api/chapters/{id}/runs`, artifacts via
   `GET /api/agent-runs/{job_id}/artifact?name=…`).
 * Reader: phone-first; font size, dark; stores reading position;
-  pinned names marked up (hover for term, literal, role; a checkbox
-  switches the chapter to literal forms); annotations listed;
-  "show scraped bytes" compares the translation against what the site
-  said, as `text/plain`.
+  pinned names marked up (hover or tap for term, literal, role);
+  annotations listed; "show scraped bytes" compares the translation
+  against what the site said, as `text/plain`.
 * Add novel: paste a URL. The app probes it through the guest (title,
   author, chapter list) and queues a bulk scrape; a host no adapter
   claims goes to the adapter pipeline as a draft.

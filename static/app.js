@@ -476,9 +476,9 @@ async function tabBody(which, n, chapters) {
 }
 
 function addForm(novelId, kinds) {
-  const term = h("input", { placeholder: "天材阁 (the name in the book)", required: "" });
-  const target = h("input", { placeholder: "Heavenly Material Pavilion (what the translation uses)", required: "" });
-  const literal = h("input", { placeholder: "Heavenly Material (what it means)" });
+  const term = h("input", { placeholder: "明野 (the name in the book)", required: "" });
+  const target = h("input", { placeholder: "Ming Ye (what the translation uses)", required: "" });
+  const literal = h("input", { placeholder: "bright field (only if the target does not say it)" });
   const kind = h("select", {}, (kinds || []).map((k) => h("option", { value: k }, k)));
   return h("form", {
     class: "row",
@@ -535,7 +535,7 @@ function entryEditor(novelId, e) {
       novel(novelId, "library").then(view().replaceChildren);
     } catch (err) { alert(err.message); }
   };
-  const literal = h("input", { size: 24, value: e.literal || "", placeholder: "what the name literally means" });
+  const literal = h("input", { size: 24, value: e.literal || "", placeholder: "what the name means" });
   const kind = h("select", {},
     e.kinds.map((k) => h("option", { value: k, ...(e.kind === k ? { selected: "" } : {}) }, k)));
   const gender = h("select", {},
@@ -573,7 +573,7 @@ function entryEditor(novelId, e) {
       h("label", {}, " gender "), gender,
       h("label", {}, " role "), role),
     h("div", { class: "row", style: "margin:6px 0" }, h("label", {}, "literal "), literal,
-      h("span", { class: "muted small" }, "not used in the prose: what the reader sees on hover")),
+      h("span", { class: "muted small" }, "only when the target does not say it")),
     h("div", { class: "row", style: "margin:6px 0" }, h("label", {}, "aliases "), aliases),
     body,
     h("div", { class: "row", style: "margin:6px 0" },
@@ -592,19 +592,65 @@ function keepSpans(text) {
   let last = 0;
   let m;
   while ((m = re.exec(text)) !== null) {
-    const at = m[0].indexOf("→");
+    const at = m[1].indexOf("→");
     if (at < 0) continue;
-    const glyph = m[0].slice(1, at).trim();
+    const glyph = m[1].slice(0, at).trim();
     if (!glyph) continue;
     if (m.index > last) out.push(text.slice(last, m.index));
-    out.push(h("span", { class: "kept", title: m[0].slice(at + 1).trim() }, glyph));
+    out.push(noteSpan({ class: "kept", title: m[1].slice(at + 1).trim() }, glyph));
     last = m.index + m[0].length;
   }
   if (last < text.length) out.push(text.slice(last));
   return out;
 }
 
-function nameSpans(text, names, literal) {
+/* What a marked-up word says — a pinned name, or a glyph the translator kept. A pointer reads it
+   as the `title`; a phone has no hover, so a tap opens the same text under the word. The note is a
+   child of the prose, so a re-render takes it away with the page it was opened on. */
+let openNote = null;
+
+function closeNote() {
+  if (!openNote) return;
+  openNote.el.remove();
+  openNote = null;
+  document.removeEventListener("click", closeNote);
+}
+
+function tapName(ev, span) {
+  ev.stopPropagation();
+  const again = openNote && openNote.span === span;
+  closeNote();
+  if (again) return;
+  const host = span.closest(".prose");
+  if (!host) return;
+  const el = h("div", { class: "name-note" }, span.getAttribute("data-note"));
+  host.append(el);
+  const box = host.getBoundingClientRect();
+  const at = span.getBoundingClientRect();
+  el.style.left = `${Math.max(0, Math.min(at.left - box.left, box.width - el.offsetWidth))}px`;
+  el.style.top = `${at.bottom - box.top + 4}px`;
+  openNote = { span, el };
+  document.addEventListener("click", closeNote);
+}
+
+/* One marked-up word and the gloss it carries. With no gloss there is nothing to open, so the
+   span stays plain rather than becoming a button that does nothing. */
+function noteSpan(attrs, text) {
+  const note = String(attrs.title || "");
+  if (!note) return h("span", attrs, text);
+  return h("span", {
+    ...attrs,
+    "data-note": note,
+    role: "button",
+    tabindex: "0",
+    onclick: (ev) => tapName(ev, ev.currentTarget),
+    onkeydown: (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); tapName(ev, ev.currentTarget); }
+    },
+  }, text);
+}
+
+function nameSpans(text, names) {
   if (!text || !names || !names.length) return [text];
   const by = new Map(names.map((n) => [n.target, n]));
   const re = new RegExp(names.map((n) => escapeRe(n.target)).join("|"), "g");
@@ -617,8 +663,7 @@ function nameSpans(text, names, literal) {
     const n = by.get(m[0]);
     const tip = [n.term, n.literal ? `literally "${n.literal}"` : null, n.role || null]
       .filter(Boolean).join(" · ");
-    out.push(h("span", { class: literal && n.literal ? "name lit" : "name", title: tip },
-      literal && n.literal ? n.literal : n.target));
+    out.push(noteSpan({ class: "name", title: tip }, n.target));
     last = m.index + m[0].length;
   }
   if (last < text.length) out.push(text.slice(last));
@@ -659,29 +704,23 @@ async function reader(chapterId) {
     }
   }
 
-  let literalNames = false;
   const proseBody = h("div", {});
   const paint = () => proseBody.replaceChildren(...paras.map((p, i) => {
     const mark = hits.get(i);
     const parts = keepSpans(p.text).flatMap((part) =>
-      typeof part === "string" ? nameSpans(part, names, literalNames) : [part]);
+      typeof part === "string" ? nameSpans(part, names) : [part]);
     return h("p", {
       class: (p.text.startsWith(">") ? "note " : "") + (mark ? "hit" : ""),
       title: mark ? mark.map((a) => `[${a.kind}] ${a.note}`).join("\n") : null,
     }, ...parts);
   }));
   paint();
-  const literalBox = h("input", {
-    type: "checkbox",
-    onchange: (ev) => { literalNames = ev.target.checked; paint(); },
-  });
 
   const prose = h("div", { class: "prose" },
     h("h2", {}, (c.number ? `${c.number}. ` : "") + (c.title_en || c.title || "untitled")),
     names.length
-      ? h("div", { class: "row muted small" }, literalBox,
-          ` show literal names (${names.length} pinned name(s) in this chapter — hover one for the ` +
-          "source term and what it means)")
+      ? h("div", { class: "muted small" },
+          `hover or tap a pinned name for the source term and what it means (${names.length} in this chapter)`)
       : null,
     paras.length
       ? proseBody

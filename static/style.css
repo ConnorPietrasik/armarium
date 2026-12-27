@@ -159,6 +159,7 @@ table.roles td:first-child { white-space: nowrap; }
 .size { display: flex; gap: 6px; align-items: center; }
 .size span { min-width: 38px; text-align: center; }
 .prose {
+  position: relative;
   background: #191b1f; border: 1px solid var(--line); border-radius: 10px;
   padding: 30px clamp(18px, 4vw, 54px) 44px;
   --prose-px: 17.5px;
@@ -172,8 +173,13 @@ table.roles td:first-child { white-space: nowrap; }
 /* A name the library pinned. The dot underlines it without pretending it is a hyperlink: the
    reader is reading, and the annotation is in the title attribute. */
 .prose .name { border-bottom: 1px dotted var(--accent); cursor: help; }
-.prose .name.lit { font-style: italic; }
 .prose .kept { border-bottom: 1px dotted var(--accent); cursor: help; }
+/* The same note the `title` carries, opened by a tap: a phone has no hover. */
+.prose .name-note {
+  position: absolute; z-index: 5; max-width: 88%;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px 10px; font-size: 13px; color: var(--ink); box-shadow: 0 8px 20px rgb(0 0 0 / .45);
+}
 .prose h2 { color: var(--ink); text-transform: none; letter-spacing: 0; font-size: calc(var(--prose-px) + 2.5px); margin: 0 0 18px; }
 aside .panel { margin-bottom: 12px; }
 aside ol { margin: 0; padding-left: 18px; }

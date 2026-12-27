@@ -35,9 +35,9 @@ store, or the library.
    metadata and the library (style.md included) are wiped and re-seeded,
    every stored chapter is re-queued, and nothing is scraped again.
 4. **Read.** The UI shows the library, each novel's chapters and their
-   states, and a reader with pinned names marked up (hover for what a name
-   means; a checkbox switches the chapter to literal forms).
-   Raw scraped bytes are viewable as `text/plain`, never rendered as HTML.
+   states, and a reader with pinned names marked up (hover or tap a
+   name for the source term and what it means). Raw scraped bytes are
+   viewable as `text/plain`, never rendered as HTML.
 
 ## Architecture
 
