@@ -3,3 +3,4 @@ Make the "what runs next" understandable + fix stale "why"
 Add manual global pause buttons for scraping / translating
 Add a "retranslate all failed chapters" button
 Add checkboxes for bulk selecting retranslate / rescrape
+Add a UI way to delete library entries

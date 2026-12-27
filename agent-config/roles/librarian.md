@@ -25,9 +25,10 @@ to be able to tell a rule the operator wrote from a pattern you guessed.
 - A name that appeared and has no entry: new file in `out/library/cast/`, with `term`, `kind`,
   the `target` the accepted draft actually used, `literal` if the name means something, and a
   `## who` section of what this chapter proves — not what you infer from the name. `kind` is
-  one of `person`, `place`, `org`, `technique`, `item`: the library holds named things only.
-  An idiom, a phrase or a common noun gets no entry, however often it recurs — recurring
-  vocabulary is a one-line pattern in `style.md`, not a cast file.
+  one of `person`, `place`, `org`, `technique`, `item`: the library holds 专有名词 only — a 专名
+  picks out one thing, a 通名 is the word for a kind of thing. An idiom, a phrase or a 通名
+  (`金元宝`, `灵石`, `丹药`) gets no entry, however often it recurs — recurring vocabulary is a
+  one-line pattern in `style.md`, not a cast file.
 - An alias: another *writing* of a name an entry already owns — a variant character, a 宗/门 pair —
   goes in that entry's `aliases`, never in a new file. Two files for one sect is the failure this
   library exists to prevent. A form of address is not an alias either: 师弟 is what a junior calls

@@ -1269,8 +1269,8 @@ def test_a_name_the_translator_invents_becomes_an_entry_and_never_a_second_file(
     )
     questions = (lib.root / "open-questions.md").read_text(encoding="utf-8")
     assert "a wandering cultivator at the market" in questions, "a proposal nobody can parse is still a proposal somebody should see"
-    assert "小猫 → Kitty" in questions, "a common noun with no kind is a question, not a cast entry"
-    assert not (lib.cast_dir / "小猫.md").exists(), "an idiom/common noun must not become an entry"
+    assert "小猫 → Kitty" in questions, "a 通名 with no kind is a question, not a cast entry"
+    assert not (lib.cast_dir / "小猫.md").exists(), "an idiom/通名 must not become an entry"
     events = [str(r["message"]) for r in agents["db"].conn.execute("select message from events where type = 'agent' order by id")]
     assert any("玄天剑 → Xuantian Sword added to the cast" in m for m in events), events
     assert any("1 name(s) already owned by another entry, skipped" in m for m in events), events

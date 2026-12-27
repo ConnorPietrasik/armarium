@@ -421,9 +421,10 @@ def brief(job: Job, *, task_note: str = "") -> str:
         lines.append(
             "- Your draft is prose. The only `>` lines it may carry are `> note:`, `> new:` and"
             " `> unclear:`; a title, a digest or a signature is not a paragraph and will be read as"
-            " one. A `> new:` line names a *named thing* — its kind in brackets, the term and the"
-            " spelling on each side of `→` (`[org] 青云门 → Qingyun Gate`); anything else is a"
-            " question, not a name. Idioms, phrases and common nouns never get a `> new:` line."
+            " one. A `> new:` line names a 专有名词 — a 专名 picks out one thing, a 通名 is the"
+            " word for a kind of thing — its kind in brackets, the term and the spelling on each"
+            " side of `→` (`[org] 青云门 → Qingyun Gate`); anything else is a question, not a"
+            " name. Idioms, phrases and 通名 (`金元宝`, `灵石`) never get a `> new:` line."
         )
     lines.append("")
     if task_note:

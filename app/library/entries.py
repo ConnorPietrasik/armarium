@@ -26,7 +26,7 @@ FIELDS = (
     "mentions",
 )
 
-# The library holds named things only. An idiom, a phrase or a common noun has no
+# The library holds 专有名词 only. An idiom, a phrase or a 通名 has no
 # entry: it is translated in context, and recurring vocabulary is a `style.md` line.
 KINDS = ("person", "place", "org", "technique", "item")
 
@@ -88,7 +88,7 @@ def lock_fields(value) -> tuple[str, ...]:
 @dataclass
 class Entry:
     term: str
-    # Required: the library holds named things only, and the kind says which. Every door that
+    # Required: the library holds 专有名词 only, and the kind says which. Every door that
     # builds an entry (`> new:` parsing, the ledger, the API, the files) names one, and
     # `__post_init__` refuses the rest.
     kind: str
@@ -119,8 +119,8 @@ class Entry:
             self.kind = self.kind.strip().lower()
         if self.kind not in KINDS:
             raise EntryError(
-                f"{self.term}: kind {self.kind!r} is not a named thing ({', '.join(KINDS)}); "
-                "idioms, phrases and common nouns do not go in the library"
+                f"{self.term}: kind {self.kind!r} is not one of ({', '.join(KINDS)}); "
+                "only a 专有名词 gets an entry — idioms, phrases and 通名 do not go in the library"
             )
 
     @property

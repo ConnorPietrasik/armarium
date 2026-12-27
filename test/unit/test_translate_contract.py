@@ -615,7 +615,7 @@ def test_a_title_written_over_a_source_that_has_none_is_removed(tmp_path):
 
 
 def test_a_new_line_names_a_kind_and_a_spelling(tmp_path):
-    """Only a named thing becomes an entry: `[kind]` is what says so."""
+    """Only a 专有名词 becomes an entry: `[kind]` is what says so."""
     named, loose = new_names(
         [
             {"kind": "new", "detail": "[item] 玄天剑 → Xuantian Sword"},
@@ -643,7 +643,7 @@ def test_a_kind_is_case_insensitive(tmp_path):
     assert loose == [], loose
 
 
-def test_a_kind_that_is_not_a_named_thing_is_not_an_entry(tmp_path):
+def test_a_kind_outside_KINDS_is_not_an_entry(tmp_path):
     named, loose = new_names([{"kind": "new", "detail": "[idiom] 马首是瞻 → to follow one's lead"}])
     assert named == [] and loose == ["[idiom] 马首是瞻 → to follow one's lead"]
 

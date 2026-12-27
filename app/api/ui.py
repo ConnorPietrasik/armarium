@@ -1006,9 +1006,7 @@ def create_ui_app(
         if "kind" in changes:
             changes["kind"] = str(changes["kind"]).strip().lower()
         if "kind" in changes and changes["kind"] not in cast_entries.KINDS:
-            return JSONResponse(
-                {"error": f"kind {changes['kind']!r} is not a named thing ({', '.join(cast_entries.KINDS)})"}, status_code=422
-            )
+            return JSONResponse({"error": f"kind {changes['kind']!r} is not one of ({', '.join(cast_entries.KINDS)})"}, status_code=422)
         if "slots" in body and not isinstance(body["slots"], dict):
             return JSONResponse({"error": "slots must be an object of section: text"}, status_code=422)
         if "locked" in body and not isinstance(body["locked"], list | None):

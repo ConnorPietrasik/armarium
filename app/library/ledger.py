@@ -27,7 +27,7 @@ def note_new_names(
 ) -> dict:
     """Turn a role's `> new:` lines into unlocked entries, and the rest into an open question.
 
-    Only a named thing becomes an entry: a line without a kind in `KINDS` is not one, however
+    Only a 专有名词 becomes an entry: a line without a kind in `KINDS` is not one, however
     well-formed its spelling looks."""
     out: dict = {"created": [], "owned": [], "unparsed": []}
     chapter = "?" if chapter_number is None else str(int(chapter_number))

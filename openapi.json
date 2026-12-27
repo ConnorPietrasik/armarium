@@ -6768,7 +6768,7 @@
           },
           "kind": {
             "default": "",
-            "description": "one of the library's `kinds`: person|place|org|technique|item \u2014 a named thing only",
+            "description": "one of the library's `kinds`: person|place|org|technique|item \u2014 a \u4e13\u6709\u540d\u8bcd only",
             "title": "Kind",
             "type": "string"
           },

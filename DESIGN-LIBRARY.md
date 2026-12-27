@@ -43,7 +43,7 @@ test/mocks/synthetic_site.py     # generated sample pages; no site capture is co
 Library layout, one directory per novel:
 
 ```
-cast/          one file per named thing: person, place, org, technique or item
+cast/          one file per 专有名词: person, place, org, technique or item
   <slug>.md
 style.md       per novel register rules and translation preferences
 open-questions.md   the ambiguity ledger a human should read
@@ -61,15 +61,19 @@ open-questions.md   the ambiguity ledger a human should read
   rather than appended to. `## note` belongs to a human, as does the
   preamble (any text before the first heading) and any heading nobody
   recognises. `set_slot(..., agent=True)` refuses everything else.
-- `kind` is `person`, `place`, `org`, `technique`, or `item` — a named
-  thing, nothing else. There is no `term` catch-all: an idiom, a phrase
-  or a common noun gets no entry, however often it recurs (recurring
-  vocabulary is a one-line pattern in `style.md`), and a `> new:` line
-  without a kind in brackets is an open question, not an entry. A clan,
-  a mountain, a sword technique, a pill and a shop are all entries
-  exactly like a person is. `gender` is
-  stored on any entry, but it is only acted on while `kind` is
-  `person`: the index line renders a pronoun only for persons.
+- `kind` is `person`, `place`, `org`, `technique`, or `item` — a
+  专有名词, nothing else. Everything has a 通名; not everything has
+  a 专名, and only the 专名 goes in. Filing a 通名 is not cosmetic:
+  its `target` becomes a spelling every later chapter that writes the
+  term is told to keep, and the reviewer enforces it letter by
+  letter. There is no `term` catch-all: an idiom, a phrase or a 通名
+  gets no entry, however often it recurs (recurring vocabulary is a
+  one-line pattern in `style.md`), and a `> new:` line without a kind
+  in brackets is an open question, not an entry. A clan, a mountain,
+  a sword technique, a particular pill and a shop are all entries
+  exactly like a person is. `gender` is stored on any entry, but it is
+  only acted on while `kind` is `person`: the index line renders a
+  pronoun only for persons.
 - `literal` records what the name actually means, word for word —
   天材阁's literal is "Heavenly Material". The target is the rendering
   the book uses (a freer one, when a strict gloss reads badly);
@@ -272,9 +276,8 @@ These are the teeth. The reviewer is for what a check cannot see.
    (updates the library: merges new names/aliases/terms, deduplicates,
    marks conflicts for a human)
 
-Independently, the translator's `> new:` lines are turned into
-unlocked cast entries (or open questions, when they name no kind
-  of named thing) by
-`library/ledger.py` as soon as the draft is accepted — so a name
-decided in chapter 5 is already on the shelf for chapter 6, before
-the librarian has seen either.
+Independently, the translator's `> new:` lines are turned into unlocked
+cast entries (or open questions, when they name no 专有名词) by
+`library/ledger.py` as soon as the draft is accepted — so a name decided
+in chapter 5 is already on the shelf for chapter 6, before the librarian
+has seen either.

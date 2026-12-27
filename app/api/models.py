@@ -619,7 +619,7 @@ class CastLibrary(Payload):
     be read — the index is rebuilt around it, never over it."""
 
     path: str
-    #: what `kind` may be: person|place|org|technique|item (a named thing only)
+    #: what `kind` may be: person|place|org|technique|item (a 专有名词 only)
     kinds: list[str]
     #: what `locked` may name
     lockable: list[str]

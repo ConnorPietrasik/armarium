@@ -145,7 +145,7 @@ def test_an_entry_needs_a_term_and_an_unknown_slug_is_404(ui_client: TestClient,
             f"/api/novels/{novel}/library", json={"term": "色厉内荏", "kind": "term", "target": "fierce in countenance, feeble within"}
         ).status_code
         == 422
-    ), "an idiom is not a named thing"
+    ), "an idiom is not a 专有名词"
     assert ui_client.put(f"/api/novels/{novel}/library/西稚", json={"kind": "term"}).status_code == 422, (
         "an edit to a non-kind is a bad body, not a conflict"
     )

@@ -477,15 +477,15 @@ def test_a_sect_is_not_introduced_as_a_person_without_a_gender(db, novel):
         ),
         Entry(term="天材阁", kind="org", target="Heavenly Material Pavilion", literal="Heavenly Material", mentions=3),
         Entry(term="控鹤功", kind="technique", target="Crane-Control Art", mentions=5),
-        Entry(term="灵石", kind="item", target="spirit stones", mentions=9),
+        Entry(term="玄天剑", kind="item", target="Xuantian Sword", mentions=9),
         Entry(term="明野", kind="person", target="Ming Ye", gender="male", mentions=80),
     )
-    block = lib_index.index_block(lib_index.occurring(db, novel, "青云宗 and 天材阁 and 控鹤功 and 灵石 and 明野"))
+    block = lib_index.index_block(lib_index.occurring(db, novel, "青云宗 and 天材阁 and 控鹤功 and 玄天剑 and 明野"))
     assert "gender" not in block.split("明野")[0], block
     assert "- 青云宗 → Qingyun Sect · organisation · the protagonist's sect" in block
     assert '- 天材阁 → Heavenly Material Pavilion (lit. "Heavenly Material") · organisation' in block
     assert "- 控鹤功 → Crane-Control Art · technique" in block
-    assert "- 灵石 → spirit stones · item — read" in block, "every non-person kind gets its label"
+    assert "- 玄天剑 → Xuantian Sword · item — read" in block, "every non-person kind gets its label"
     assert "明野 → Ming Ye · he" in block
 
     rendered = lib_index.index_block(lib_index.rows(db, novel, order="mentions"))
